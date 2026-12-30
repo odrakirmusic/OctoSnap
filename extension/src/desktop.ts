@@ -33,7 +33,8 @@ export class DesktopIcons {
     #createdId = 0;
     /** The idle below, while one is waiting, so `destroy` can remove it (D135). */
     #applyIdle = 0;
-    #watched = new Map<Meta.WindowActor, number>();
+    /** Each watched actor's `notify::visible` and `destroy` handler ids, both released in `destroy`. */
+    #watched = new Map<Meta.WindowActor, [number, number]>();
 
     constructor() {
         this.#createdId = global.display.connect('window-created', () => {
@@ -140,7 +141,7 @@ export class DesktopIcons {
             this.#forRecording = false;
             this.#apply();
         }
-        for (const [actor, id] of this.#watched) actor.disconnect(id);
+        for (const [actor, ids] of this.#watched) for (const id of ids) actor.disconnect(id);
         this.#watched.clear();
         if (this.#createdId !== 0) {
             global.display.disconnect(this.#createdId);
@@ -191,10 +192,12 @@ export class DesktopIcons {
 
     #watch(actor: Meta.WindowActor): void {
         if (this.#watched.has(actor)) return;
-        const id = actor.connect('notify::visible', () => {
+        const visibleId = actor.connect('notify::visible', () => {
             if (this.#hidden && actor.visible) actor.hide();
         });
-        this.#watched.set(actor, id);
-        actor.connect('destroy', () => this.#watched.delete(actor));
+        // A destroyed actor drops its own handlers; this only forgets it, so `destroy`
+        // never disconnects from an actor that is gone.
+        const destroyId = actor.connect('destroy', () => this.#watched.delete(actor));
+        this.#watched.set(actor, [visibleId, destroyId]);
     }
 }

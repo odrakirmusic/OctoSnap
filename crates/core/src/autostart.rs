@@ -111,17 +111,71 @@ pub fn is_enabled(contents: &str) -> bool {
     value("X-GNOME-Autostart-enabled").as_deref() != Some("false")
 }
 
-/// The desktop entry specification's `Exec` quoting: a path with a space, a quote or a
-/// backslash goes in double quotes with those characters escaped.
+/// The path a running binary had before it was replaced: Linux gives `current_exe` as
+/// "<path> (deleted)" once the file it started from is gone. `None` for any other path.
+#[must_use]
+pub fn undeleted(exe: &Path) -> Option<PathBuf> {
+    exe.to_str()?.strip_suffix(" (deleted)").filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+/// The desktop entry specification's `Exec` rules, in the order it applies them. A path
+/// with a reserved character goes in double quotes, inside which `"`, `` ` ``, `$` and `\`
+/// take a backslash. The key's value is then a string, whose own escape rule doubles every
+/// backslash again (so a literal backslash is four, a `$` is `\\$`) and spells a newline,
+/// tab or carriage return. A literal `%` is `%%` everywhere, or it would read as a field
+/// code.
 fn quote_exec(exec: &Path) -> String {
     let text = exec.to_string_lossy();
-    if text.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '\'' | '$' | '`')) {
-        let escaped =
-            text.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`");
-        format!("\"{escaped}\"")
+    let reserved = |c: char| {
+        matches!(
+            c,
+            ' ' | '\t'
+                | '\n'
+                | '\r'
+                | '"'
+                | '\''
+                | '\\'
+                | '>'
+                | '<'
+                | '~'
+                | '|'
+                | '&'
+                | ';'
+                | '$'
+                | '*'
+                | '?'
+                | '#'
+                | '('
+                | ')'
+                | '`'
+        )
+    };
+    let argument = if text.chars().any(reserved) {
+        let mut quoted = String::with_capacity(text.len() + 2);
+        quoted.push('"');
+        for c in text.chars() {
+            if matches!(c, '"' | '`' | '$' | '\\') {
+                quoted.push('\\');
+            }
+            quoted.push(c);
+        }
+        quoted.push('"');
+        quoted
     } else {
         text.into_owned()
+    };
+    let mut value = String::with_capacity(argument.len());
+    for c in argument.chars() {
+        match c {
+            '\\' => value.push_str("\\\\"),
+            '\n' => value.push_str("\\n"),
+            '\t' => value.push_str("\\t"),
+            '\r' => value.push_str("\\r"),
+            '%' => value.push_str("%%"),
+            c => value.push(c),
+        }
     }
+    value
 }
 
 #[cfg(test)]
@@ -152,7 +206,33 @@ mod tests {
         let text = entry(Path::new("/home/u/my apps/octosnap-app"));
         assert!(text.contains("=131072 \"/home/u/my apps/octosnap-app\"\n"), "{text}");
         let text = entry(Path::new("/opt/a\"b/octosnap-app"));
-        assert!(text.contains("=131072 \"/opt/a\\\"b/octosnap-app\"\n"), "{text}");
+        assert!(text.contains(r#"=131072 "/opt/a\\"b/octosnap-app""#), "{text}");
+    }
+
+    /// What the key file holds, as the specification's own examples spell it: the quoting
+    /// rule's backslash, doubled again by the string rule.
+    #[test]
+    fn exec_follows_the_quoting_and_the_string_escape_rules() {
+        let exec = |p: &str| quote_exec(Path::new(p));
+        assert_eq!(exec("/usr/bin/octosnap-app"), "/usr/bin/octosnap-app");
+        assert_eq!(exec("/opt/100%/octosnap-app"), "/opt/100%%/octosnap-app");
+        assert_eq!(exec("/opt/my 100%/app"), r#""/opt/my 100%%/app""#);
+        assert_eq!(exec("/home/u/my apps/app"), r#""/home/u/my apps/app""#);
+        assert_eq!(exec(r"/opt/a\b/app"), r#""/opt/a\\\\b/app""#);
+        assert_eq!(exec("/opt/a\"b/app"), r#""/opt/a\\"b/app""#);
+        assert_eq!(exec("/opt/a$b/app"), r#""/opt/a\\$b/app""#);
+        assert_eq!(exec("/opt/a`b/app"), r#""/opt/a\\`b/app""#);
+        assert_eq!(exec("/opt/a'b/app"), r#""/opt/a'b/app""#);
+        assert_eq!(exec("/opt/a(b)/app"), r#""/opt/a(b)/app""#);
+    }
+
+    #[test]
+    fn a_replaced_binary_is_named_by_its_path() {
+        assert_eq!(
+            undeleted(Path::new("/usr/bin/octosnap-app (deleted)")),
+            Some(PathBuf::from("/usr/bin/octosnap-app"))
+        );
+        assert_eq!(undeleted(Path::new("/usr/bin/octosnap-app")), None);
     }
 
     #[test]

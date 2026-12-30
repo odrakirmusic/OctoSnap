@@ -85,19 +85,27 @@ impl Editor {
     /// document*, and a target on the window would have to undo the toolbar's height to
     /// find out where the pointer was.
     pub(super) fn install_image_drop(self: &Rc<Self>) {
-        let target = gtk::DropTarget::new(glib::Type::INVALID, gdk::DragAction::COPY);
         // Three types, in the order they are preferred: a list because a file manager
         // sends one even for a single file, a file because most other apps send that, and
-        // a texture because a browser sends pixels with no file behind them at all.
-        target.set_types(&[
-            gdk::FileList::static_type(),
-            gio::File::static_type(),
-            gdk::Texture::static_type(),
-        ]);
+        // a texture because a browser sends pixels with no file behind them at all. The
+        // MIME types they can be read from are added, since another application offers
+        // MIME types and not GTypes.
+        //
+        // An asynchronous target, because a browser offers its image as a URI list *and*
+        // as pixels: the URI is `https://`, with no file on this machine behind it, and
+        // only once it has been read can the drop fall back to the pixels -- which a
+        // synchronous target, finishing the drop as its handler returns, cannot do.
+        let formats = gdk::ContentFormatsBuilder::new()
+            .add_type(gdk::FileList::static_type())
+            .add_type(gio::File::static_type())
+            .add_type(gdk::Texture::static_type())
+            .build()
+            .union_deserialize_mime_types();
+        let target = gtk::DropTargetAsync::new(Some(formats), gdk::DragAction::COPY);
 
         {
             let editor = Rc::downgrade(self);
-            target.connect_motion(move |_, x, y| {
+            target.connect_drag_enter(move |_, _, x, y| {
                 let Some(editor) = editor.upgrade() else { return gdk::DragAction::empty() };
                 editor.canvas.set_drop_zone(Some(editor.zone_at_widget(x, y)));
                 gdk::DragAction::COPY
@@ -105,7 +113,15 @@ impl Editor {
         }
         {
             let editor = Rc::downgrade(self);
-            target.connect_leave(move |_| {
+            target.connect_drag_motion(move |_, _, x, y| {
+                let Some(editor) = editor.upgrade() else { return gdk::DragAction::empty() };
+                editor.canvas.set_drop_zone(Some(editor.zone_at_widget(x, y)));
+                gdk::DragAction::COPY
+            });
+        }
+        {
+            let editor = Rc::downgrade(self);
+            target.connect_drag_leave(move |_, _| {
                 if let Some(editor) = editor.upgrade() {
                     editor.canvas.set_drop_zone(None);
                 }
@@ -113,16 +129,33 @@ impl Editor {
         }
         {
             let editor = Rc::downgrade(self);
-            target.connect_drop(move |_, value, x, y| {
-                let Some(editor) = editor.upgrade() else { return false };
-                editor.canvas.set_drop_zone(None);
-                let zone = editor.zone_at_widget(x, y);
-                let at = editor.canvas.to_canvas(x, y);
-                let Some(path) = editor.dropped_file(value) else {
-                    warn!("a drop arrived with nothing this editor could read");
-                    return false;
-                };
-                editor.insert_image(&path, zone, at)
+            target.connect_drop(move |_, offer, x, y| {
+                let Some(this) = editor.upgrade() else { return false };
+                this.canvas.set_drop_zone(None);
+                let zone = this.zone_at_widget(x, y);
+                let at = this.canvas.to_canvas(x, y);
+                // Not held across the reads: an editor closed while a drop is being read
+                // is let go, and the drop is refused when it lands.
+                drop(this);
+                let editor = editor.clone();
+                let offer = offer.clone();
+                glib::spawn_future_local(async move {
+                    let path = Self::dropped_file(&editor, &offer).await;
+                    let inserted = match (editor.upgrade(), path) {
+                        (Some(editor), Some(path)) => editor.insert_image(&path, zone, at),
+                        (_, None) => {
+                            warn!("a drop arrived with nothing this editor could read");
+                            false
+                        }
+                        (None, Some(_)) => false,
+                    };
+                    offer.finish(if inserted {
+                        gdk::DragAction::COPY
+                    } else {
+                        gdk::DragAction::empty()
+                    });
+                });
+                true
             });
         }
         self.canvas.add_controller(target);
@@ -148,18 +181,37 @@ impl Editor {
         combine::zone_at(scene.canvas, self.canvas.to_canvas(x, y))
     }
 
-    /// A dropped value as a file on disk, writing one out when the drop was only pixels.
-    fn dropped_file(&self, value: &glib::Value) -> Option<PathBuf> {
-        if let Ok(list) = value.get::<gdk::FileList>()
-            && let Some(file) = list.files().into_iter().next()
-        {
-            return file.path();
+    /// A drop as a file on disk, writing one out when the drop was only pixels.
+    ///
+    /// A file is preferred, so a capture dragged from a card or a pin is referenced rather
+    /// than copied; a file with no local path -- the `https://` URI a browser offers beside
+    /// its pixels -- is passed over for the pixels when the drop has them too.
+    async fn dropped_file(editor: &std::rc::Weak<Self>, drop: &gdk::Drop) -> Option<PathBuf> {
+        let offered = drop.formats().union_deserialize_types();
+        let file_type = [gdk::FileList::static_type(), gio::File::static_type()]
+            .into_iter()
+            .find(|kind| offered.contains_type(*kind));
+        if let Some(kind) = file_type {
+            match drop.read_value_future(kind, glib::Priority::DEFAULT).await {
+                Ok(value) => {
+                    if let Some(path) = local_path(&value) {
+                        return Some(path);
+                    }
+                    info!("the dropped file is not on this machine; trying its pixels");
+                }
+                Err(e) => info!("could not read the dropped file: {e}"),
+            }
         }
-        if let Ok(file) = value.get::<gio::File>() {
-            return file.path();
+        if !offered.contains_type(gdk::Texture::static_type()) {
+            return None;
         }
+        let value = drop
+            .read_value_future(gdk::Texture::static_type(), glib::Priority::DEFAULT)
+            .await
+            .map_err(|e| info!("could not read the dropped pixels: {e}"))
+            .ok()?;
         let texture = value.get::<gdk::Texture>().ok()?;
-        self.picture_file(&texture, "dropped")
+        editor.upgrade()?.picture_file(&texture, "dropped")
     }
 
     /// Pixels with no file, written out so an image object can hold them: a drag out of a
@@ -234,7 +286,7 @@ impl Editor {
 
     /// §4.14's insert: one image object, and the canvas a stitch needed.
     ///
-    /// Answers whether anything was inserted, which is what a `GtkDropTarget` wants back.
+    /// Answers whether anything was inserted, which is what a drop reports back.
     fn insert_image(self: &Rc<Self>, path: &Path, zone: Zone, at: Point) -> bool {
         let Some(mut scene) = self.canvas.scene() else { return false };
         let texture = match gdk::Texture::from_filename(path) {
@@ -278,5 +330,29 @@ impl Editor {
             "added an image"
         );
         true
+    }
+}
+
+/// A dropped file list's first file, or a dropped file, as a path on this machine; `None`
+/// for a file with no local path, such as the `https://` URI a browser offers.
+fn local_path(value: &glib::Value) -> Option<PathBuf> {
+    if let Ok(list) = value.get::<gdk::FileList>() {
+        return list.files().into_iter().next()?.path();
+    }
+    value.get::<gio::File>().ok()?.path()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_local_file_is_a_path_and_a_web_address_is_not() {
+        let local = gio::File::for_path("/tmp/shot.png");
+        assert_eq!(local_path(&local.to_value()), Some(PathBuf::from("/tmp/shot.png")));
+        let web = gio::File::for_uri("https://example.com/shot.png");
+        assert_eq!(local_path(&web.to_value()), None);
+        let list = gdk::FileList::from_array(&[web, local]);
+        assert_eq!(local_path(&list.to_value()), None);
     }
 }

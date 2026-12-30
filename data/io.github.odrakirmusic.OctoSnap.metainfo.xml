@@ -114,6 +114,21 @@
   </categories>
 
   <releases>
+    <release version="0.1.17" date="2026-12-30">
+      <description>
+        <p>The picture is of what you saw: hover messages and open menus stay in it.</p>
+        <ul>
+          <li>The screen is frozen while you select, so a message that shows while the pointer is over something is in the picture. Settings has a switch to select over the live screen instead</li>
+          <li>All-In-One reopened on Fullscreen takes the whole screen, not the last area</li>
+          <li>In the editor, No background takes a label's background away</li>
+          <li>Turning off the command line and links in Settings also stops other programs from taking a screenshot through the extension</li>
+          <li>Shortcuts with Shift are recorded as they are typed, and Alt+Print can be recorded</li>
+          <li>More than a hundred smaller fixes in the editor, cards, history, recordings, scrolling capture, pins and text recognition</li>
+          <li>A project someone sends you can no longer be made to pull in a file of yours when you save it</li>
+          <li>A project saved by this version cannot be opened by 0.1.16 or older. Older projects still open</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.16" date="2026-10-27">
       <description>
         <p>OctoSnap now runs on GNOME 46 and 47, Ubuntu 24.04 LTS among them.</p>

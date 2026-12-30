@@ -198,13 +198,27 @@ describe('waitForFirstFrame', () => {
         expect(c.answers).toEqual(['stopped']);
     });
 
-    it('lets an abandon that comes after the first frame change nothing', () => {
-        // `disable()` between the first frame and its later: the placement still answers.
+    it('answers stopped for an abandon between the first frame and its later, and never places', () => {
+        // `disable()` between the first frame and its later: the later still runs, but an
+        // extension that has been turned off must not place the window or answer twice.
         const c = compositor();
         const abandon = waitForFirstFrame(c.window, c.ends, WAIT_MS);
         c.paint();
+        expect(c.state.laters).toHaveLength(1);
         abandon?.();
+        expect(c.answers).toEqual(['stopped']);
         c.redraw();
+        abandon?.();
+        expect(c.answers).toEqual(['stopped']);
+        expect(c.released()).toBe(true);
+    });
+
+    it('lets an abandon after the later has answered change nothing', () => {
+        const c = compositor();
+        const abandon = waitForFirstFrame(c.window, c.ends, WAIT_MS);
+        c.paint();
+        c.redraw();
+        abandon?.();
         expect(c.answers).toEqual(['drawn']);
     });
 });

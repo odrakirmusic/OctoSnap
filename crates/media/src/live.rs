@@ -96,13 +96,13 @@ impl Live {
                     let ended = Rc::clone(&ended);
                     session.connect_closed(move || ended.set(true));
                 }
-                let watch = {
+                // A failure here stops the graph and the session, as on the `Err` arm below:
+                // returned early, Mutter would go on streaming the monitor until the app
+                // quits.
+                let watched = {
                     let ended = Rc::clone(&ended);
-                    played
-                        .pipeline
-                        .bus()
-                        .ok_or(GraphError::Play)?
-                        .add_watch_local(move |_, message| {
+                    played.pipeline.bus().ok_or(GraphError::Play).and_then(|bus| {
+                        bus.add_watch_local(move |_, message| {
                             match message.view() {
                                 gst::MessageView::Eos(_) => ended.set(true),
                                 gst::MessageView::Error(e) => {
@@ -113,7 +113,20 @@ impl Live {
                             }
                             glib::ControlFlow::Continue
                         })
-                        .map_err(GraphError::Link)?
+                        .map_err(GraphError::Link)
+                    })
+                };
+                let watch = match watched {
+                    Ok(watch) => watch,
+                    Err(e) => {
+                        let _ = played.pipeline.set_state(gst::State::Null);
+                        if let Err(stop) = session.stop().await {
+                            tracing::warn!(
+                                "could not stop the session after a failed start: {stop}"
+                            );
+                        }
+                        return Err(e.into());
+                    }
                 };
                 tracing::info!(
                     connector = plan.connector,

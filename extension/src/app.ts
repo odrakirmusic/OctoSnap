@@ -83,11 +83,17 @@ export function metaToVariant(meta: CaptureMeta): GLib.Variant {
  * The reply is still collected, but only to log whether the message was delivered, and in
  * a callback rather than awaited -- blocking the compositor's main loop on a D-Bus round
  * trip is what `spec/10` §7's 2 ms budget exists to prevent.
+ *
+ * `onUndelivered` runs when that reply is an error: the app is not installed, did not
+ * start, or did not answer in time. It says nothing about the action itself, only that the
+ * extension cannot count on the app having heard it, so a caller that changed the desktop
+ * in expectation of the app's answer can put it back.
  */
 export function activateApp(
     action: string,
     parameter: GLib.Variant | null = null,
     describe = action,
+    onUndelivered?: () => void,
 ): void {
     Gio.DBus.session.call(
         APP_BUS_NAME,
@@ -109,6 +115,7 @@ export function activateApp(
                 info(`app took '${describe}'`);
             } catch (e) {
                 error(`app did not take '${describe}'`, e);
+                onUndelivered?.();
             }
         },
     );
@@ -138,11 +145,16 @@ export function notifyCapture(meta: CaptureMeta): void {
  * omitted too, so the app's `rec-cursor` setting decides. `record-format` is `gif` so a
  * future build that also records video (M9) can tell the two apart.
  */
-export function notifyRecord(rect: Rect, gif: GifOverrides = {}): void {
+export function notifyRecord(
+    rect: Rect,
+    gif: GifOverrides = {},
+    onUndelivered?: () => void,
+): void {
     activateApp(
         'record',
         new GLib.Variant('a{sv}', recordDict(rect, gif)),
         `record ${rect.width}x${rect.height}`,
+        onUndelivered,
     );
 }
 

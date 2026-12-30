@@ -85,6 +85,8 @@ const DRAG_SLOP = 4;
 const STEP_BUDGET_MS = 2;
 /** A step this long costs the desktop a frame, and the log says what was in it. */
 const FRAME_MS = 16;
+/** How soon a pet whose step threw is stepped again: soon, but not so as to flood the log. */
+const TRIPPED_RETRY_MS = 1000;
 /** Idle this long and the pets doze off (`spec/14` §7). */
 const SLEEP_AFTER_MS = 90_000;
 /** A copy this soon after a capture is the capture's own: one reaction, not two. */
@@ -607,7 +609,15 @@ export class Crew {
         const s = this.#surroundings();
         const heard = this.#heard;
         this.#heard = [];
-        for (const event of heard) this.#react(event, t, s);
+        // One reaction that throws must not take the others, or this step, with it: the
+        // timer is already spent, and nothing else would set it again.
+        for (const event of heard) {
+            try {
+                this.#react(event, t, s);
+            } catch (e) {
+                error(`the pets could not react to ${event.kind}`, e);
+            }
+        }
         let next = Infinity;
         // The pet whose step took longest, for a step that costs a frame (below).
         let slowest: { pet: Pet; ms: number } | null = null;
@@ -618,6 +628,9 @@ export class Crew {
             } catch (e) {
                 error(`${pet.spec.name} tripped`, e);
                 pet.interrupt();
+                // Its own next step was lost with the throw: it is asked again in a while,
+                // not left still until something else wakes the pets.
+                next = Math.min(next, t + TRIPPED_RETRY_MS);
             }
             const took = now() - began;
             if (slowest === null || took > slowest.ms) slowest = { pet, ms: took };

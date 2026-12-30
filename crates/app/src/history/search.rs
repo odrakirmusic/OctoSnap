@@ -21,13 +21,14 @@ impl History {
     /// for one that was read and holds none.
     #[must_use]
     pub fn text_of(&self, entry: &Entry) -> Option<Rc<str>> {
-        if let Some(text) = self.texts.borrow().get(&entry.id) {
-            return Some(Rc::clone(text));
+        if let Some(known) = self.texts.borrow().get(&entry.id) {
+            return known.clone();
         }
         let file = entry.dir()?.join(TEXT_FILE);
-        let text: Rc<str> = std::fs::read_to_string(&file).ok()?.into();
-        self.texts.borrow_mut().insert(entry.id.clone(), Rc::clone(&text));
-        Some(text)
+        // A miss is kept as well as a text: `set_text` is the only writer, and it replaces it.
+        let text: Option<Rc<str>> = std::fs::read_to_string(&file).ok().map(Into::into);
+        self.texts.borrow_mut().insert(entry.id.clone(), text.clone());
+        text
     }
 
     /// Keeps what was read in a capture, if it is still in the history. Written beside the
@@ -50,7 +51,7 @@ impl History {
             debug!(id, "the text read was not kept: {e}");
             return false;
         }
-        self.texts.borrow_mut().insert(id.to_owned(), text.into());
+        self.texts.borrow_mut().insert(id.to_owned(), Some(text.into()));
         true
     }
 
@@ -74,22 +75,26 @@ impl History {
     /// window's title (`octosnap_core::search`).
     #[must_use]
     pub fn search(&self, terms: &[String]) -> Vec<Entry> {
-        let entries = self.entries();
-        entries
-            .into_iter()
+        // Borrowed, and only what matches is copied out.
+        self.entries
+            .borrow()
+            .iter()
             .filter(|entry| {
                 let text = self.text_of(entry);
                 search::matches(terms, entry, text.as_deref().unwrap_or_default())
             })
+            .cloned()
             .collect()
     }
 
     /// The entries not read yet, newest first, of the kinds that are a still picture.
     #[must_use]
     pub fn unread(&self) -> Vec<Entry> {
-        self.entries()
-            .into_iter()
+        self.entries
+            .borrow()
+            .iter()
             .filter(|entry| readable(entry) && self.text_of(entry).is_none())
+            .cloned()
             .collect()
     }
 }

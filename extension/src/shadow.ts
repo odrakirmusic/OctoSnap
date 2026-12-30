@@ -44,6 +44,23 @@ export const PIN_SHADOW: readonly ShadowLayer[] = [
     { blur: 4, offsetY: 1, alpha: 0.2 },
 ];
 
+/**
+ * The largest pin corner radius the shadow is drawn for, in logical pixels. The app sends
+ * 8; the cap is there because each corner piece is about the radius squared in pixels,
+ * rendered on the compositor's main loop, so a radius from the bus must not be allowed to
+ * ask for gigabytes.
+ */
+export const MAX_PIN_RADIUS = 64;
+
+/**
+ * A corner radius from the bus, as the shadow will use it: clamped to
+ * `[0, MAX_PIN_RADIUS]`, or `null` when it is not a finite number and should be refused.
+ */
+export function pinRadius(value: number): number | null {
+    if (!Number.isFinite(value)) return null;
+    return Math.min(MAX_PIN_RADIUS, Math.max(0, value));
+}
+
 /** How far a shadow reaches past each side of the pin, in logical pixels. */
 export interface Margins {
     top: number;

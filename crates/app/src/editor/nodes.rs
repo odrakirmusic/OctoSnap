@@ -447,7 +447,7 @@ fn append_background(
     base: Option<&gdk::Texture>,
     wallpaper: Option<&gdk::Texture>,
 ) {
-    paint_background(snapshot, &params.background, scene.canvas, base, wallpaper);
+    paint_oriented(snapshot, &params.background, scene.canvas, base, Some(&scene.base), wallpaper);
 }
 
 /// [`append_background`]'s paint, over any rectangle.
@@ -462,6 +462,21 @@ pub fn paint_background(
     background: &Background,
     canvas: Bounds,
     base: Option<&gdk::Texture>,
+    wallpaper: Option<&gdk::Texture>,
+) {
+    paint_oriented(snapshot, background, canvas, base, None, wallpaper);
+}
+
+/// [`paint_background`], with the document's [`Base`](octosnap_scene::Base) when there is
+/// one, so a blurred capture lies the way Rotate and Flip left the picture it sits behind
+/// (D91). A swatch has no document and draws the texture as it is.
+#[allow(clippy::cast_possible_truncation)]
+fn paint_oriented(
+    snapshot: &gtk::Snapshot,
+    background: &Background,
+    canvas: Bounds,
+    base: Option<&gdk::Texture>,
+    laid: Option<&octosnap_scene::Base>,
     wallpaper: Option<&gdk::Texture>,
 ) {
     let rect = to_rect(canvas);
@@ -503,16 +518,35 @@ pub fn paint_background(
                 let radius = strength.radius() * canvas.width.min(canvas.height);
                 snapshot.push_clip(&rect);
                 snapshot.push_blur(radius);
-                let placed = cover(canvas, f64::from(texture.width()), f64::from(texture.height()));
+                // Covered with the document's proportions, which a quarter turn swaps.
+                let (width, height) = match laid {
+                    Some(laid) => (laid.width, laid.height),
+                    None => (f64::from(texture.width()), f64::from(texture.height())),
+                };
+                let placed = cover(canvas, width, height);
                 // Grown past the canvas before blurring: a blur samples outside its
                 // source and would otherwise fade to transparent at all four edges,
                 // leaving a pale frame exactly where the background should be strongest.
                 let bled = placed.inflated(radius);
-                snapshot.append_scaled_texture(
-                    texture,
-                    gsk::ScalingFilter::Trilinear,
-                    &to_rect(bled),
-                );
+                match laid {
+                    Some(laid) if laid.width > 0.0 && laid.height > 0.0 => {
+                        // The document's rect scaled onto `bled`, and the capture laid
+                        // into it by the same transform the picture itself is drawn with.
+                        snapshot.save();
+                        snapshot.translate(&graphene::Point::new(bled.x as f32, bled.y as f32));
+                        snapshot.scale(
+                            (bled.width / laid.width) as f32,
+                            (bled.height / laid.height) as f32,
+                        );
+                        append_base(snapshot, texture, laid);
+                        snapshot.restore();
+                    }
+                    _ => snapshot.append_scaled_texture(
+                        texture,
+                        gsk::ScalingFilter::Trilinear,
+                        &to_rect(bled),
+                    ),
+                }
                 snapshot.pop();
                 snapshot.pop();
             }
@@ -646,7 +680,7 @@ pub fn append_object(
         Geometry::Counter { center, number, style, radius, tail } => {
             append_counter(snapshot, *center, *number, *style, *radius, *tail, &color);
         }
-        Geometry::Spotlight { .. } => append_spotlight(snapshot, scene),
+        Geometry::Spotlight { .. } => append_spotlight(snapshot, object, scene),
         Geometry::Redact { bounds, style, intensity, .. } => {
             append_redaction(snapshot, *bounds, *style, *intensity, scene, base, raster);
         }
@@ -705,7 +739,7 @@ pub fn append_object(
 /// Called once per spotlight object and drawn only for the first, because compositing
 /// them separately would darken each overlap twice -- two overlapping spotlights have to
 /// brighten one region, not punch two holes with a darker seam between them.
-fn append_spotlight(snapshot: &gtk::Snapshot, scene: &Scene) {
+fn append_spotlight(snapshot: &gtk::Snapshot, object: &Object, scene: &Scene) {
     let Some(union) = scene.spotlight_union() else { return };
     let order = scene.render_list();
     let Some(first_object) =
@@ -713,6 +747,11 @@ fn append_spotlight(snapshot: &gtk::Snapshot, scene: &Scene) {
     else {
         return;
     };
+    // Every other spotlight's call draws nothing: the first one's mask already holds its
+    // shape, and a second scrim would darken the surround again.
+    if first_object.id != object.id {
+        return;
+    }
     let Geometry::Spotlight { opacity, .. } = first_object.geometry else { return };
 
     // `push_mask(InvertedAlpha)`: the mask's *transparent* parts are what shows through,
@@ -791,7 +830,8 @@ fn append_redaction(
     snapshot.push_clip(&rect);
     snapshot.push_blur(radius);
     snapshot.push_clip(&to_rect(bounds.normalised().inflated(radius)));
-    snapshot.append_texture(base, &to_rect(scene.base.bounds()));
+    // Laid the way Rotate and Flip left it, as the picture under this is (D91).
+    append_base(snapshot, base, &scene.base);
     snapshot.pop();
     snapshot.pop();
     snapshot.pop();

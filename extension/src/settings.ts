@@ -59,9 +59,9 @@ export class Settings {
         return this.#boolean('shot-cursor', false);
     }
 
-    /** `CAP-09`. */
+    /** `CAP-09`, on unless turned off (D208). */
     get freezeScreen(): boolean {
-        return this.#boolean('shot-freeze', false);
+        return this.#boolean('shot-freeze', true);
     }
 
     /** `CAP-12`: hide the desktop icons for the length of a capture. */
@@ -233,6 +233,15 @@ export class Settings {
             error('could not read app-gif-defaults', e);
             return {};
         }
+    }
+
+    /**
+     * The app's `api-enabled` as its copy here has it (`externalControl.ts`). On when
+     * the app has never said otherwise, as the switch itself is, and on with a schema too
+     * old to have the copy.
+     */
+    get appApiEnabled(): boolean {
+        return this.#boolean('app-api-enabled', true);
     }
 
     // --- spec/14's pets ----------------------------------------------------------

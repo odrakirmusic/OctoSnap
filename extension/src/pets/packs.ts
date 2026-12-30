@@ -8,7 +8,9 @@
  * data folder, the user's first. Their files are read asynchronously, so a pack never holds
  * up a frame; `pack.ts` checks them and makes the pet. The user's folder and each pack in it
  * are watched, and a change is read a second after the last one, so a pack saved file by
- * file is read once. The system folders are read when the extension starts.
+ * file is read once. The system folders are read when the extension starts. Decoding a
+ * sheet is the one part done on the main loop in one go, so a pack whose files have the
+ * size and modification time they had last time is not decoded again (`packStamp.ts`).
  *
  * The inflate a sheet needs is `Gio.ZlibDecompressor` over the sheet's bytes in memory: at
  * most a megabyte, and stopped at the size the image says it is.
@@ -21,6 +23,7 @@ import { error, info } from '../log.js';
 import { setPackPets } from './art/index.js';
 import { PACK_ID, PACK_LIMITS, type PackResult, readPack } from './pack.js';
 import type { PackListing } from './packWire.js';
+import { type FileStamp, StampCache, packKey } from './packStamp.js';
 
 Gio._promisify(Gio.File.prototype, 'enumerate_children_async');
 Gio._promisify(Gio.FileEnumerator.prototype, 'next_files_async');
@@ -102,20 +105,38 @@ async function folders(path: string, cancellable: Gio.Cancellable): Promise<stri
     return names;
 }
 
-/** A file's bytes, refused before it is read when it is not a file or is bigger than `limit`. */
-async function load(path: string, limit: number, cancellable: Gio.Cancellable): Promise<Uint8Array> {
+/**
+ * A file's size and modification time, refused when it is not a file or is bigger than
+ * `limit`, so it is never read.
+ */
+async function stamp(path: string, limit: number, cancellable: Gio.Cancellable): Promise<FileStamp> {
     const file = Gio.File.new_for_path(path);
     const name = GLib.path_get_basename(path);
     let fileInfo: Gio.FileInfo;
     try {
-        fileInfo = await file.query_info_async('standard::type,standard::size', Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_LOW, cancellable);
+        fileInfo = await file.query_info_async(
+            'standard::type,standard::size,time::modified,time::modified-usec',
+            Gio.FileQueryInfoFlags.NONE,
+            GLib.PRIORITY_LOW,
+            cancellable,
+        );
     } catch (e) {
         if (e instanceof GLib.Error && e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) throw new Error(`it has no ${name}`);
         throw e;
     }
     if (fileInfo.get_file_type() !== Gio.FileType.REGULAR) throw new Error(`${name} is not a file`);
     if (fileInfo.get_size() > limit) throw new Error(`${name} is more than ${limit >= 1024 * 1024 ? `${limit / 1024 / 1024} MiB` : `${limit / 1024} KiB`}`);
-    const [contents] = await file.load_contents_async(cancellable);
+    return {
+        size: fileInfo.get_size(),
+        modified:
+            fileInfo.get_attribute_uint64('time::modified') * 1_000_000 +
+            fileInfo.get_attribute_uint32('time::modified-usec'),
+    };
+}
+
+/** A file's bytes, once `stamp` has let it through. */
+async function load(path: string, cancellable: Gio.Cancellable): Promise<Uint8Array> {
+    const [contents] = await Gio.File.new_for_path(path).load_contents_async(cancellable);
     return contents;
 }
 
@@ -129,6 +150,8 @@ export class PetPacks {
     #monitors = new Map<string, Gio.FileMonitor>();
     #listeners = new Set<() => void>();
     #running = false;
+    /** Each pack's last result, by its files' sizes and times (`packStamp.ts`). */
+    #decoded = new StampCache<PackResult>();
 
     /** Reads the packs, and from then on watches the user's folder. */
     start(): void {
@@ -147,6 +170,7 @@ export class PetPacks {
         for (const monitor of this.#monitors.values()) monitor.cancel();
         this.#monitors.clear();
         this.#listeners.clear();
+        this.#decoded.clear();
         this.#listing = { folder: userPackFolder(), pets: [], problems: [] };
         this.#ready = false;
         setPackPets([]);
@@ -196,6 +220,8 @@ export class PetPacks {
         const cancellable = new Gio.Cancellable();
         this.#cancellable = cancellable;
         const listing: PackListing = { folder: userPackFolder(), pets: [], problems: [] };
+        /** The ids whose files were looked at, whose results are worth keeping. */
+        const read: string[] = [];
         try {
             // Each id once, from the first folder that has it.
             const found = new Map<string, string>();
@@ -214,17 +240,43 @@ export class PetPacks {
                     listing.problems.push({ id, from, problem: "the folder's name must be 1 to 32 lower-case letters, digits and hyphens" });
                     continue;
                 }
+                read.push(id);
                 let result: PackResult;
+                let kept = false;
                 try {
-                    const json = await load(GLib.build_filenamev([from, 'pet.json']), PACK_LIMITS.jsonBytes, cancellable);
-                    const png = await load(GLib.build_filenamev([from, 'sheet.png']), PACK_LIMITS.sheetBytes, cancellable);
-                    if (generation !== this.#generation) return;
-                    result = readPack(id, new TextDecoder().decode(json), png, gioInflate);
+                    const jsonPath = GLib.build_filenamev([from, 'pet.json']);
+                    const sheetPath = GLib.build_filenamev([from, 'sheet.png']);
+                    const key = packKey(
+                        from,
+                        await stamp(jsonPath, PACK_LIMITS.jsonBytes, cancellable),
+                        await stamp(sheetPath, PACK_LIMITS.sheetBytes, cancellable),
+                    );
+                    const last = this.#decoded.get(id, key);
+                    if (last !== undefined) {
+                        result = last;
+                        kept = true;
+                    } else {
+                        const json = await load(jsonPath, cancellable);
+                        const png = await load(sheetPath, cancellable);
+                        if (generation !== this.#generation) return;
+                        try {
+                            result = readPack(id, new TextDecoder().decode(json), png, gioInflate);
+                        } catch (e) {
+                            result = { ok: false, problem: e instanceof Error ? e.message : String(e) };
+                        }
+                        // Kept whatever it says: the same bytes decode to the same answer.
+                        // A file that could not be found or read is not, and is tried again.
+                        this.#decoded.set(id, key, result);
+                    }
                 } catch (e) {
                     if (e instanceof GLib.Error && e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) return;
                     result = { ok: false, problem: e instanceof Error ? e.message : String(e) };
                 }
-                if (result.ok) {
+                if (kept) {
+                    // Said when it was decoded; a reading of the folder repeats nothing.
+                    if (result.ok) listing.pets.push({ pack: result.pack, from });
+                    else listing.problems.push({ id, from, problem: result.problem });
+                } else if (result.ok) {
                     const { pack } = result;
                     listing.pets.push({ pack, from });
                     info(
@@ -243,6 +295,7 @@ export class PetPacks {
         }
         if (generation !== this.#generation || !this.#running) return;
         this.#cancellable = null;
+        this.#decoded.keepOnly(read);
         this.#listing = listing;
         this.#watch(listing);
         const first = !this.#ready;

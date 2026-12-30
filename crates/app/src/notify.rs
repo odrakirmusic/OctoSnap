@@ -48,8 +48,11 @@ pub fn capture_outcome(app: &adw::Application, outcome: &Outcome, enabled: bool)
         crate::prefs::present(crate::prefs::PACKS);
         return true;
     }
+    // Before the rest, and whatever it says: a failure always speaks, card or no card, and
+    // a copy that worked must not be all the user hears of a save that did not.
+    let failed = output_failed(app, outcome);
     let Some((title, body)) = describe(outcome) else {
-        return false;
+        return failed;
     };
     let text = outcome.recognised.is_some();
     if !enabled && !text {
@@ -232,6 +235,7 @@ pub fn unavailable(app: &adw::Application, action: &str, milestone: &str) {
 /// What the outputs a recording's plan held for its card came to, once the card has gone
 /// and they have run (D113). Nothing is on screen by then to say where the GIF went.
 pub fn recording_saved(app: &adw::Application, outcome: &Outcome, enabled: bool) {
+    output_failed(app, outcome);
     let (title, body) = match (&outcome.saved_to, outcome.copied) {
         (Some(path), true) => ("GIF saved and copied", Some(display_name(path))),
         (Some(path), false) => ("GIF saved", Some(display_name(path))),
@@ -248,6 +252,27 @@ pub fn recording_saved(app: &adw::Application, outcome: &Outcome, enabled: bool)
     }
     notification.set_priority(gio::NotificationPriority::Low);
     app.send_notification(None, &notification);
+}
+
+/// Says, through [`action_failed`], that a plan's copy or save did not happen. True when
+/// there was anything to say.
+fn output_failed(app: &adw::Application, outcome: &Outcome) -> bool {
+    let Some((action, reason)) = failure(outcome) else {
+        return false;
+    };
+    action_failed(app, action, &reason);
+    true
+}
+
+/// [`output_failed`]'s words: the action that failed and why, both when both did.
+#[must_use]
+pub fn failure(outcome: &Outcome) -> Option<(&'static str, String)> {
+    match (&outcome.save_failed, &outcome.copy_failed) {
+        (Some(save), Some(copy)) => Some(("Save and Copy", format!("{save}\n{copy}"))),
+        (Some(save), None) => Some(("Save", save.clone())),
+        (None, Some(copy)) => Some(("Copy", copy.clone())),
+        (None, None) => None,
+    }
 }
 
 /// The message for an outcome, or `None` when the user can already see what happened.
@@ -290,8 +315,9 @@ pub fn describe(outcome: &Outcome) -> Option<(String, Option<String>)> {
         (Some(path), true) => Some((format!("{noun} saved and copied"), Some(display_name(path)))),
         (Some(path), false) => Some((format!("{noun} saved"), Some(display_name(path)))),
         (None, true) => Some((format!("{noun} copied"), None)),
-        // Nothing happened that the user asked for. The flow has already logged why, and
-        // an empty after-capture set is a configuration the user chose.
+        // Nothing happened that the user asked for: either the after-capture set was empty,
+        // a configuration the user chose, or what it asked for failed, which [`failure`]
+        // says instead.
         (None, false) => None,
     }
 }
@@ -358,6 +384,27 @@ mod tests {
         let no_card_yet = Outcome { card_shown: false, copied: true, ..outcome() };
         let (title, _) = describe(&no_card_yet).expect("something must tell the user");
         assert_eq!(title, "Screenshot copied");
+    }
+
+    /// A failed output speaks even beside a card, and a copy that worked does not hide a
+    /// save that did not.
+    #[test]
+    fn a_failed_save_or_copy_is_reported_card_or_no_card() {
+        assert_eq!(failure(&outcome()), None);
+        let save =
+            Outcome { card_shown: true, save_failed: Some("disk full".to_owned()), ..outcome() };
+        assert_eq!(failure(&save), Some(("Save", "disk full".to_owned())));
+        let copied_not_saved =
+            Outcome { copied: true, save_failed: Some("disk full".to_owned()), ..outcome() };
+        assert_eq!(failure(&copied_not_saved), Some(("Save", "disk full".to_owned())));
+        let both = Outcome {
+            save_failed: Some("disk full".to_owned()),
+            copy_failed: Some("no shell".to_owned()),
+            ..outcome()
+        };
+        assert_eq!(failure(&both), Some(("Save and Copy", "disk full\nno shell".to_owned())));
+        let copy = Outcome { copy_failed: Some("no shell".to_owned()), ..outcome() };
+        assert_eq!(failure(&copy), Some(("Copy", "no shell".to_owned())));
     }
 
     #[test]

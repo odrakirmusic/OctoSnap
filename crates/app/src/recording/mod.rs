@@ -192,6 +192,10 @@ pub struct Recorder {
     /// A `start` is between its first check and the recording it builds, so a second
     /// `start` in that window is refused rather than building a second recording.
     starting: Cell<bool>,
+    /// A Stop that arrived while a `start` was under way, before there was an `active`
+    /// recording to stop. The recording may already be keeping frames by then, so the
+    /// Stop is kept for the moment it is.
+    stop_pending: Cell<bool>,
     ticker: RefCell<Option<glib::SourceId>>,
 }
 
@@ -213,7 +217,7 @@ impl Drop for Counted<'_> {
 }
 
 /// Holds a flag up for as long as it lives.
-struct Raised<'a>(&'a Cell<bool>);
+pub(crate) struct Raised<'a>(pub(crate) &'a Cell<bool>);
 
 impl Drop for Raised<'_> {
     fn drop(&mut self) {
@@ -232,6 +236,7 @@ impl Recorder {
             arming: Cell::new(0),
             arming_now: Cell::new(0),
             starting: Cell::new(false),
+            stop_pending: Cell::new(false),
             ticker: RefCell::new(None),
         })
     }
@@ -240,6 +245,13 @@ impl Recorder {
     #[must_use]
     pub fn is_recording(&self) -> bool {
         self.active.borrow().is_some()
+    }
+
+    /// True while a recording is being started and is not running yet. A Stop then is
+    /// kept for when it is ([`Self::stop`]).
+    #[must_use]
+    pub fn is_starting(&self) -> bool {
+        self.starting.get()
     }
 
     /// Sets a recording up without starting it, for the extension to begin when its
@@ -312,6 +324,13 @@ impl Recorder {
     /// the overlay was closed.
     pub fn disarm(self: &Rc<Self>) {
         self.disarm_run(self.arming.get(), "it was cancelled");
+        // An arming still opening its session has nothing in `armed` to take yet. Moving
+        // the generation on is what makes it give the session back when it gets there,
+        // rather than holding it, and Mutter's indicator, for a countdown already cancelled.
+        if self.arming_now.get() > 0 {
+            info!("disarming an arming still under way");
+            self.arming.set(self.arming.get() + 1);
+        }
     }
 
     fn disarm_run(self: &Rc<Self>, run: u64, why: &str) {
@@ -342,6 +361,8 @@ impl Recorder {
             return;
         }
         let _starting = Raised(&self.starting);
+        // A Stop kept by a start that then failed is not this start's.
+        self.stop_pending.set(false);
 
         // An arming still under way is, nearly always, the recording this request is for:
         // the All-In-One toolbar sends `arm-record` and `record` back to back. Waiting for
@@ -448,6 +469,13 @@ impl Recorder {
         *self.ticker.borrow_mut() = Some(id);
 
         info!(path = %path.display(), width = plan.output.width, height = plan.output.height, "recording started");
+        // Stop was pressed while the recording was being started: it is running now, so
+        // that Stop is honoured rather than lost, and there is no pill to build for it.
+        if self.stop_pending.replace(false) {
+            info!("a Stop arrived while the recording started; stopping it now");
+            self.request_stop();
+            return;
+        }
         // Spawned: the pill below is the user's control, and it should not wait on a sound.
         {
             let flow = Rc::clone(&self.flow);
@@ -548,6 +576,10 @@ impl Recorder {
     async fn stop(self: &Rc<Self>) {
         self.stop_ticker();
         let Some(active) = self.active.borrow_mut().take() else {
+            if self.starting.get() {
+                info!("a Stop while the recording starts; kept for when it runs");
+                self.stop_pending.set(true);
+            }
             return;
         };
         let bridge = self.flow.bridge().clone();
@@ -578,7 +610,9 @@ impl Recorder {
                     "recorded"
                 );
                 let capture = build_capture(gif, kept.duration, frame, scale, display);
-                write_twin(&capture);
+                // The recording's twin, so the spool entry is self-describing the way a
+                // screenshot's is (`spec/10` §8) even if the app dies before the card closes.
+                crate::import::write_twin(&capture);
                 let outcome = self.flow.handle(&capture).await;
                 // `ACT-05`: a plan with no card, or a card the stack refused, leaves
                 // nothing on screen to say where the recording went.
@@ -782,19 +816,6 @@ fn build_capture(
         external: false,
         linebreaks: None,
         project: None,
-    }
-}
-
-/// Writes the recording's twin, so the spool entry is self-describing the way a
-/// screenshot's is (`spec/10` §8) even if the app dies before the card closes.
-fn write_twin(capture: &CaptureResult) {
-    match serde_json::to_vec_pretty(capture) {
-        Ok(bytes) => {
-            if let Err(e) = std::fs::write(&capture.meta_path, bytes) {
-                warn!(path = %capture.meta_path.display(), "could not write the twin: {e}");
-            }
-        }
-        Err(e) => warn!("could not serialise the twin: {e}"),
     }
 }
 

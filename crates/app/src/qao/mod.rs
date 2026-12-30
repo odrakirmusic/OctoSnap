@@ -80,6 +80,35 @@ struct Entry {
     /// The document a closed editor left on this card, when its picture is a render of
     /// one (D108): what the card's Annotate opens instead of the flattened picture.
     held: Option<Held>,
+    /// A save of this card is under way: a chooser is open or a file is being written.
+    saving: Rc<Cell<bool>>,
+}
+
+/// A card's save under way, ended when dropped.
+struct Saving(Rc<Cell<bool>>);
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// A card's auto-close held for an open save chooser, released when dropped.
+struct Choosing(std::rc::Weak<card::Card>);
+
+impl Choosing {
+    fn hold(card: &Rc<card::Card>) -> Self {
+        card.set_hold(|h| h.choosing = true);
+        Self(Rc::downgrade(card))
+    }
+}
+
+impl Drop for Choosing {
+    fn drop(&mut self) {
+        if let Some(card) = self.0.upgrade() {
+            card.set_hold(|h| h.choosing = false);
+        }
+    }
 }
 
 /// An edited document parked on a card, and where its capture came from.
@@ -107,6 +136,12 @@ struct Doomed {
     /// The copy in the pictures folder, when the after-capture plan made one. This is the
     /// file `spec/04` §3 means by "the saved file"; the spool copy goes with it.
     saved_to: Option<std::path::PathBuf>,
+    /// The document the card carried, so Undo brings back objects and not a flat render
+    /// (D108). Its original is filed only when the trash is carried out.
+    held: Option<Held>,
+    /// What a recording's plan held back for the card (D113), taken from the flow so the
+    /// close drops nothing: Undo hands it back, and the trash carried out lets it go.
+    plan: Option<crate::flow::Held>,
 }
 
 pub struct Qao<B: ShellBridge + 'static> {
@@ -143,6 +178,8 @@ pub struct Qao<B: ShellBridge + 'static> {
     pins: RefCell<Option<Rc<crate::pin::Pins<B>>>>,
     /// Captures whose deletion is inside `spec/04` §3's undo window.
     pending_trash: RefCell<PendingTrash<Doomed>>,
+    /// The height of the work area the stack stands in, as last reported by the extension.
+    work_height: Cell<Option<i32>>,
     /// A handle to `self`, so work can be deferred onto the main loop from `&self`.
     ///
     /// `CardHost`'s methods take `&self` -- a card holds `Weak<dyn CardHost>` and cannot
@@ -179,9 +216,11 @@ impl<B: ShellBridge + 'static> Qao<B> {
             closing: RefCell::new(Vec::new()),
             pins: RefCell::new(None),
             pending_trash: RefCell::new(PendingTrash::new()),
+            work_height: Cell::new(None),
             me: RefCell::new(std::rc::Weak::new()),
         });
         *qao.me.borrow_mut() = Rc::downgrade(&qao);
+        qao.refresh_work_area();
         qao
     }
 
@@ -227,14 +266,24 @@ impl<B: ShellBridge + 'static> Qao<B> {
     /// Every capture file a card on screen still needs, for the history janitor: a spool
     /// file a window holds must not be swept out from under it. A card carrying a
     /// document needs the capture the document is drawn on as well as its own picture.
+    ///
+    /// And every capture in `spec/04` §3's undo window, which has no card any more and is
+    /// not gone yet. Left out, a sweep inside those three seconds took it for a capture
+    /// nobody had closed: it was filed in the history the user had just sent it away from,
+    /// and its spool copy removed, so that Undo brought back a card with no picture.
     #[must_use]
     pub fn open_paths(&self) -> Vec<std::path::PathBuf> {
         let entries = self.entries.borrow();
-        let bases = entries.values().filter_map(|e| e.held.as_ref());
+        let doomed = self.pending_trash.borrow();
+        let bases = entries
+            .values()
+            .filter_map(|e| e.held.as_ref())
+            .chain(doomed.iter().filter_map(|doomed| doomed.held.as_ref()));
         entries
             .values()
             .map(|e| e.card.capture.path.clone())
             .chain(bases.map(|held| held.document.capture.path.clone()))
+            .chain(doomed.iter().map(|doomed| doomed.capture.path.clone()))
             .collect()
     }
 
@@ -292,6 +341,8 @@ impl<B: ShellBridge + 'static> Qao<B> {
             warn!(?id, "no capture behind the card to save");
             return;
         };
+        // One chooser per card: a second would be a second file for one press too many.
+        let Some(saving) = self.start_saving(id) else { return };
         info!(?id, "asking where to save the card");
         let flow = Rc::clone(&self.flow);
         // A GIF still in frames starts writing now, while the user picks a name, and the
@@ -301,8 +352,13 @@ impl<B: ShellBridge + 'static> Qao<B> {
         {
             card.follow_render();
         }
+        // The auto-close timer waits for the answer, or the card could time out and take
+        // the capture with it while the user is still typing a name. Released when this
+        // future ends, on whichever path it ends.
+        let choosing = self.card(id).map(|card| Choosing::hold(&card));
         let (qao, app) = (self.weak(), self.app.clone());
         glib::spawn_future_local(async move {
+            let _held = (saving, choosing);
             let dialog = gtk::FileDialog::builder()
                 .title(save_title(&capture))
                 .initial_name(flow.suggested_name(&capture))
@@ -314,15 +370,19 @@ impl<B: ShellBridge + 'static> Qao<B> {
                         warn!("the chooser returned a file with no path");
                         return;
                     };
-                    match flow.save_capture_as(&capture, &path).await {
-                        Ok(path) => info!(path = %path.display(), "card saved as"),
+                    let saved = match flow.save_capture_as(&capture, &path).await {
+                        Ok(path) => {
+                            info!(path = %path.display(), "card saved as");
+                            path
+                        }
                         Err(e) => {
                             warn!("card save-as failed: {e}");
                             notify::action_failed(&app, "Save", &e.to_string());
                             return;
                         }
-                    }
+                    };
                     if let Some(qao) = qao.upgrade() {
+                        qao.record_saved(id, saved);
                         qao.close(id, CloseReason::ActionTaken);
                     }
                 }
@@ -385,6 +445,7 @@ impl<B: ShellBridge + 'static> Qao<B> {
                 landed: Rect::empty(),
                 saved_to: saved_to.map(std::path::Path::to_path_buf),
                 held,
+                saving: Rc::default(),
             },
         );
 
@@ -402,27 +463,59 @@ impl<B: ShellBridge + 'static> Qao<B> {
         let doomed = self.stack.borrow().evict_for(work_height, height);
         for id in doomed {
             info!(id, "closing the oldest card to make room");
+            // Out of the stack now rather than at the deferred close: a card shown on the
+            // same turn would otherwise find it still there and ask for its close again.
+            self.stack.borrow_mut().remove(id);
             self.close(id, CloseReason::Evicted);
         }
     }
 
-    /// The work area the stack is measured against.
+    /// How many cards at the configured size the stack shows at once.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        let step = self.config.borrow().size_step;
+        Stack::capacity(self.work_area_height(), octosnap_core::qao::card_size(step).height)
+    }
+
+    /// The height of the work area the stack stands in, as the extension last reported
+    /// it for the monitor the cards are placed on (`stack_work_height`).
     ///
-    /// Read from GDK rather than from the extension: this is only used to decide how many
-    /// cards fit, the answer changes with the monitor the pointer is on, and a D-Bus round
-    /// trip on the capture path to learn a number that is about to be approximate anyway
-    /// would cost more than it is worth. The extension still owns the actual placement,
-    /// where the exact work area does matter.
+    /// The last report rather than a fresh one: a D-Bus round trip on the capture path to
+    /// learn a number that is about to be approximate anyway would cost more than it is
+    /// worth, and [`Self::refresh_work_area`] renews it each time the stack moves. Until
+    /// the first answer, the shortest monitor's full height from GDK, which can only
+    /// close a card early, never put one off the screen.
     fn work_area_height(&self) -> i32 {
+        if let Some(height) = self.work_height.get() {
+            return height;
+        }
         let Some(display) = gdk::Display::default() else { return 1080 };
         let monitors = display.monitors();
-        let mut best = 0;
+        let mut shortest: Option<i32> = None;
         for index in 0..monitors.n_items() {
             if let Some(monitor) = monitors.item(index).and_downcast::<gdk::Monitor>() {
-                best = best.max(monitor.geometry().height());
+                let height = monitor.geometry().height();
+                shortest = Some(shortest.map_or(height, |s| s.min(height)));
             }
         }
-        if best > 0 { best } else { 1080 }
+        shortest.filter(|h| *h > 0).unwrap_or(1080)
+    }
+
+    /// Asks the extension for the work area the stack stands in, for the next eviction.
+    fn refresh_work_area(self: &Rc<Self>) {
+        let qao = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let Some(qao) = qao.upgrade() else { return };
+            match qao.flow.bridge().monitors().await {
+                Ok(monitors) => {
+                    let follow = qao.config.borrow().follow_pointer;
+                    if let Some(height) = octosnap_core::qao::stack_work_height(&monitors, follow) {
+                        qao.work_height.set(Some(height));
+                    }
+                }
+                Err(e) => debug!("could not read the work area for the stack: {e}"),
+            }
+        });
     }
 
     /// Reflows on the next main-loop turn.
@@ -451,6 +544,7 @@ impl<B: ShellBridge + 'static> Qao<B> {
         if placements.is_empty() {
             return;
         }
+        self.refresh_work_area();
         let config = *self.config.borrow();
 
         for (id, offset) in placements {
@@ -521,6 +615,26 @@ impl<B: ShellBridge + 'static> Qao<B> {
                 }
             }
         });
+    }
+
+    /// Marks a card's save as under way, or `None` when one already is.
+    fn start_saving(&self, id: CardId) -> Option<Saving> {
+        let entries = self.entries.borrow();
+        let flag = &entries.get(&id)?.saving;
+        if flag.replace(true) {
+            info!(id, "a save of this card is already under way");
+            return None;
+        }
+        Some(Saving(Rc::clone(flag)))
+    }
+
+    /// A card's own save wrote `path`: its close files the capture as saved, as `spec/04`
+    /// §7 asks, so "keep saved captures" decides whether it is filed at all and a card
+    /// restored from the history offers Trash rather than a second Save.
+    fn record_saved(&self, id: CardId, path: std::path::PathBuf) {
+        if let Some(entry) = self.entries.borrow_mut().get_mut(&id) {
+            entry.saved_to = Some(path);
+        }
     }
 
     fn card(&self, id: CardId) -> Option<Rc<card::Card>> {
@@ -594,7 +708,18 @@ impl<B: ShellBridge + 'static> Qao<B> {
         // is in exactly one place). The in-memory ring is the session without a store.
         let history = self.history.borrow().clone();
         let restored = match &history {
-            Some(history) => history.last_filed().and_then(|entry| history.take(&entry.id)),
+            // An entry whose files are gone is dropped by `take`; the one filed before it
+            // is the next to try. One that could not be restored but is still there stops
+            // the search, so a failure is reported rather than skipped past.
+            Some(history) => loop {
+                let Some(entry) = history.last_filed() else { break None };
+                if let Some(taken) = history.take(&entry.id) {
+                    break Some(taken);
+                }
+                if history.get(&entry.id).is_some() {
+                    break None;
+                }
+            },
             None => self.recent.borrow_mut().pop(),
         };
         let Some((capture, saved_to)) = restored else {
@@ -639,15 +764,33 @@ impl<B: ShellBridge + 'static> Qao<B> {
             history.file(capture, saved_to, None, in_use_elsewhere);
         } else {
             info!(path = %capture.path.display(), "closed without filing: saved, and history does not keep saved captures");
-            if !in_use_elsewhere {
+            if in_use_elsewhere {
+                // The spool copy stays for its other reader, but without its twin: a spool
+                // file with a twin and no entry is what the janitor files as abandoned, and
+                // this capture was deliberately not filed. Twin-less, it is cleared as a
+                // derived file once nothing holds it.
+                if history.owns(&capture.meta_path)
+                    && let Err(e) = std::fs::remove_file(&capture.meta_path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    warn!(path = %capture.meta_path.display(), "could not remove the twin: {e}");
+                }
+            } else {
+                // Only the spool's own files: the capture's paths came from outside.
                 for path in [&capture.path, &capture.meta_path] {
+                    if !history.owns(path) {
+                        continue;
+                    }
                     if let Err(e) = std::fs::remove_file(path)
                         && e.kind() != std::io::ErrorKind::NotFound
                     {
                         warn!(path = %path.display(), "could not remove the spool copy: {e}");
                     }
                 }
-                octosnap_media::reel::remove(&octosnap_media::reel::beside(&capture.path));
+                let reel = octosnap_media::reel::beside(&capture.path);
+                if history.owns(&reel) {
+                    octosnap_media::reel::remove(&reel);
+                }
             }
         }
     }
@@ -707,6 +850,11 @@ impl<B: ShellBridge + 'static> Qao<B> {
             return;
         };
         self.app.withdraw_notification(&notify::trash_id(token));
+        // The render goes; the capture it was drawn on goes where its card's close would
+        // have sent it, now that there is no Undo to bring the card back (D108).
+        if let Some(held) = &doomed.held {
+            self.file_original(&held.origin);
+        }
 
         // The saved copy first, because it is the one `spec/04` §3 names and the one the
         // user can find again. The spool copy goes too: leaving it would mean a capture
@@ -723,13 +871,26 @@ impl<B: ShellBridge + 'static> Qao<B> {
         crate::recording::render::cancel(&doomed.capture.path);
         let reel = octosnap_media::reel::beside(&doomed.capture.path);
         let reel = reel.is_dir().then_some(reel);
-        for (path, keep) in [
-            (doomed.saved_to.as_deref(), true),
-            (Some(doomed.capture.path.as_path()), doomed.saved_to.is_none()),
-            (reel.as_deref(), doomed.saved_to.is_none()),
-            (Some(doomed.capture.meta_path.as_path()), false),
+        // The spool's paths came from outside -- a D-Bus caller, a twin, a record -- so
+        // only the app's own files are touched; the saved copy is the one the user wrote.
+        let spool = self
+            .history
+            .borrow()
+            .as_ref()
+            .map_or_else(crate::history::History::default_spool, |history| {
+                history.spool().to_path_buf()
+            });
+        for (path, keep, own) in [
+            (doomed.saved_to.as_deref(), true, false),
+            (Some(doomed.capture.path.as_path()), doomed.saved_to.is_none(), true),
+            (reel.as_deref(), doomed.saved_to.is_none(), true),
+            (Some(doomed.capture.meta_path.as_path()), false, true),
         ] {
             let Some(path) = path else { continue };
+            if own && !crate::history::owned_by(&spool, path) {
+                warn!(path = %path.display(), "not removed: outside the app's own directories");
+                continue;
+            }
             let file = gtk::gio::File::for_path(path);
             let result = if keep {
                 file.trash(gtk::gio::Cancellable::NONE)
@@ -738,6 +899,18 @@ impl<B: ShellBridge + 'static> Qao<B> {
             };
             match result {
                 Ok(()) => info!(path = %path.display(), trashed = keep, "trash carried out"),
+                // The recoverable copy did not reach the bin, so nothing after it goes
+                // either: deleting the spool copy or the twin now would leave the capture
+                // in neither the bin nor the history. With its twin, the janitor files it.
+                Err(e) if keep => {
+                    warn!(path = %path.display(), "could not move the file to the trash: {e}");
+                    notify::action_failed(
+                        &self.app,
+                        "Move to Trash",
+                        &format!("{e}. Nothing was deleted."),
+                    );
+                    return;
+                }
                 Err(e) => warn!(path = %path.display(), "could not remove the file: {e}"),
             }
         }
@@ -751,7 +924,7 @@ impl<B: ShellBridge + 'static> Qao<B> {
         };
         self.app.withdraw_notification(&notify::trash_id(token));
         info!(token, "trash undone");
-        self.show(&doomed.capture, doomed.saved_to.as_deref())
+        self.bring_back(doomed)
     }
 
     /// The newest pending deletion, for an undo with no token to offer.
@@ -761,7 +934,22 @@ impl<B: ShellBridge + 'static> Qao<B> {
             return false;
         };
         info!("trash undone");
-        self.show(&doomed.capture, doomed.saved_to.as_deref())
+        self.bring_back(doomed)
+    }
+
+    /// Puts an undone trash back as the card it was: its document, and what the plan held
+    /// for it, which the card's close runs if it is left untouched (D113).
+    fn bring_back(self: &Rc<Self>, doomed: Doomed) -> bool {
+        let Doomed { capture, saved_to, held, plan } = doomed;
+        if let Some(plan) = plan {
+            self.flow.hold_again(&capture.path, plan);
+        }
+        let shown = self.show_held(&capture, saved_to.as_deref(), held).is_some();
+        if !shown {
+            // No card to close, so nothing would ever run or drop it.
+            self.flow.release(&capture.path);
+        }
+        shown
     }
 
     /// Drops a card, animating it out first when the reason calls for one.
@@ -856,6 +1044,7 @@ impl<B: ShellBridge + 'static> Qao<B> {
         let pin_app = app.clone();
         let pinner = self.pins.borrow().clone();
         let refresher = self.pins.borrow().clone();
+        let asker = self.pins.borrow().clone();
         let pick_flow = Rc::clone(&self.flow);
         let read_flow = Rc::clone(&self.flow);
 
@@ -929,6 +1118,9 @@ impl<B: ShellBridge + 'static> Qao<B> {
                 let paths: Vec<&std::path::Path> =
                     sources.iter().map(std::path::PathBuf::as_path).collect();
                 pins.refresh(&paths, &capture);
+            }),
+            pins_showing: Box::new(move |sources| {
+                asker.as_ref().is_some_and(|pins| pins.shows(sources))
             }),
             // `spec/10` §3.1's `PickColor`, through the same bridge every other call
             // takes. An extension that predates the method answers `Unsupported`, which
@@ -1029,6 +1221,12 @@ impl<B: ShellBridge + 'static> Qao<B> {
     /// its way out -- with the copy it had on disk, so the card offers what it offered
     /// before -- because a capture is in exactly one place (D47).
     fn return_to_stack(self: &Rc<Self>, capture: &CaptureResult, saved_to: Option<&Path>) {
+        // A card restored while the editor was open shows this capture already. A second
+        // card for one file means two closes filing it, and the second finds it gone.
+        if self.entries.borrow().values().any(|e| e.card.capture.path == capture.path) {
+            info!(path = %capture.path.display(), "a card shows the capture already; no second one");
+            return;
+        }
         let history = self.history.borrow().clone();
         let taken = history.as_ref().and_then(|history| {
             let id = octosnap_core::history::id_of(capture)?;
@@ -1279,10 +1477,15 @@ impl<B: ShellBridge + 'static> Qao<B> {
     /// [`Self::open_project`], for a render of one (D167): a card or a history entry whose
     /// picture is the project's lends that picture, as any capture does, and gets it back.
     fn open_project_from(&self, path: &std::path::Path, origin: Origin) -> bool {
-        let into = glib::user_cache_dir()
-            .join("octosnap")
-            .join("projects")
-            .join(path.file_stem().unwrap_or_default());
+        // One directory in the cache per project file, named by its stem and its full path,
+        // so two projects called alike in different folders do not share their pictures.
+        let projects = glib::user_cache_dir().join("octosnap").join("projects");
+        // The pictures unpacked here are captures, private as the spool is.
+        match std::fs::create_dir_all(&projects) {
+            Ok(()) => crate::history::make_private(&projects),
+            Err(e) => warn!(dir = %projects.display(), "could not create the projects cache: {e}"),
+        }
+        let into = projects.join(octosnap_scene::project::unpack_name(path));
         let opened = match octosnap_scene::project::read(path, &into) {
             Ok(opened) => opened,
             Err(e) => {
@@ -1462,6 +1665,9 @@ impl<B: ShellBridge + 'static> CardHost for Qao<B> {
             return;
         }
         let Some(capture) = self.capture_of(id) else { return };
+        // The card stays up while a GIF is written first, its Save pill and Ctrl+S still
+        // live: a second press would wait on the same render and then save a second file.
+        let Some(saving) = self.start_saving(id) else { return };
         let flow = Rc::clone(&self.flow);
         // A recording whose GIF is still frames: the card stays, its badge counting the
         // render, until the file is written and saved -- gone at once, it would leave a
@@ -1475,10 +1681,12 @@ impl<B: ShellBridge + 'static> CardHost for Qao<B> {
         if writes_first {
             let qao = self.weak();
             glib::spawn_future_local(async move {
+                let _saving = saving;
                 match flow.save_capture(&capture).await {
                     Ok(path) => {
                         info!(path = %path.display(), "card saved");
                         if let Some(qao) = qao.upgrade() {
+                            qao.record_saved(id, path);
                             qao.close_saved(id);
                         }
                     }
@@ -1490,16 +1698,28 @@ impl<B: ShellBridge + 'static> CardHost for Qao<B> {
             });
             return;
         }
+        // The close waits for the file, so it knows where the capture was saved. It closes
+        // whichever way the save ends, as it always has.
+        let qao = self.weak();
         glib::spawn_future_local(async move {
-            match flow.save_capture(&capture).await {
-                Ok(path) => info!(path = %path.display(), "card saved"),
+            let _saving = saving;
+            let saved = match flow.save_capture(&capture).await {
+                Ok(path) => {
+                    info!(path = %path.display(), "card saved");
+                    Some(path)
+                }
                 Err(e) => {
                     warn!("card save failed: {e}");
                     notify::action_failed(&app, "Save", &e.to_string());
+                    None
                 }
+            };
+            let Some(qao) = qao.upgrade() else { return };
+            if let Some(path) = saved {
+                qao.record_saved(id, path);
             }
+            qao.close(id, CloseReason::ActionTaken);
         });
-        self.close(id, CloseReason::ActionTaken);
     }
 
     /// `spec/04` §3: "Annotate (Ctrl+E) | Opens the editor with the file; card closes."
@@ -1580,11 +1800,12 @@ impl<B: ShellBridge + 'static> CardHost for Qao<B> {
     /// survives the card closing -- which an in-card toast could not, since the card is
     /// the thing being dismissed.
     fn trash(&self, id: CardId) {
-        let Some((capture, saved_to)) = self
-            .entries
-            .borrow()
-            .get(&id)
-            .map(|entry| (entry.card.capture.clone(), entry.saved_to.clone()))
+        // The document leaves the card now, before the close, so the close does not file
+        // its original: Undo within the window brings both back as they were.
+        let Some((capture, saved_to, held)) =
+            self.entries.borrow_mut().get_mut(&id).map(|entry| {
+                (entry.card.capture.clone(), entry.saved_to.clone(), entry.held.take())
+            })
         else {
             return;
         };
@@ -1595,7 +1816,8 @@ impl<B: ShellBridge + 'static> CardHost for Qao<B> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "the screenshot".to_owned());
 
-        let token = self.pending_trash.borrow_mut().push(Doomed { capture, saved_to });
+        let plan = self.flow.release(&capture.path);
+        let token = self.pending_trash.borrow_mut().push(Doomed { capture, saved_to, held, plan });
         debug!(id, token, "trash");
         notify::trashed(&self.app, token, &name);
 

@@ -54,7 +54,11 @@ pub fn snippet(text: &str, terms: &[String], width: usize) -> Option<String> {
     for line in text.lines() {
         let line = line.trim();
         let lower = line.to_lowercase();
-        let Some(at) = terms.iter().filter_map(|term| lower.find(term.as_str())).min() else {
+        let Some((at, term)) = terms
+            .iter()
+            .filter_map(|term| lower.find(term.as_str()).map(|at| (at, term)))
+            .min_by_key(|(at, _)| *at)
+        else {
             continue;
         };
         let chars: Vec<char> = line.chars().collect();
@@ -64,22 +68,26 @@ pub fn snippet(text: &str, terms: &[String], width: usize) -> Option<String> {
         // Where the term starts, in characters, measured on the lower-cased line; a letter
         // whose lower case is longer can move it by a character, which a snippet can bear.
         let start_char = lower[..at].chars().count().min(chars.len());
+        let end_char = (start_char + term.chars().count()).min(chars.len());
         // The term a third of the way in, so the words before it say what it is about.
         let mut from = start_char.saturating_sub(width / 3);
         let mut to = (from + width).min(chars.len());
         from = to.saturating_sub(width);
-        // Whole words: back to a space at either end, unless that loses half the room.
+        // Whole words: back to a space at either end, unless that loses half the room or
+        // would cut into the term itself. `position` and `rposition` count from `from`.
         if from > 0
             && let Some(space) = chars[from..to].iter().position(|c| c.is_whitespace())
             && space < width / 2
+            && from + space < start_char
         {
             from += space + 1;
         }
         if to < chars.len()
             && let Some(space) = chars[from..to].iter().rposition(|c| c.is_whitespace())
-            && to - space < width / 2
+            && to - (from + space) < width / 2
+            && from + space >= end_char
         {
-            to = space;
+            to = from + space;
         }
         let mut out = String::new();
         if from > 0 {
@@ -190,5 +198,52 @@ mod tests {
         let cut = snippet(line, &terms("invoice"), 30).expect("a snippet");
         assert!(cut.starts_with("Invoice"), "{cut}");
         assert!(cut.ends_with('\u{2026}'), "{cut}");
+    }
+
+    /// The term early, in the middle and late in a long line: always whole, and the ends
+    /// of the snippet cut at spaces where there is one to cut at.
+    #[test]
+    fn the_term_is_never_cut_wherever_it_is_in_the_line() {
+        let words = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+            "juliett", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo",
+            "sierra", "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu",
+        ];
+        for at in [1, 6, 12, 18, 24] {
+            let mut line: Vec<&str> = words.to_vec();
+            line.insert(at, "authorization");
+            let line = line.join(" ");
+            for width in [30, 40, 60] {
+                let cut = snippet(&line, &terms("authorization"), width).expect("a snippet");
+                assert!(cut.contains("authorization"), "at {at}, width {width}: {cut}");
+                assert!(cut.chars().count() <= width + 2, "{cut}");
+                let inner = cut.trim_matches('\u{2026}');
+                for word in inner.split_whitespace() {
+                    assert!(line.split_whitespace().any(|w| w == word), "{word} in {cut}");
+                }
+            }
+        }
+    }
+
+    /// A term a little way in, inside a longer word, with a long word after it: the space
+    /// after the word is where the snippet ends, not a point inside the term.
+    #[test]
+    fn a_term_a_little_way_in_ends_after_the_term() {
+        let line = format!(
+            "Please renew it in time: authorization{} {} end of the line",
+            "x".repeat(11),
+            "y".repeat(30)
+        );
+        let cut = snippet(&line, &terms("authorization"), 60).expect("a snippet");
+        assert!(cut.ends_with(&format!("authorization{}\u{2026}", "x".repeat(11))), "{cut}");
+    }
+
+    /// A word longer than the room before the term, with the term at its end, is not a
+    /// reason to start the snippet after the term.
+    #[test]
+    fn a_long_word_before_the_term_does_not_push_the_start_past_it() {
+        let line = format!("{}key and then a good many more words after it", "x".repeat(40));
+        let cut = snippet(&line, &terms("key"), 30).expect("a snippet");
+        assert!(cut.contains("key"), "{cut}");
     }
 }

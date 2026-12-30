@@ -52,6 +52,11 @@ export class CardsAside {
         if (this.#watched.size > 0) info(`${this.#watched.size} card(s) aside for a selection`);
     }
 
+    /** Whether there was any card to hide, and so anything new for the stage to paint. */
+    get any(): boolean {
+        return this.#watched.size > 0;
+    }
+
     /** Every card back as it was. Safe to call twice. */
     restore(): void {
         if (this.#restored) return;

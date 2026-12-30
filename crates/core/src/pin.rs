@@ -60,7 +60,23 @@ pub fn adjust_zoom(current: f64, notches: f64) -> f64 {
     // Snapped to the step, so ten notches out and ten back land on exactly 1.0 rather
     // than on 0.999 and a pin one pixel short of its capture.
     let steps = ((current + notches * ZOOM_STEP) / ZOOM_STEP).round();
-    (steps * ZOOM_STEP).clamp(ZOOM_MIN, ZOOM_MAX)
+    let next = (steps * ZOOM_STEP).clamp(ZOOM_MIN, ZOOM_MAX);
+    // A pin fitted below `ZOOM_MIN` (`largest_zoom`) must not grow on a "smaller".
+    if notches < 0.0 { next.min(current) } else { next }
+}
+
+/// Splits accumulated scroll into whole notches and what is left over.
+///
+/// A touchpad scrolls in fractions of a notch, and `adjust_zoom` snaps to whole steps, so
+/// a slow two-finger scroll handed over event by event rounds back to where it started
+/// every time and never zooms at all. Adding each event to `pending` and spending only
+/// the whole notches lets the fractions add up. Answers `(notches, remainder)`.
+#[must_use]
+pub fn whole_notches(pending: f64, delta: f64) -> (f64, f64) {
+    let total = pending + delta;
+    // With a little slack, so ten tenths make a notch rather than 0.999….
+    let notches = (total + 1e-9_f64.copysign(total)).trunc();
+    (notches, total - notches)
 }
 
 /// The pin's size at a zoom, never smaller than a pixel a side.
@@ -78,15 +94,36 @@ pub fn zoomed_size(base: Size, zoom: f64) -> Size {
 /// so the toggle has nothing to do on a pin the screen can hold.
 #[must_use]
 pub fn fit_zoom(base: Size, work_area: Rect) -> f64 {
-    if base.width <= 0 || base.height <= 0 {
-        return 1.0;
+    largest_zoom(base, work_area).min(1.0)
+}
+
+/// The largest zoom at which a pin of `base` still fits inside the work area, enlarging
+/// included. `ZOOM_MAX` when either side has no area, since there is nothing to fit.
+///
+/// Floored to the step, so a fitted pin is inside the work area rather than a pixel over
+/// it, and lands on a zoom the +/- keys can reach. The floor is taken on a whole number of
+/// steps with a little slack: `0.7 / 0.1` is `6.999…` in binary, and a plain floor turned a
+/// fit of exactly 70 % into 60 %. Below `ZOOM_MIN` the exact ratio is answered instead of
+/// a step, because a pin that has to fit is better off-step than off-screen -- a long
+/// scrolling capture can need a fifth of its size or less.
+#[must_use]
+pub fn largest_zoom(base: Size, work_area: Rect) -> f64 {
+    if base.width <= 0 || base.height <= 0 || work_area.width <= 0 || work_area.height <= 0 {
+        return ZOOM_MAX;
     }
     let by_width = f64::from(work_area.width) / f64::from(base.width);
     let by_height = f64::from(work_area.height) / f64::from(base.height);
-    // Floored to the step, so a fitted pin is inside the work area rather than a pixel
-    // over it, and lands on a zoom the +/- keys can reach.
-    let fit = by_width.min(by_height).min(1.0);
-    ((fit / ZOOM_STEP).floor() * ZOOM_STEP).clamp(ZOOM_MIN, 1.0)
+    let fit = by_width.min(by_height).min(ZOOM_MAX);
+    let stepped = (fit / ZOOM_STEP + 1e-9).floor() * ZOOM_STEP;
+    if stepped >= ZOOM_MIN { stepped } else { fit }
+}
+
+/// A zoom asked for (`+`, `-`, Shift+scroll, `0`, a fit), held to the range and to what the
+/// work area can show. Kept inside the work area rather than clamped there afterwards:
+/// clamping each side separately is what drew an over-large pin squashed.
+#[must_use]
+pub fn bounded_zoom(base: Size, zoom: f64, work_area: Rect) -> f64 {
+    zoom.clamp(ZOOM_MIN, ZOOM_MAX).min(largest_zoom(base, work_area))
 }
 
 /// How far an arrow key moves a pin.
@@ -142,16 +179,29 @@ pub fn reachable_when_locked(size: Size, rect: Rect) -> bool {
 /// and "it looks like the screen froze there" is exactly the illusion a few pixels of
 /// drift breaks. So the origin is clamped here, where the caller can see it happen,
 /// rather than by the compositor where nobody can.
+///
+/// A capture the work area cannot hold is shrunk by `fit_zoom`, both sides by the same
+/// factor: the picture is drawn to fill the window, so a window clamped side by side is a
+/// picture squashed. `None` for a capture with no area, which has nothing to pin.
 #[must_use]
-pub fn opening_rect(capture: Rect, work_area: Rect) -> Rect {
-    let width = capture.width.min(work_area.width).max(1);
-    let height = capture.height.min(work_area.height).max(1);
-    Rect::new(
-        capture.x.clamp(work_area.x, work_area.x + work_area.width - width),
-        capture.y.clamp(work_area.y, work_area.y + work_area.height - height),
-        width,
-        height,
-    )
+pub fn opening_rect(capture: Rect, work_area: Rect) -> Option<Rect> {
+    if capture.width <= 0 || capture.height <= 0 {
+        return None;
+    }
+    let base = Size::new(capture.width, capture.height);
+    let size = zoomed_size(base, fit_zoom(base, work_area));
+    // A pin still wider than a work area with no width of its own sits at the area's
+    // origin: `clamp` with its ends the wrong way round panics.
+    let left = work_area.x;
+    let top = work_area.y;
+    let right = (work_area.x + work_area.width - size.width).max(left);
+    let bottom = (work_area.y + work_area.height - size.height).max(top);
+    Some(Rect::new(
+        capture.x.clamp(left, right),
+        capture.y.clamp(top, bottom),
+        size.width,
+        size.height,
+    ))
 }
 
 #[cfg(test)]
@@ -236,8 +286,26 @@ mod tests {
         let work = Rect::new(0, 32, 1920, 1168);
         assert_eq!(
             opening_rect(Rect::new(300, 200, 400, 300), work),
-            Rect::new(300, 200, 400, 300)
+            Some(Rect::new(300, 200, 400, 300))
         );
+    }
+
+    /// A capture with no area is refused rather than turned into a one-pixel pin, so the
+    /// caller's "nothing to pin" path can run.
+    #[test]
+    fn a_capture_with_no_area_does_not_open() {
+        let work = Rect::new(0, 32, 1920, 1168);
+        assert_eq!(opening_rect(Rect::new(10, 10, 0, 300), work), None);
+        assert_eq!(opening_rect(Rect::new(10, 10, 300, -4), work), None);
+    }
+
+    /// A work area with no size must not reach `clamp` with its ends reversed, which
+    /// panics; the pin keeps its size and sits at the area's origin.
+    #[test]
+    fn a_work_area_with_no_size_does_not_panic() {
+        let at = opening_rect(Rect::new(50, 60, 400, 300), Rect::new(100, 100, 0, -10))
+            .expect("a capture with area opens");
+        assert_eq!(at, Rect::new(100, 100, 400, 300));
     }
 
     /// `spec/07` §3.1's illusion is that the screen froze. A pin Mutter had to shove back
@@ -246,20 +314,62 @@ mod tests {
     fn a_pin_at_the_edge_is_pulled_inside_before_the_compositor_does_it() {
         let work = Rect::new(0, 32, 1920, 1168);
         // A capture flush with the bottom-right corner of a 1920x1200 panel.
-        let at_edge = opening_rect(Rect::new(1620, 1000, 400, 300), work);
+        let at_edge = opening_rect(Rect::new(1620, 1000, 400, 300), work).expect("has area");
         assert_eq!(at_edge.x + at_edge.width, 1920);
         assert_eq!(at_edge.y + at_edge.height, 1200);
 
         // And one that starts above the panel.
-        let under_panel = opening_rect(Rect::new(10, 0, 400, 300), work);
+        let under_panel = opening_rect(Rect::new(10, 0, 400, 300), work).expect("has area");
         assert_eq!(under_panel.y, 32);
     }
 
+    /// Shrunk by one factor on both sides: the picture fills the window, so a window
+    /// clamped side by side is a squashed picture.
     #[test]
     fn a_capture_larger_than_the_screen_is_shrunk_rather_than_placed_off_it() {
         let work = Rect::new(0, 32, 1920, 1168);
-        let huge = opening_rect(Rect::new(0, 0, 4000, 3000), work);
-        assert_eq!(huge, Rect::new(0, 32, 1920, 1168));
+        // 1168 / 3000 = 0.389, floored to the step: 0.3.
+        let huge = opening_rect(Rect::new(0, 0, 4000, 3000), work).expect("has area");
+        assert_eq!(huge, Rect::new(0, 32, 1200, 900));
+
+        // A tall scrolling capture, where the step would leave it off the screen: the exact
+        // ratio instead, so all of it is shown and none of it squashed.
+        let tall = opening_rect(Rect::new(0, 0, 600, 6000), Rect::new(0, 0, 1920, 1080))
+            .expect("has area");
+        assert_eq!((tall.width, tall.height), (108, 1080));
+    }
+
+    #[test]
+    fn a_zoom_is_kept_inside_the_work_area() {
+        let work = Rect::new(0, 0, 1920, 1168);
+        let base = Size::new(400, 300);
+        assert!((bounded_zoom(base, 2.0, work) - 2.0).abs() < 1e-9);
+        // 4x would be 1600x1200, over the 1168 height: the largest step that fits.
+        assert!((bounded_zoom(base, 4.0, work) - 3.8).abs() < 1e-9);
+        assert!((bounded_zoom(base, 0.1, work) - ZOOM_MIN).abs() < 1e-9);
+    }
+
+    #[test]
+    fn slow_scrolling_adds_up_to_notches() {
+        let mut pending = 0.0;
+        let mut zoom = 1.0;
+        for _ in 0..10 {
+            let (notches, rest) = whole_notches(pending, -0.1);
+            pending = rest;
+            if notches != 0.0 {
+                zoom = adjust_zoom(zoom, notches);
+            }
+        }
+        assert!((zoom - 0.9).abs() < 1e-9, "ten tenths are one notch, got {zoom}");
+        assert_eq!(whole_notches(0.0, 1.0), (1.0, 0.0));
+        let (notches, rest) = whole_notches(0.4, 0.3);
+        assert!(notches == 0.0 && (rest - 0.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn smaller_never_enlarges_a_pin_fitted_below_the_minimum() {
+        assert!((adjust_zoom(0.18, -1.0) - 0.18).abs() < 1e-9);
+        assert!((adjust_zoom(0.18, 1.0) - 0.3).abs() < 1e-9);
     }
 
     #[test]
@@ -295,5 +405,15 @@ mod tests {
         // Taller than wide: the height is the constraint. 928 / 2000 = 0.464 -> 0.4.
         assert!((fit_zoom(Size::new(1000, 2000), work) - 0.4).abs() < 1e-9);
         assert!((fit_zoom(Size::new(0, 10), work) - 1.0).abs() < 1e-9, "no area, no fit");
+    }
+
+    /// `0.7 / 0.1` is `6.999…` in binary: a plain floor took an exact 70 % fit to 60 %.
+    #[test]
+    fn an_exact_fit_on_a_step_stays_on_that_step() {
+        let base = Size::new(1000, 1000);
+        for (side, want) in [(700, 0.7), (300, 0.3), (1000, 1.0)] {
+            let got = fit_zoom(base, Rect::new(0, 0, side, side));
+            assert!((got - want).abs() < 1e-9, "fit of {side}/1000 is {want}, got {got}");
+        }
     }
 }

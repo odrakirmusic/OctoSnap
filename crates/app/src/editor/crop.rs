@@ -604,13 +604,7 @@ impl Editor {
         // 715.4 units logged as 715, exported as a 716-wide texture (a render node's
         // bounds are rounded *up*) and saved as neither: the harness at 1.25 -- where a
         // drag lands on fractional units -- caught the three disagreeing.
-        let fractional = crop.rect.normalised();
-        let after = Bounds::new(
-            fractional.x.round(),
-            fractional.y.round(),
-            fractional.width.round().max(1.0),
-            fractional.height.round().max(1.0),
-        );
+        let after = octosnap_scene::crop::whole_units(crop.rect);
 
         let mut commands = Vec::new();
         if after != before {
@@ -658,8 +652,16 @@ impl Editor {
     /// Both paths are offered as the pin's identity: the spool file this editor was
     /// opened on, and the render this editor exports to -- which is what a pin created by
     /// this editor's own Pin button is showing, so a second crop finds it.
+    ///
+    /// The render's path is known before it is made, so the pins are asked first: with no
+    /// pin showing this capture, nothing is rendered or encoded.
     fn refresh_pins(self: &Rc<Self>) {
-        let Some(capture) = self.rendered_capture(self.export_scale()) else {
+        let mut sources = vec![self.capture.path.clone()];
+        sources.extend(self.export_path());
+        if !(self.actions.pins_showing)(&sources) {
+            return;
+        }
+        let Some(capture) = self.rendered_for_pin(self.export_scale()) else {
             return;
         };
         let sources = vec![self.capture.path.clone(), capture.path.clone()];

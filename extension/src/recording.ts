@@ -27,6 +27,7 @@ import type { Rect } from './place.js';
 import { APP_BUS_NAME } from './protocol.js';
 import { elapsedLabel } from './recording-format.js';
 import { createOverlayHost } from './overlay/host.js';
+import { dropRecordingHandoff, recordingStateArrived } from './record.js';
 import type { Settings } from './settings.js';
 import { error, info } from './log.js';
 import { tellPets } from './pets/events.js';
@@ -88,14 +89,20 @@ export class RecordingCoordinator {
         switch (wire) {
             case 'countdown':
             case 'recording':
-            case 'processing':
+            case 'processing': {
+                // The app answered, so the handoff guard in `record.ts` stands down. If it
+                // had already given the desktop back, the pets are sent out of the area
+                // again here; `#begin` hides the icons again on its own.
+                const late = recordingStateArrived();
                 this.#begin();
+                if (late !== null) tellPets({ kind: 'recording', rect: late });
                 this.#panel.setRecording(
                     true,
                     wire === 'processing' ? 'Saving…' : elapsedLabel(elapsedMs),
                     wire === 'processing',
                 );
                 break;
+            }
             case 'idle':
             default:
                 this.#end();
@@ -199,6 +206,7 @@ export class RecordingCoordinator {
 
     /** `spec/10` §2: disable() undoes everything -- the frame, the hidden icons, the watch. */
     destroy(): void {
+        dropRecordingHandoff();
         this.#end();
     }
 }

@@ -40,6 +40,8 @@ pub fn run(app: &adw::Application) {
             move |connection, _, _| {
                 // D125: and what the recording row should show, which it may not be able to read.
                 crate::settings::sync_gif_defaults(&crate::settings::Settings::load());
+                // `spec/08` §9: and whether its methods may take a caller that is not this app.
+                crate::settings::sync_api_enabled(&crate::settings::Settings::load());
                 let bridge = GnomeExtensionBridge::from_connection(connection.clone());
                 glib::spawn_future_local(async move {
                     let spool = crate::history::History::default_spool();
@@ -58,6 +60,19 @@ pub fn run(app: &adw::Application) {
             |_, _| {},
         )
     };
+
+    // `spec/08` §9: the extension's copy of the switch follows it while this app runs, and
+    // is made again when the extension appears, above.
+    {
+        let config = crate::settings::Settings::load();
+        let watched = config.clone();
+        config.clone().connect_keys_changed(crate::settings::API_ENABLED_KEYS, move || {
+            crate::settings::sync_api_enabled(&config);
+        });
+        // Read once with the handler connected: some GSettings backends only tell about a
+        // key that has been read.
+        let _ = watched.api_enabled();
+    }
 
     let bridge = GnomeExtensionBridge::from_connection(connection.clone());
     let app = app.clone();

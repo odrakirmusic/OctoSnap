@@ -110,6 +110,62 @@ pub fn again(boxes: &[Bounds], ratio: f64) -> Option<f64> {
     (wanted > ratio * ENOUGH || wanted * ENOUGH < ratio).then_some(wanted)
 }
 
+/// How much bigger than the detector's budget a capture has to be before it is read in
+/// bands rather than scaled down whole.
+///
+/// Scaling is what every screen-sized capture gets, and the right thing for it. A long
+/// scrolling capture is another matter: a 1920 x 64000 page scaled to [`AREA`] is at a
+/// fifth of its size, its 14 px type is under three rows, and the detector finds nothing
+/// at all. Twice the budget is a 1920 x 4400 page, where the scale is already down to 0.7.
+const BANDED: f64 = 2.0 * AREA;
+/// The most of a capture one band holds, in its own pixels: about a screenful at 1920
+/// across, which [`fit`] can then scale up as far as its type needs, as it would a screen.
+const BAND: f64 = AREA / 2.0;
+/// How far one band reaches into the next, in the capture's pixels. Twice the tallest line
+/// worth reading, so every line is whole in at least one band, and its middle is in the
+/// half of the overlap [`owns`] gives to that band.
+const OVERLAP: u32 = 256;
+
+/// The horizontal bands a capture is read in, as `(top, height)` in its own pixels, or the
+/// whole of it as one band when it is small enough to scale down whole.
+#[must_use]
+pub fn bands(width: u32, height: u32) -> Vec<(u32, u32)> {
+    let area = f64::from(width) * f64::from(height);
+    let tall = (BAND / f64::from(width.max(1))) as u32;
+    // A page, not a screen: no monitor is more than twice as tall as it is wide, and a
+    // large one (3840 x 2400 is over the budget twice) is read whole as it always was,
+    // rather than in eight passes of the detector.
+    let page = u64::from(height) > 2 * u64::from(width);
+    if !page || area <= BANDED || tall <= 2 * OVERLAP || height <= tall {
+        return vec![(0, height)];
+    }
+    let step = tall - OVERLAP;
+    let mut out = Vec::new();
+    let mut top = 0;
+    loop {
+        if top + tall >= height {
+            out.push((top, height - top));
+            return out;
+        }
+        out.push((top, tall));
+        top += step;
+    }
+}
+
+/// Whether a box a band found is that band's to keep: its middle is in the band's own
+/// part, which is the band less half of each overlap it shares. A line in an overlap is
+/// then kept once, and a line a band's edge cut through is kept from the band that saw
+/// it whole.
+#[must_use]
+pub fn owns(bands: &[(u32, u32)], band: usize, found: Bounds) -> bool {
+    let Some(&(top, height)) = bands.get(band) else { return false };
+    let half = i64::from(OVERLAP / 2);
+    let start = if band == 0 { i64::MIN } else { i64::from(top) + half };
+    let end = if band + 1 == bands.len() { i64::MAX } else { i64::from(top + height) - half };
+    let middle = i64::from(found.y) + i64::from(found.height) / 2;
+    start <= middle && middle < end
+}
+
 /// The image as the model wants it: NCHW, three channels of the same grey, normalised.
 ///
 /// Three channels of the same thing because `spec/07` §2.2's pre-processing has already
@@ -376,6 +432,45 @@ mod tests {
         assert!(one.right() >= 28 && one.right() <= 35, "{one:?}");
         assert!(one.top() >= 5 && one.top() <= 12, "{one:?}");
         assert!(one.bottom() >= 13 && one.bottom() <= 20, "{one:?}");
+    }
+
+    #[test]
+    fn a_screen_is_one_band_and_a_long_page_is_many_that_overlap() {
+        assert_eq!(bands(1920, 1200), vec![(0, 1200)]);
+        assert_eq!(bands(3840, 2160), vec![(0, 2160)]);
+        assert_eq!(bands(1920, 4000), vec![(0, 4000)], "under twice the budget");
+        assert_eq!(bands(3840, 2400), vec![(0, 2400)], "a large screen is still a screen");
+        assert_eq!(bands(2880, 5120), vec![(0, 5120)], "and so is one turned on its side");
+        let long = bands(1920, 64_000);
+        assert!(long.len() > 20, "{}", long.len());
+        assert_eq!(long.first().map(|b| b.0), Some(0));
+        let last = long.last().copied().expect("a band");
+        assert_eq!(last.0 + last.1, 64_000, "the foot of the page is in the last band");
+        for pair in long.windows(2) {
+            let ((top, tall), (next, _)) = (pair[0], pair[1]);
+            assert_eq!(top + tall - next, OVERLAP, "{pair:?}");
+            assert!(f64::from(1920 * tall) <= BAND + 1920.0, "{pair:?}");
+        }
+    }
+
+    /// Every line is kept by exactly one band: one in an overlap, one cut by a band's
+    /// edge, and one nowhere near either.
+    #[test]
+    fn a_line_two_bands_saw_is_kept_once() {
+        let long = bands(1920, 20_000);
+        let (top, _) = long[1];
+        for y in [top, top + 100, top + 240, top + 1000, top - 10, 0, 19_980] {
+            let line = Bounds::new(40, y as i32, 600, 20);
+            let keepers = (0..long.len()).filter(|band| owns(&long, *band, line)).count();
+            assert_eq!(keepers, 1, "a line at {y}");
+        }
+        // The upper band's view of a line its foot cut through is not kept: the band below
+        // saw the line whole.
+        let (top, tall) = long[0];
+        let cut = Bounds::new(40, (top + tall - 8) as i32, 600, 8);
+        assert!(!owns(&long, 0, cut));
+        let whole = Bounds::new(40, (top + tall - 8) as i32, 600, 20);
+        assert!(owns(&long, 1, whole));
     }
 
     #[test]

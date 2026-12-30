@@ -287,14 +287,22 @@ fn secure_blur(source: &Pixels, cell: f64, seed: u64) -> Pixels {
     if source.width == 0 || source.height == 0 {
         return source.clone();
     }
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let (cols, rows) = (
-        (source.width as f64 / cell).ceil() as usize,
-        (source.height as f64 / cell).ceil() as usize,
-    );
-    let (cols, rows) = (cols.max(1), rows.max(1));
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
     let edge = |i: usize, len: usize| ((i as f64) * cell).round().min(len as f64) as usize;
+    // As many cells as have pixels in them. An edge is rounded to a whole pixel, so the
+    // last of `len / cell` rounded up can begin where the region ends: 69 pixels at a cell
+    // of 8.6 are nine cells by that count, and the ninth runs from 69 to 69. A cell of
+    // nothing is transparent, the blur and the upscale spread it over its neighbours, and
+    // what the redaction covers shows through the last cell's width of it.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let cells = |len: usize| {
+        let mut count = ((len as f64 / cell).ceil() as usize).max(1);
+        while count > 1 && edge(count - 1, len) >= len {
+            count -= 1;
+        }
+        count
+    };
+    let (cols, rows) = (cells(source.width), cells(source.height));
 
     // Downscale: one small pixel per cell, premultiplied so a transparent corner of a
     // window capture averages as "nothing there" and not as black paint.
@@ -760,6 +768,69 @@ mod tests {
             }
         }
         assert!(worst < 24, "a step of {worst} between neighbours is a block edge");
+    }
+
+    fn least_alpha(px: &Pixels) -> u8 {
+        px.rgba.as_chunks::<4>().0.iter().map(|p| p[3]).min().unwrap_or(0)
+    }
+
+    /// What a redaction is for: nothing under it shows. An opaque region comes out opaque
+    /// to its last pixel. These are the widths and heights whose last cell began where the
+    /// region ended, at the slider's middle at 1x and at 2x: the cell of nothing was
+    /// transparent, and the far edge of the redaction faded to half of what it covered.
+    #[test]
+    fn secure_blur_of_an_opaque_region_is_opaque_to_its_edge() {
+        let cases: [(f64, &[usize]); 2] =
+            [(1.0, &[9, 26, 52, 69, 95, 112]), (2.0, &[52, 69, 138, 155])];
+        for (scale, sizes) in cases {
+            for &size in sizes {
+                for (width, height) in [(size, 40), (40, size), (size, size)] {
+                    let source = busy(width, height);
+                    let out = rasterize(
+                        RedactStyle::SecureBlur,
+                        0.5,
+                        3,
+                        scale,
+                        &source,
+                        Inset::default(),
+                    );
+                    assert_eq!((out.width, out.height), (width, height));
+                    assert_eq!(
+                        least_alpha(&out),
+                        255,
+                        "{width}x{height} at {scale}x lets what is under it show"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The same at every size a region is likely to have, along the slider and at the scales
+    /// a capture comes in.
+    #[test]
+    fn secure_blur_is_opaque_at_every_size_and_intensity() {
+        for intensity in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+                for size in 1..=180 {
+                    for (width, height) in [(size, 11), (11, size)] {
+                        let source = busy(width, height);
+                        let out = rasterize(
+                            RedactStyle::SecureBlur,
+                            intensity,
+                            9,
+                            scale,
+                            &source,
+                            Inset::default(),
+                        );
+                        assert_eq!(
+                            least_alpha(&out),
+                            255,
+                            "{width}x{height} at intensity {intensity} and {scale}x"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

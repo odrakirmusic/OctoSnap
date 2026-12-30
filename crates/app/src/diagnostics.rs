@@ -392,7 +392,12 @@ pub fn register(app: &adw::Application) {
     app.add_action(&export);
 
     // `write-report (path)`: the same report with no dialog, for the harness
-    // (`firstrun-test.sh`), which cannot answer a file chooser.
+    // (`firstrun-test.sh`), which cannot answer a file chooser. Only when the app was
+    // started as one: an application's actions answer any peer on the session bus, and
+    // this one overwrites whatever file it is named.
+    if !crate::editor::actions::harness() {
+        return;
+    }
     let write = gio::SimpleAction::new("write-report", Some(glib::VariantTy::STRING));
     write.connect_activate(|_, parameter| {
         let Some(path) = parameter.and_then(glib::Variant::str).map(PathBuf::from) else {

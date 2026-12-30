@@ -22,6 +22,7 @@
 import type Meta from 'gi://Meta';
 
 import { error, info } from './log.js';
+import { APP_BUS_NAME } from './protocol.js';
 
 /** `spec/04` §9's card title, which is how a card is recognised from the compositor side. */
 export const CARD_TITLE_PREFIX = 'octosnap-qao:';
@@ -47,6 +48,32 @@ export function isFloating(window: Meta.Window): boolean {
         title.startsWith(PIN_TITLE_PREFIX) ||
         title.startsWith(HISTORY_TITLE_PREFIX)
     );
+}
+
+/**
+ * Whether a window is one of the app's own: a card, a pin, the editor, the history strip.
+ *
+ * The Shell's window methods (`PlaceWindow`, `FocusWindow`, `SetWindowShadow` and the
+ * rest) are on the session bus for these windows only, and without this test any peer
+ * could move, raise or focus another application's window by naming its GTK object path,
+ * which Wayland otherwise forbids. GTK sends the application id in the same
+ * `gtk_surface1.set_dbus_properties` request as the object path the methods look windows
+ * up by, so a window that has the one has the other. The id is the app's bus name
+ * (`main.rs` builds the application with it) under both a native install and the
+ * Flatpak, whose app id is the same string.
+ *
+ * A peer can still name a window that *claims* OctoSnap's id; that window is its own, so
+ * nothing is gained over what the peer could already do to it.
+ */
+export function isAppWindow(window: Pick<Meta.Window, 'get_gtk_application_id'>): boolean {
+    let id: string | null;
+    try {
+        id = window.get_gtk_application_id();
+    } catch {
+        // Not a GTK window, or too early in its life to have one: not the app's either.
+        return false;
+    }
+    return id === APP_BUS_NAME;
 }
 
 export function isCard(window: Meta.Window): boolean {

@@ -39,11 +39,20 @@ use crate::transform::Orientation;
 
 /// The container's version, in `manifest.json`'s `format`.
 ///
-/// One, and the first thing [`read`] checks. A project written by a later version is
-/// refused by name rather than parsed optimistically into a document with pieces missing —
-/// `spec/05` §8's whole promise is that reopening "restores full editability", and half a
-/// document does not.
-pub const FORMAT: u32 = 1;
+/// The first thing [`read`] checks. A project written by a later version is refused by name
+/// rather than parsed optimistically into a document with pieces missing — `spec/05` §8's
+/// whole promise is that reopening "restores full editability", and half a document does
+/// not.
+///
+/// Two since objects gained fields and kinds an older build drops or cannot name (a hidden
+/// mark, a label's ink and plate, a tail, a pen's pressure, the magnifier). Every build
+/// released before refuses anything but 1, so it now says so instead of showing a hidden
+/// mark and saving the project back without it. Format 1 is still read: every field added
+/// since has a default that draws the old project as it drew.
+pub const FORMAT: u32 = 2;
+
+/// The oldest format [`read`] still opens.
+const OLDEST_FORMAT: u32 = 1;
 
 // `spec/05` §8's extension, MIME type and thumbnail size come from `octosnap_core`,
 // which the CLI and the `.desktop` file also read: what a project is *called* is shared
@@ -85,6 +94,10 @@ const LIMITS: Limits = Limits {
 /// may say it was captured at. Past them a canvas is not a picture anyone took, and the
 /// renderer would be asked for a texture no GPU makes.
 const SIZE_LIMIT: f64 = 100_000.0;
+/// The most a document may cover, in document units squared: 2^30, the app's export guard,
+/// which refuses any larger picture. The longest scrolling capture, 64 000 px down an
+/// 8K-wide display, is under half of it.
+const AREA_LIMIT: f64 = 1_073_741_824.0;
 const SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.1..=16.0;
 
 /// `spec/05` §8's `manifest.json`, field for field.
@@ -118,8 +131,14 @@ impl Manifest {
         if !self.scale.is_finite() || !SCALE_RANGE.contains(&self.scale) {
             return Err(Error::Invalid("scale"));
         }
+        // Each side positive, and the area bounded as well as each side: a canvas no wider
+        // and no taller than the limit can still be ten gigapixels, and an empty or inverted
+        // one is a document every export quietly declines to draw.
         let fits = |b: Bounds| {
             [b.x, b.y, b.width, b.height].iter().all(|v| v.is_finite() && v.abs() <= SIZE_LIMIT)
+                && b.width > 0.0
+                && b.height > 0.0
+                && b.width * b.height <= AREA_LIMIT
         };
         if !fits(self.canvas) {
             return Err(Error::Invalid("canvas"));
@@ -220,8 +239,96 @@ pub fn write(
     thumbnail: Option<&[u8]>,
     created: u64,
 ) -> Result<(), Error> {
-    let file = std::fs::File::create(path)?;
-    let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
+    // Never into `path` itself. A save can fail half way -- an inserted picture whose file
+    // has gone, a full disk -- and saving a project is most often saving it *again*, over
+    // the copy the user already has. Opening the destination first truncated that copy and
+    // then failed, which cost the user the very project they were keeping. So the archive
+    // is streamed into a sibling and put in the destination's place once it is whole.
+    //
+    // Through the link where the destination is one, so that the link stays a link.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let partial = partial_path(&target);
+    // Made new, never opened through whatever already has the name: the name is
+    // predictable, and a link left there would have the archive written wherever it points.
+    // One left by an earlier save that died is removed first, link or file.
+    let _ = std::fs::remove_file(&partial);
+    let opened = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial);
+    let Ok(file) = opened else {
+        // No sibling to be had: a directory that takes no new file, or a name too long to
+        // add to. The archive is made whole in memory instead and written in one go, so the
+        // destination is still not opened until nothing but the disk can fail.
+        let whole = archive(std::io::Cursor::new(Vec::new()), scene, base, thumbnail, created)?;
+        std::fs::write(&target, whole.into_inner())?;
+        return Ok(());
+    };
+    match archive(std::io::BufWriter::new(file), scene, base, thumbnail, created) {
+        Ok(out) => settle(out, &partial, &target),
+        Err(e) => {
+            let _ = std::fs::remove_file(&partial);
+            Err(e)
+        }
+    }
+}
+
+/// Where a project is written before it takes its destination's place: beside it, so the
+/// rename that finishes the save stays on one filesystem, and hidden, so a file manager
+/// showing the folder does not flash a second project.
+fn partial_path(target: &Path) -> PathBuf {
+    let name = target
+        .file_name()
+        .map_or_else(|| "project".to_owned(), |name| name.to_string_lossy().into_owned());
+    target.with_file_name(format!(".{name}.{}.partial", std::process::id()))
+}
+
+/// Puts a whole archive in its destination's place.
+///
+/// Removes the partial when it is not known to be whole. Once it is, it is kept unless it
+/// has reached the destination, since by then it may be the only good copy there is.
+fn settle(
+    out: std::io::BufWriter<std::fs::File>,
+    partial: &Path,
+    target: &Path,
+) -> Result<(), Error> {
+    let synced = (|| {
+        let file = out.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+        // The project being replaced keeps the mode it had; a new one gets the default.
+        if let Ok(existing) = std::fs::metadata(target) {
+            let _ = file.set_permissions(existing.permissions());
+        }
+        file.sync_all()
+    })();
+    if let Err(e) = synced {
+        let _ = std::fs::remove_file(partial);
+        return Err(e.into());
+    }
+    if std::fs::rename(partial, target).is_err() {
+        // A filesystem that will not rename onto the destination. The archive is whole by
+        // now, so copying it over is the same single step the fallback in `write` takes.
+        //
+        // A copy that fails part way has already truncated the destination, so the partial
+        // is then the only whole project left: it stays, and the error says where it is.
+        if let Err(e) = std::fs::copy(partial, target) {
+            return Err(Error::Io(std::io::Error::new(
+                e.kind(),
+                format!("{e}; the saved project is kept at {}", partial.display()),
+            )));
+        }
+        // The project is in its place, so a partial that will not go is litter beside it,
+        // not a save that failed.
+        let _ = std::fs::remove_file(partial);
+    }
+    Ok(())
+}
+
+/// Streams `spec/05` §8's container into `out` and hands `out` back once it is finished.
+fn archive<W: Write + Seek>(
+    out: W,
+    scene: &Scene,
+    base: &Path,
+    thumbnail: Option<&[u8]>,
+    created: u64,
+) -> Result<W, Error> {
+    let mut zip = zip::ZipWriter::new(out);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
 
@@ -265,12 +372,25 @@ pub fn write(
         zip.write_all(bytes)?;
     }
 
-    zip.finish()?;
-    Ok(())
+    Ok(zip.finish()?)
 }
 
-/// The scene with every image object's file renamed to its name inside `assets/`, and the
-/// list of files to copy in under those names.
+/// The file an object draws a picture from: an inserted image's, or a background's own
+/// image (`spec/05` §4.13). Both are §8's "a name inside the project's `assets/`", so both
+/// are bundled on write and brought back inside the project on read.
+fn asset_file(geometry: &mut crate::object::Geometry) -> Option<&mut String> {
+    match geometry {
+        crate::object::Geometry::Image { file, .. } => Some(file),
+        crate::object::Geometry::Background { params, .. } => match &mut params.background {
+            crate::background::Background::Image { file } => Some(file),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The scene with every picture an object names renamed to its name inside `assets/`, and
+/// the list of files to copy in under those names.
 ///
 /// De-duplicated by path, so a picture dropped twice is stored once; and made unique by
 /// name, so two different files both called `logo.png` do not become one.
@@ -280,7 +400,7 @@ fn with_assets(scene: &Scene) -> (Scene, Vec<(String, PathBuf)>) {
     let ids: Vec<_> = out.objects().iter().map(|object| object.id).collect();
     for id in ids {
         let Some(object) = out.get_mut(id) else { continue };
-        let crate::object::Geometry::Image { file, .. } = &mut object.geometry else { continue };
+        let Some(file) = asset_file(&mut object.geometry) else { continue };
         let from = PathBuf::from(&*file);
         if let Some((name, _)) = assets.iter().find(|(_, path)| *path == from) {
             *file = name.clone();
@@ -319,35 +439,118 @@ pub fn read(path: &Path, into: &Path) -> Result<Opened, Error> {
     read_within(path, into, LIMITS)
 }
 
+/// The name of the directory a project at `path` is unpacked into, under the caller's
+/// cache: its stem, so a person looking in the cache can tell which is which, and a hash
+/// of its full path, so two projects with one name in different folders never share a
+/// directory and one never saves the other's picture.
+///
+/// Always a plain name: a stem that is not one -- the `..` of a file called
+/// `...octosnap` -- would put the project somewhere else, and is replaced. The path is
+/// resolved first when it can be, so two spellings of one file share their directory. The
+/// hash is FNV-1a, written out because it has to name the same directory in every build.
+#[must_use]
+pub fn unpack_name(path: &Path) -> String {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let hash = resolved
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| octosnap_core::history::is_plain_name(stem))
+        .unwrap_or_else(|| "project".to_owned());
+    format!("{stem}-{hash:016x}")
+}
+
 fn read_within(path: &Path, into: &Path, limits: Limits) -> Result<Opened, Error> {
+    // A project that is refused takes back what it unpacked: one refused as too large
+    // (D174) has by then written up to its limits, and leaving that behind fills the disk
+    // the limits are there to keep. Only what this call made goes, never a file that was
+    // already there, and nothing goes on success: the canvas, the cards and the history
+    // keep loading the base from where it was unpacked for as long as the capture lives.
+    let mut created = Created::default();
+    let opened = unpack(path, into, limits, &mut created);
+    if opened.is_err() {
+        created.remove();
+    }
+    opened
+}
+
+/// The files and directories one [`read`] made, newest last.
+#[derive(Default)]
+struct Created {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+impl Created {
+    /// `std::fs::create_dir_all`, noting each directory that was not there before.
+    fn dir_all(&mut self, dir: &Path) -> std::io::Result<()> {
+        let missing: Vec<PathBuf> = dir
+            .ancestors()
+            .take_while(|ancestor| std::fs::symlink_metadata(ancestor).is_err())
+            .map(Path::to_path_buf)
+            .collect();
+        // Outermost first, so that removing in reverse empties each before its parent; and
+        // noted before they are made, so one made by a call that then failed goes too.
+        self.dirs.extend(missing.into_iter().rev());
+        std::fs::create_dir_all(dir)
+    }
+
+    /// `std::fs::File::create`, noting the file if it was not there before.
+    fn file(&mut self, path: &Path) -> std::io::Result<std::fs::File> {
+        let new = std::fs::symlink_metadata(path).is_err();
+        let file = std::fs::File::create(path)?;
+        if new {
+            self.files.push(path.to_path_buf());
+        }
+        Ok(file)
+    }
+
+    /// Removes what was made. A directory goes only once it is empty, so one that came to
+    /// hold anything else keeps it.
+    fn remove(self) {
+        for file in self.files.iter().rev() {
+            let _ = std::fs::remove_file(file);
+        }
+        for dir in self.dirs.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+fn unpack(
+    path: &Path,
+    into: &Path,
+    limits: Limits,
+    created: &mut Created,
+) -> Result<Opened, Error> {
     let file = std::fs::File::open(path)?;
     let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file))?;
     if zip.len() > limits.entries {
         return Err(Error::TooLarge("list of files"));
     }
 
-    let manifest: Manifest =
-        serde_json::from_str(&entry_to_string(&mut zip, MANIFEST, limits.manifest)?)?;
-    if manifest.format != FORMAT {
-        return Err(Error::Format(manifest.format));
-    }
-    manifest.check()?;
+    let manifest = parse_manifest(&entry_to_string(&mut zip, MANIFEST, limits.manifest)?)?;
     let mut unpacked = 0;
 
     // The base's name is checked rather than trusted. A zip entry is attacker-controlled
     // text, and `..` in it is the path-traversal that turns "open this project" into
     // "write anywhere the user can" -- the reason §8 says assets are "a name inside the
     // project's `assets/`, never a path into the user's filesystem".
-    let base_name = safe_name(&manifest.base).ok_or(Error::Missing("a usable base image"))?;
+    let base_file = safe_name(&manifest.base).ok_or(Error::Missing("usable base image"))?;
     let objects = entry_to_string(&mut zip, OBJECTS, limits.objects)?;
     let has_thumbnail = zip.index_for_name(THUMBNAIL).is_some();
 
-    std::fs::create_dir_all(into)?;
-    let base_path = into.join(&base_name);
+    created.dir_all(into)?;
+    let base_path = into.join(&base_file);
     {
-        let mut entry =
-            zip.by_name(&manifest.base).map_err(|_| Error::Missing("its base image"))?;
-        let mut out = std::fs::File::create(&base_path)?;
+        let mut entry = zip.by_name(&manifest.base).map_err(|_| Error::Missing("base image"))?;
+        let mut out = created.file(&base_path)?;
         unpacked += copy_limited(&mut entry, &mut out, limits.base, "base image")?;
     }
 
@@ -363,14 +566,39 @@ fn read_within(path: &Path, into: &Path, limits: Limits) -> Result<Opened, Error
             continue;
         }
         let out_dir = into.join("assets");
-        std::fs::create_dir_all(&out_dir)?;
-        let mut out = std::fs::File::create(out_dir.join(&asset))?;
+        created.dir_all(&out_dir)?;
+        let mut out = created.file(&out_dir.join(&asset))?;
         unpacked += copy_limited(&mut entry, &mut out, limits.asset, "inserted image")?;
         if unpacked > limits.total {
             return Err(Error::TooLarge("contents"));
         }
     }
 
+    let scene = scene_from(&manifest, &objects, &base_path, into)?;
+    Ok(Opened { scene, base: base_path, manifest, has_thumbnail })
+}
+
+/// `manifest.json`'s text as [`read`] takes it: parsed, and its format and sizes checked
+/// before anything is unpacked. Public so a fuzzer reaches it without a zip's checksums in
+/// the way.
+pub fn parse_manifest(json: &str) -> Result<Manifest, Error> {
+    let manifest: Manifest = serde_json::from_str(json)?;
+    if !(OLDEST_FORMAT..=FORMAT).contains(&manifest.format) {
+        return Err(Error::Format(manifest.format));
+    }
+    manifest.check()?;
+    Ok(manifest)
+}
+
+/// The document [`read`] makes from a checked manifest and `objects.json`'s text, its base
+/// at `base_path` and every picture an object names under `into`'s `assets/`. Touches no
+/// file. Public for the same fuzzer as [`parse_manifest`].
+pub fn scene_from(
+    manifest: &Manifest,
+    objects: &str,
+    base_path: &Path,
+    into: &Path,
+) -> Result<Scene, Error> {
     // The base's own size where the manifest records it, and the canvas where it does
     // not: every project written before §4.12's transforms existed has the two the same
     // unless it was cropped, and a cropped one reopened as its crop is the behaviour that
@@ -383,25 +611,31 @@ fn read_within(path: &Path, into: &Path, limits: Limits) -> Result<Opened, Error
         manifest.scale,
     ));
     scene.base.orientation = manifest.orientation;
-    scene.load_objects_json(&objects)?;
-    // §4.14's images come back pointing at where they were extracted, so a reopened
-    // project is a document the canvas can draw with no further arrangement -- the same
-    // promise `Opened::base` makes for the capture.
+    scene.load_objects_json(objects)?;
+    // §4.14's images, and §4.13's background images, come back pointing at where they were
+    // extracted, so a reopened project is a document the canvas can draw with no further
+    // arrangement -- the same promise `Opened::base` makes for the capture.
     let assets_dir = into.join("assets");
     let ids: Vec<_> = scene.objects().iter().map(|object| object.id).collect();
     for id in ids {
         let Some(object) = scene.get_mut(id) else { continue };
-        let crate::object::Geometry::Image { file, .. } = &mut object.geometry else { continue };
-        if let Some(name) = safe_name(file) {
-            *file = assets_dir.join(name).to_string_lossy().into_owned();
-        }
+        let Some(file) = asset_file(&mut object.geometry) else { continue };
+        // Always into `assets/`, whatever the object says. `write` only ever stores a bare
+        // name here, so anything else was written by hand: left as it was, a path such as
+        // `/home/someone/.ssh/id_ed25519` drew nothing and went unnoticed, and the next
+        // save copied the file it names into the project -- which the user then sends to
+        // whoever made it. Reduced to its last component the way `write` names an asset,
+        // it is a picture in this project's own directory or it is nothing.
+        let name = safe_name(file)
+            .or_else(|| safe_name(&base_name(file)))
+            .unwrap_or_else(|| "image.png".to_owned());
+        *file = assets_dir.join(name).to_string_lossy().into_owned();
     }
     // The canvas from the manifest, not from the base image's size: `spec/05` §4.11's crop
     // can have made them different, and D52 is the whole decision that they are not the
     // same rectangle.
     scene.canvas = manifest.canvas;
-
-    Ok(Opened { scene, base: base_path, manifest, has_thumbnail })
+    Ok(scene)
 }
 
 /// The last component of a path, as a name inside the archive.
@@ -595,6 +829,168 @@ mod tests {
         assert_eq!(opened.scene.canvas, original.canvas);
     }
 
+    /// Saving a project is most often saving it again, over the copy the user has. A save
+    /// that fails half way -- here an inserted picture whose file has gone -- must leave
+    /// that copy as it was, and nothing of its own beside it.
+    #[test]
+    fn a_save_that_fails_leaves_the_project_that_was_there() {
+        let dir = temp("failed-save");
+        let base = write_base(&dir);
+        let mut document = scene();
+        document.base.file = base.to_string_lossy().into_owned();
+        let project = dir.join("doc.octosnap");
+        write(&project, &document, &base, Some(b"thumbnail"), 1).unwrap();
+        let before = std::fs::read(&project).unwrap();
+
+        document.add(Object::new(
+            20,
+            1,
+            Style::default(),
+            Geometry::Image {
+                bounds: Bounds::new(0.0, 0.0, 10.0, 10.0),
+                file: dir.join("gone.png").to_string_lossy().into_owned(),
+            },
+        ));
+        assert!(matches!(write(&project, &document, &base, None, 2), Err(Error::Io(_))));
+
+        assert_eq!(std::fs::read(&project).unwrap(), before, "the saved project is untouched");
+        assert_eq!(read(&project, &dir.join("out")).unwrap().scene.len(), 6);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".partial"))
+            .collect();
+        assert!(left.is_empty(), "the half-written archive is removed: {left:?}");
+    }
+
+    /// A save over an existing project replaces it whole, and a save through a link keeps
+    /// the link.
+    #[test]
+    fn a_second_save_replaces_the_first_and_follows_a_link() {
+        let dir = temp("second-save");
+        let base = write_base(&dir);
+        let mut document = scene();
+        document.base.file = base.to_string_lossy().into_owned();
+        let project = dir.join("doc.octosnap");
+        let link = dir.join("link.octosnap");
+        write(&project, &document, &base, None, 1).unwrap();
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+
+        document.add(Object::new(
+            20,
+            1,
+            Style::default(),
+            Geometry::Rect {
+                bounds: Bounds::new(0.0, 0.0, 10.0, 10.0),
+                filled: false,
+                radius: 0.0,
+            },
+        ));
+        write(&link, &document, &base, None, 2).unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(read(&project, &dir.join("out")).unwrap().scene.len(), 7);
+    }
+
+    /// Two objects written with one id: found by that id, the first hid the second, whose
+    /// file came back as the project spelt it. Deleting the first and saving then copied
+    /// one of the user's own files in. The fuzzer found it.
+    #[test]
+    fn a_repeated_id_cannot_hide_a_file_outside_the_project() {
+        let dir = temp("hostile-ids");
+        let secret = dir.join("secret.key");
+        std::fs::write(&secret, b"not for sharing").unwrap();
+        let bounds = Bounds::new(0.0, 0.0, 10.0, 10.0);
+        let image = |file: String| Geometry::Image { bounds, file };
+        let cover = Object::new(1, 1, Style::default(), image("logo.png".to_owned()));
+        let mut hidden =
+            Object::new(2, 1, Style::default(), image(secret.to_string_lossy().into_owned()));
+        hidden.id = cover.id;
+        let objects = serde_json::to_string(&[&cover, &hidden]).unwrap();
+
+        let out = dir.join("out");
+        let manifest = Manifest::of(&scene(), 1);
+        let mut opened = scene_from(&manifest, &objects, &out.join("base.png"), &out).unwrap();
+        let files: Vec<_> = opened
+            .objects()
+            .iter()
+            .filter_map(|object| match &object.geometry {
+                Geometry::Image { file, .. } => Some(PathBuf::from(file)),
+                _ => None,
+            })
+            .collect();
+        let assets = out.join("assets");
+        assert_eq!(files, [assets.join("logo.png"), assets.join("secret.key")]);
+
+        // Each is an object of its own: the first keeps its id, and deleting it leaves the
+        // other.
+        assert!(opened.remove(cover.id).is_some());
+        assert_eq!(opened.objects().len(), 1);
+        assert!(opened.get(cover.id).is_none());
+    }
+
+    /// An image object's file is text somebody else wrote, like an entry's name. Whatever
+    /// it says, it comes back as a path inside the directory the project was unpacked
+    /// into, so a later save cannot be made to copy one of the user's own files in.
+    #[test]
+    fn an_image_object_cannot_name_a_file_outside_the_project() {
+        let dir = temp("hostile-image");
+        let base = write_base(&dir);
+        let secret = dir.join("secret.key");
+        std::fs::write(&secret, b"not for sharing").unwrap();
+        let hostile = [
+            secret.to_string_lossy().into_owned(),
+            "../secret.key".to_owned(),
+            "/proc/self/environ".to_owned(),
+            "..".to_owned(),
+            ".hidden".to_owned(),
+        ];
+        let mut document = scene();
+        document.base.file = base.to_string_lossy().into_owned();
+        for (index, file) in hostile.iter().enumerate() {
+            document.add(Object::new(
+                20 + i32::try_from(index).unwrap(),
+                1,
+                Style::default(),
+                Geometry::Image { bounds: Bounds::new(0.0, 0.0, 10.0, 10.0), file: file.clone() },
+            ));
+        }
+        // Written by hand: `write` would have renamed every one of them.
+        let project = dir.join("hostile.octosnap");
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&project).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(MANIFEST, options).unwrap();
+            let manifest = Manifest::of(&document, 1);
+            zip.write_all(serde_json::to_string(&manifest).unwrap().as_bytes()).unwrap();
+            zip.start_file(OBJECTS, options).unwrap();
+            zip.write_all(document.to_objects_json().unwrap().as_bytes()).unwrap();
+            zip.start_file(&manifest.base, options).unwrap();
+            zip.write_all(b"base").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let out = dir.join("out");
+        let opened = read(&project, &out).unwrap();
+        let assets = out.join("assets");
+        let mut images = 0;
+        for object in opened.scene.objects() {
+            let Geometry::Image { file, .. } = &object.geometry else { continue };
+            images += 1;
+            let file = Path::new(file);
+            assert_eq!(file.parent(), Some(assets.as_path()), "{} left assets/", file.display());
+            assert!(!file.exists(), "{} names nothing the archive held", file.display());
+        }
+        assert_eq!(images, hostile.len());
+
+        // And the save that follows fails on the picture that is not there, rather than
+        // carrying the secret out.
+        let again = dir.join("again.octosnap");
+        assert!(write(&again, &opened.scene, &opened.base, None, 2).is_err());
+        assert!(!again.exists());
+    }
+
     /// The base image is copied, never re-encoded: §8 says "original capture (alpha
     /// preserved)", and a re-encode is how alpha gets lost.
     #[test]
@@ -734,6 +1130,89 @@ mod tests {
         }
     }
 
+    /// Two projects with one name in two folders unpack apart, and one file always unpacks
+    /// to the same plain name, however it is spelled.
+    #[test]
+    fn projects_called_alike_unpack_apart() {
+        let dir = temp("unpack-name");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let (one, two) = (a.join("notes.octosnap"), b.join("notes.octosnap"));
+        std::fs::write(&one, b"x").unwrap();
+        std::fs::write(&two, b"x").unwrap();
+
+        let name = unpack_name(&one);
+        assert_ne!(name, unpack_name(&two));
+        assert!(name.starts_with("notes-"), "{name}");
+        assert!(octosnap_core::history::is_plain_name(&name), "{name}");
+        assert_eq!(name, unpack_name(&b.join("..").join("a").join("notes.octosnap")));
+
+        let odd = unpack_name(Path::new("/somewhere/...octosnap"));
+        assert!(odd.starts_with("project-"), "{odd}");
+        assert!(octosnap_core::history::is_plain_name(&odd), "{odd}");
+    }
+
+    /// The project at `from` again at `to`, every entry the same but the manifest, which
+    /// says `format`.
+    fn with_format(from: &Path, to: &Path, format: u32) {
+        use std::io::Read as _;
+        let mut source = zip::ZipArchive::new(std::fs::File::open(from).unwrap()).unwrap();
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(to).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for index in 0..source.len() {
+            let mut entry = source.by_index(index).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            if name == MANIFEST {
+                let mut manifest: Manifest = serde_json::from_slice(&bytes).unwrap();
+                manifest.format = format;
+                bytes = serde_json::to_vec(&manifest).unwrap();
+            }
+            zip.start_file(name, options).unwrap();
+            zip.write_all(&bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    /// Format 1 is what every build before the format was raised wrote, and it still opens:
+    /// what was added since has a default that draws it as it was drawn.
+    #[test]
+    fn a_format_one_project_still_opens() {
+        let dir = temp("format-one");
+        let base = write_base(&dir);
+        let mut original = scene();
+        original.base.file = base.to_string_lossy().into_owned();
+        let project = dir.join("doc.octosnap");
+        write(&project, &original, &base, None, 1).unwrap();
+        let old = dir.join("old.octosnap");
+        with_format(&project, &old, 1);
+
+        let opened = read(&old, &dir.join("out")).unwrap();
+        assert_eq!(opened.manifest.format, 1);
+        assert_eq!(opened.scene.to_objects_json().unwrap(), original.to_objects_json().unwrap());
+    }
+
+    /// Format 3 is a build after this one, and is refused by name like any later format.
+    #[test]
+    fn a_format_three_project_is_refused() {
+        assert_eq!(FORMAT, 2, "this test is about the format after this build's");
+        let dir = temp("format-three");
+        let base = write_base(&dir);
+        let mut original = scene();
+        original.base.file = base.to_string_lossy().into_owned();
+        let project = dir.join("doc.octosnap");
+        write(&project, &original, &base, None, 1).unwrap();
+        let later = dir.join("later.octosnap");
+        with_format(&project, &later, 3);
+
+        match read(&later, &dir.join("out")) {
+            Err(Error::Format(3)) => {}
+            other => panic!("expected a format error, got {other:?}"),
+        }
+    }
+
     /// A file that is not a project at all says which piece is missing.
     #[test]
     fn something_that_is_not_a_project_says_so() {
@@ -833,11 +1312,24 @@ mod tests {
             serde_json::from_str(&entry_to_string(&mut zip, MANIFEST, LIMITS.manifest).unwrap())
                 .unwrap()
         };
-        let cases: [(&str, serde_json::Value, &str); 5] = [
+        let cases: [(&str, serde_json::Value, &str); 9] = [
             ("scale", serde_json::json!(0.0), "scale"),
             ("scale", serde_json::json!(1e9), "scale"),
             ("canvas", serde_json::json!({"x": 0, "y": 0, "width": 1e12, "height": 10}), "canvas"),
             ("canvas", serde_json::json!({"x": -1e7, "y": 0, "width": 10, "height": 10}), "canvas"),
+            // Each side within the limit, ten gigapixels together.
+            (
+                "canvas",
+                serde_json::json!({"x": 0, "y": 0, "width": 100_000, "height": 100_000}),
+                "canvas",
+            ),
+            ("canvas", serde_json::json!({"x": 0, "y": 0, "width": 0, "height": 10}), "canvas"),
+            ("canvas", serde_json::json!({"x": 0, "y": 0, "width": 10, "height": -5}), "canvas"),
+            (
+                "base_size",
+                serde_json::json!({"x": 0, "y": 0, "width": 40_000, "height": 40_000}),
+                "picture's size",
+            ),
             (
                 "base_size",
                 serde_json::json!({"x": 0, "y": 0, "width": 10, "height": 1e300}),
@@ -868,5 +1360,172 @@ mod tests {
                 other => panic!("{key}: expected Invalid, got {other:?}"),
             }
         }
+    }
+
+    /// The area limit leaves room for the longest capture there is: a scrolling capture
+    /// 64 000 px down an 8K-wide display.
+    #[test]
+    fn the_longest_scrolling_capture_is_within_the_limits() {
+        let mut document = scene();
+        document.base.width = 7680.0;
+        document.base.height = 64_000.0;
+        document.canvas = document.base.bounds();
+        assert!(Manifest::of(&document, 1).check().is_ok());
+    }
+
+    /// A document with a background image, the picture at `file`.
+    fn with_background(file: &str) -> Scene {
+        let mut document = scene();
+        document.add(Object::new(
+            30,
+            1,
+            Style::default(),
+            Geometry::Background {
+                params: crate::BackgroundParams {
+                    background: crate::Background::Image { file: file.to_owned() },
+                    ..crate::BackgroundParams::default()
+                },
+                source: None,
+                fill: None,
+            },
+        ));
+        document
+    }
+
+    fn background_file(scene: &Scene) -> String {
+        for object in scene.objects() {
+            if let Geometry::Background { params, .. } = &object.geometry
+                && let crate::Background::Image { file } = &params.background
+            {
+                return file.clone();
+            }
+        }
+        panic!("no background image")
+    }
+
+    /// `spec/05` §4.13's own image behind a capture is part of §8's "self-contained", the
+    /// way an inserted image is: it travels in `assets/` and comes back from there.
+    #[test]
+    fn a_background_image_travels_with_the_project() {
+        let dir = temp("background");
+        let base = write_base(&dir);
+        let elsewhere = dir.join("wallpapers");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let picture = elsewhere.join("dunes.jpg");
+        std::fs::write(&picture, b"pretend JPEG").unwrap();
+        let mut original = with_background(&picture.to_string_lossy());
+        original.base.file = base.to_string_lossy().into_owned();
+        let project = dir.join("doc.octosnap");
+        write(&project, &original, &base, None, 1).unwrap();
+        assert_eq!(background_file(&original), picture.to_string_lossy(), "the scene is a copy");
+
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&project).unwrap()).unwrap();
+        assert!(zip.by_name("assets/dunes.jpg").is_ok(), "the picture is in the archive");
+        let objects = entry_to_string(&mut zip, OBJECTS, LIMITS.objects).unwrap();
+        assert!(!objects.contains("wallpapers"), "no path from this machine is stored");
+
+        let out = dir.join("out");
+        let opened = read(&project, &out).unwrap();
+        let file = background_file(&opened.scene);
+        assert_eq!(Path::new(&file), out.join("assets").join("dunes.jpg"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"pretend JPEG");
+    }
+
+    /// A background's file is text somebody else wrote, as an image object's is.
+    #[test]
+    fn a_background_cannot_name_a_file_outside_the_project() {
+        let dir = temp("hostile-background");
+        let base = write_base(&dir);
+        let secret = dir.join("secret.key");
+        std::fs::write(&secret, b"not for sharing").unwrap();
+        let mut document = with_background(&secret.to_string_lossy());
+        document.base.file = base.to_string_lossy().into_owned();
+        // Written by hand: `write` would have renamed it.
+        let project = dir.join("hostile.octosnap");
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&project).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(MANIFEST, options).unwrap();
+            let manifest = Manifest::of(&document, 1);
+            zip.write_all(serde_json::to_string(&manifest).unwrap().as_bytes()).unwrap();
+            zip.start_file(OBJECTS, options).unwrap();
+            zip.write_all(document.to_objects_json().unwrap().as_bytes()).unwrap();
+            zip.start_file(&manifest.base, options).unwrap();
+            zip.write_all(b"base").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let out = dir.join("out");
+        let opened = read(&project, &out).unwrap();
+        let file = background_file(&opened.scene);
+        assert_eq!(Path::new(&file).parent(), Some(out.join("assets").as_path()));
+        assert!(!Path::new(&file).exists(), "{file} names nothing the archive held");
+    }
+
+    /// A refused project takes back what it unpacked, and only that.
+    #[test]
+    fn a_refused_project_leaves_nothing_it_unpacked() {
+        let (project, dir) = written("refused");
+        let refuse = Limits { total: 40, ..LIMITS };
+
+        let fresh = dir.join("fresh").join("out");
+        assert!(matches!(read_within(&project, &fresh, refuse), Err(Error::TooLarge(_))));
+        assert!(!dir.join("fresh").exists(), "every directory it made is gone");
+
+        // A directory that was there, with a file of the base's name already in it.
+        let used = dir.join("used");
+        std::fs::create_dir_all(&used).unwrap();
+        std::fs::write(used.join("keep.txt"), b"mine").unwrap();
+        std::fs::write(used.join("capture.png"), b"earlier").unwrap();
+        assert!(matches!(read_within(&project, &used, refuse), Err(Error::TooLarge(_))));
+        assert!(used.join("keep.txt").exists());
+        assert!(used.join("capture.png").exists(), "a file that was there stays");
+        assert!(!used.join("assets").exists(), "the directory it made is gone");
+
+        // And an open that succeeds keeps what it unpacked.
+        let opened = read(&project, &fresh).unwrap();
+        assert!(opened.base.exists());
+        assert!(fresh.join("assets").join("logo.png").exists());
+    }
+
+    /// A save that cannot put the finished archive in place keeps it and says where.
+    /// Here the destination is a directory, which neither a rename nor a copy replaces.
+    #[test]
+    fn a_save_that_cannot_land_keeps_the_finished_archive() {
+        let dir = temp("cannot-land");
+        let base = write_base(&dir);
+        let mut document = scene();
+        document.base.file = base.to_string_lossy().into_owned();
+        let target = dir.join("doc.octosnap");
+        std::fs::create_dir_all(target.join("inside")).unwrap();
+
+        let Err(Error::Io(e)) = write(&target, &document, &base, None, 1) else {
+            panic!("expected an I/O error")
+        };
+        let partial = partial_path(&std::fs::canonicalize(&target).unwrap());
+        assert!(e.to_string().contains(&*partial.to_string_lossy()), "{e}");
+        assert_eq!(read(&partial, &dir.join("out")).unwrap().scene.len(), 6);
+    }
+
+    /// The partial's name is predictable, so whatever already has it is replaced, never
+    /// written through.
+    #[test]
+    fn a_save_does_not_write_through_a_link_left_at_the_partial() {
+        let dir = temp("partial-link");
+        let base = write_base(&dir);
+        let mut document = scene();
+        document.base.file = base.to_string_lossy().into_owned();
+        let project = dir.join("doc.octosnap");
+        std::fs::write(&project, b"placeholder").unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let partial = partial_path(&std::fs::canonicalize(&project).unwrap());
+        std::os::unix::fs::symlink(&victim, &partial).unwrap();
+
+        write(&project, &document, &base, None, 1).unwrap();
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert!(std::fs::symlink_metadata(&partial).is_err(), "the link is gone");
+        assert_eq!(read(&project, &dir.join("out")).unwrap().scene.len(), 6);
     }
 }

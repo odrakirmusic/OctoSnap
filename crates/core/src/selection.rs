@@ -265,16 +265,10 @@ pub fn dominant_monitor(rect: Rect, monitors: &[Rect]) -> Option<usize> {
     monitors
         .iter()
         .enumerate()
-        .map(|(i, m)| (i, overlap_area(rect, *m)))
+        .map(|(i, m)| (i, rect.overlap_area(*m)))
         .filter(|(_, area)| *area > 0)
         .max_by_key(|(_, area)| *area)
         .map(|(i, _)| i)
-}
-
-fn overlap_area(a: Rect, b: Rect) -> i64 {
-    let x = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
-    let y = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
-    if x <= 0 || y <= 0 { 0 } else { i64::from(x) * i64::from(y) }
 }
 
 /// Arrow-key direction.

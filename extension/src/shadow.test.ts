@@ -10,11 +10,13 @@ import { describe, expect, it } from 'vitest';
 
 import type { Rect } from './place.js';
 import {
+    MAX_PIN_RADIUS,
     PIN_SHADOW,
     type ShadowPiece,
     erfc,
     pieceRects,
     piecePixels,
+    pinRadius,
     roundedRectDistance,
     shadowAlpha,
     shadowAt,
@@ -171,5 +173,24 @@ describe('the pieces', () => {
         expect(pieceRects({ width: 12, height: 200, radius: 8 }, PIN_SHADOW)).toBeNull();
         expect(pieceRects({ width: 200, height: 20, radius: 8 }, PIN_SHADOW)).toBeNull();
         expect(pieceRects({ width: 20, height: 24, radius: 8 }, PIN_SHADOW)).not.toBeNull();
+    });
+});
+
+describe('pinRadius', () => {
+    it('keeps the radius the app sends', () => {
+        expect(pinRadius(8)).toBe(8);
+        expect(pinRadius(0)).toBe(0);
+    });
+
+    it('clamps a radius from the bus to what the shadow is drawn for', () => {
+        expect(pinRadius(-3)).toBe(0);
+        expect(pinRadius(20000)).toBe(MAX_PIN_RADIUS);
+        expect(pinRadius(Number.MAX_SAFE_INTEGER)).toBe(MAX_PIN_RADIUS);
+    });
+
+    it('refuses a radius that is not a finite number', () => {
+        expect(pinRadius(Number.NaN)).toBeNull();
+        expect(pinRadius(Number.POSITIVE_INFINITY)).toBeNull();
+        expect(pinRadius(Number.NEGATIVE_INFINITY)).toBeNull();
     });
 });

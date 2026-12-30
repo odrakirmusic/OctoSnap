@@ -195,6 +195,10 @@ export class Toolbar {
     #handlers: ToolbarHandlers;
     #monitor: ToolbarMonitor;
     #scale: number;
+    /** The overlay's host, which takes the keyboard back when a field lets it go. */
+    #parent: Clutter.Actor;
+    /** Set while a field loses focus because it is being put away, not left by the user. */
+    #quiet = false;
 
     #modeButtons = new Map<ToolbarMode, St.Button>();
     #width: St.Entry;
@@ -244,6 +248,7 @@ export class Toolbar {
         this.#handlers = handlers;
         this.#monitor = monitor;
         this.#scale = scale;
+        this.#parent = parent;
         this.#gif = { ...gifDefaults };
         this.#rates = rates;
         this.#hz = refreshAt(rates, monitor.x, monitor.y);
@@ -499,14 +504,21 @@ export class Toolbar {
             // Select the whole value, so typing replaces rather than appends.
             text.set_selection(0, -1);
         });
+        // Leaving a field commits it, unless the field is being put away: hiding the
+        // toolbar for a new drag or for the capture also takes its focus, and a commit
+        // then would rewrite the selection in the middle of whatever hid it.
         text.connect('key-focus-out', () => {
             entry.set_style(FIELD_STYLE);
-            this.#commit();
+            if (!this.#quiet) this.#commit(which);
         });
         // `activate` is Enter inside the entry. Committing here rather than letting the
         // key reach the overlay is what stops Enter in a field from confirming the
-        // capture -- the user is finishing a number, not taking the shot.
-        text.connect('activate', () => this.#commit());
+        // capture -- the user is finishing a number, not taking the shot. The keyboard
+        // then goes back to the overlay, so the next Enter does take it, and arrows nudge.
+        text.connect('activate', () => {
+            this.#commit(which);
+            this.#giveBackFocus();
+        });
 
         return entry;
     }
@@ -521,13 +533,27 @@ export class Toolbar {
         });
         button.connect('clicked', () => {
             this.#locked = !this.#locked;
-            button.set_style(this.#locked ? TOGGLE_ON_STYLE : TOGGLE_STYLE);
-            (button.child as St.Icon).icon_name = this.#locked
-                ? 'changes-prevent-symbolic'
-                : 'changes-allow-symbolic';
+            // Unlocking frees the ratio, whichever control set it, so the list says Free.
+            if (!this.#locked) this.#ratioIndex = 0;
+            this.#showRatioState();
             this.#handlers.lockChanged(this.#locked);
         });
         return button;
+    }
+
+    /**
+     * The lock and the ratio list are two views of one setting -- a ratio is a lock --
+     * so whichever is touched, both are redrawn from `#locked` and `#ratioIndex`.
+     * Redrawing only the one clicked left a lit lock over a free selection, or "16:9"
+     * over a free one, which is the mismatch D136 removed from the drag path.
+     */
+    #showRatioState(): void {
+        this.#lock.set_style(this.#locked ? TOGGLE_ON_STYLE : TOGGLE_STYLE);
+        (this.#lock.child as St.Icon).icon_name = this.#locked
+            ? 'changes-prevent-symbolic'
+            : 'changes-allow-symbolic';
+        const ratio = RATIOS[this.#ratioIndex];
+        if (this.#ratioLabel !== null && ratio !== undefined) this.#ratioLabel.text = ratio.label;
     }
 
     #buildRatio(): St.Button {
@@ -561,7 +587,8 @@ export class Toolbar {
                 const ratio = RATIOS[index];
                 if (ratio === undefined) return;
                 this.#ratioIndex = index;
-                if (this.#ratioLabel !== null) this.#ratioLabel.text = ratio.label;
+                this.#locked = ratio.value !== null;
+                this.#showRatioState();
                 this.#handlers.ratioChosen(ratio.value);
             }, 'Aspect ratio'),
         );
@@ -670,13 +697,36 @@ export class Toolbar {
         );
     }
 
-    /** Reads both fields and reports them, ignoring anything that is not a number. */
-    #commit(): void {
-        const parse = (entry: St.Entry): number | null => {
-            const value = Number.parseInt(entry.get_text().trim(), 10);
-            return Number.isFinite(value) && value > 0 ? value : null;
-        };
-        this.#handlers.sizeTyped(parse(this.#width), parse(this.#height));
+    /**
+     * Reports the one field that was edited, ignoring anything that is not a number. Only
+     * that one: under a lock the other field still shows the old size, and sent along it
+     * would undo the edit.
+     */
+    #commit(which: 'width' | 'height'): void {
+        const value = Number.parseInt(
+            (which === 'width' ? this.#width : this.#height).get_text().trim(),
+            10,
+        );
+        const typed = Number.isFinite(value) && value > 0 ? value : null;
+        if (typed === null) return;
+        if (which === 'width') this.#handlers.sizeTyped(typed, null);
+        else this.#handlers.sizeTyped(null, typed);
+    }
+
+    /** Moves the keyboard from a field back to the overlay without committing it. */
+    #giveBackFocus(): void {
+        if (!this.editing) return;
+        this.#quiet = true;
+        try {
+            this.#parent.grab_key_focus();
+        } finally {
+            this.#quiet = false;
+        }
+    }
+
+    /** The scale the fields are shown at: the selection's monitor's. */
+    get scale(): number {
+        return this.#scale;
     }
 
     /** Which mode button is lit, and whether the recording row is there. */
@@ -713,6 +763,7 @@ export class Toolbar {
      */
     update(selection: Rect | null, monitor?: ToolbarMonitor): void {
         if (selection === null || selection.width <= 0 || selection.height <= 0) {
+            this.#giveBackFocus();
             this.actor.visible = false;
             return;
         }
@@ -809,6 +860,8 @@ export class Toolbar {
     }
 
     destroy(): void {
+        // A field focused as the overlay closes loses focus with it; that is not an edit.
+        this.#quiet = true;
         if (this.#controlsIdle !== 0) GLib.source_remove(this.#controlsIdle);
         this.#controlsIdle = 0;
         this.#modeButtons.clear();

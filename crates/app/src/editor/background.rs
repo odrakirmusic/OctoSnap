@@ -453,10 +453,22 @@ impl Editor {
     }
 
     /// §4.13's "The user's own images as thumbnails, plus a dashed `+` tile to add one".
+    ///
+    /// Filled the first time the panel is shown, not with the window: the sidebar is built
+    /// for every editor, and most editors never open it, so a folder of wallpapers is read
+    /// only by the one that does. A filled holder always has the `+` tile, which is how an
+    /// empty one says it has not been filled yet.
     fn build_wallpapers(self: &Rc<Self>) -> gtk::Widget {
         let holder = gtk::Box::new(gtk::Orientation::Vertical, 6);
         *self.background.wallpapers.borrow_mut() = Some(holder.clone());
-        self.fill_wallpapers();
+        let editor = Rc::downgrade(self);
+        holder.connect_map(move |holder| {
+            if holder.first_child().is_none()
+                && let Some(editor) = editor.upgrade()
+            {
+                editor.fill_wallpapers();
+            }
+        });
         holder.upcast()
     }
 
@@ -482,7 +494,16 @@ impl Editor {
                 .map_or_else(|| file.clone(), |stem| stem.to_string_lossy().into_owned());
             let button = self.source_button(Background::Image { file: file.clone() }, &name);
             if let Some(swatch) = button.child().and_downcast::<Swatch>() {
-                swatch.set_wallpaper(gtk::gdk::Texture::from_filename(&file).ok());
+                // A picture the size of the swatch, read on a worker: decoding a folder
+                // of 4K wallpapers at full size on the main loop held up the panel, and
+                // kept a full texture per wallpaper to draw a 60 x 42 tile. The full
+                // picture is read only for the one chosen, by the canvas.
+                let pending = swatch_texture(file.clone());
+                glib::spawn_future_local(async move {
+                    if let Some(texture) = pending.await {
+                        swatch.set_wallpaper(Some(texture));
+                    }
+                });
             }
             row.append(&button);
             count += 1;
@@ -564,7 +585,7 @@ impl Editor {
 
         let (padding_row, padding) = slider("Padding", MAX_PADDING, None);
         *self.background.padding.borrow_mut() = Some(padding.clone());
-        self.on_change(&padding, |params, value| params.padding = value);
+        self.on_change(&padding_row, &padding, |params, value| params.padding = value);
         holder.append(&padding_row);
 
         // §4.13: "**Auto-balance sits next to Inset**, not off in a menu, because it
@@ -576,7 +597,7 @@ impl Editor {
         ));
         let (inset_row, inset) = slider("Inset", MAX_INSET, Some(&balance));
         *self.background.inset.borrow_mut() = Some(inset.clone());
-        self.on_change(&inset, |params, value| params.inset = value);
+        self.on_change(&inset_row, &inset, |params, value| params.inset = value);
         {
             let editor = Rc::downgrade(self);
             balance.connect_toggled(move |button| {
@@ -601,14 +622,16 @@ impl Editor {
 
         let (shadow_row, shadow) = slider("Shadow", MAX_SHADOW, None);
         *self.background.shadow.borrow_mut() = Some(shadow.clone());
-        self.on_change(&shadow, |params, value| params.shadow_intensity = value);
+        self.on_change(&shadow_row, &shadow, |params, value| params.shadow_intensity = value);
         row.append(&shadow_row);
 
         // Stored as a fraction of the shorter side (appendix A.7) and shown as a
         // percentage, because 0.08 is not a number anyone has an opinion about.
         let (corners_row, corners) = slider("Corners", MAX_CORNER_RADIUS * 100.0, None);
         *self.background.corners.borrow_mut() = Some(corners.clone());
-        self.on_change(&corners, |params, value| params.corner_radius = value / 100.0);
+        self.on_change(&corners_row, &corners, |params, value| {
+            params.corner_radius = value / 100.0
+        });
         row.append(&corners_row);
         row.upcast()
     }
@@ -686,24 +709,55 @@ impl Editor {
     /// Wires one adjustment to one field of the parameters.
     ///
     /// The step stays open while the pointer is down -- `value-changed` fires per pixel
-    /// of drag -- and closes on the next committed edit, which is what `commit_batch_open`
-    /// is for. Without it a slider dragged across its range would be four hundred steps
-    /// in the undo history.
+    /// of drag -- which is what `commit_batch_open` is for, and closes when it lifts.
+    /// Without the first a slider dragged across its range would be four hundred steps in
+    /// the undo history; without the second a Shadow drag and a Corners drag after it
+    /// were one.
     fn on_change(
         self: &Rc<Self>,
+        row: &gtk::Widget,
         adjustment: &gtk::Adjustment,
         set: fn(&mut BackgroundParams, f64),
     ) {
+        // Whether a pointer or a finger is down on the row's slider or its spin buttons:
+        // the one kind of change that has an end to wait for.
+        let held = Rc::new(Cell::new(false));
+        {
+            let editor = Rc::downgrade(self);
+            let held = Rc::clone(&held);
+            adjustment.connect_value_changed(move |adjustment| {
+                let Some(editor) = editor.upgrade() else { return };
+                if editor.background.syncing.get() {
+                    return;
+                }
+                let mut params = editor.background_params();
+                set(&mut params, adjustment.value());
+                editor.apply_background(&params, true);
+                // An arrow key, the wheel or a typed value has no release to close the
+                // step, and left open it took the next slider's change into itself.
+                if !held.get() {
+                    editor.history.borrow_mut().end_gesture();
+                }
+            });
+        }
         let editor = Rc::downgrade(self);
-        adjustment.connect_value_changed(move |adjustment| {
-            let Some(editor) = editor.upgrade() else { return };
-            if editor.background.syncing.get() {
-                return;
+        let release = gtk::EventControllerLegacy::new();
+        release.set_propagation_phase(gtk::PropagationPhase::Capture);
+        release.connect_event(move |_, event| {
+            use gtk::gdk::EventType;
+            match event.event_type() {
+                EventType::ButtonPress | EventType::TouchBegin => held.set(true),
+                EventType::ButtonRelease | EventType::TouchEnd | EventType::TouchCancel => {
+                    held.set(false);
+                    if let Some(editor) = editor.upgrade() {
+                        editor.history.borrow_mut().end_gesture();
+                    }
+                }
+                _ => {}
             }
-            let mut params = editor.background_params();
-            set(&mut params, adjustment.value());
-            editor.apply_background(&params, true);
+            glib::Propagation::Proceed
         });
+        row.add_controller(release);
     }
 
     /// One swatch, as a radio button in the group every source shares.
@@ -737,9 +791,12 @@ impl Editor {
                 // gives the canvas back (D166). Keeping the rest, it left a margin of
                 // nothing with the picture's shadow in it, and only sliding the padding
                 // and the inset to zero as well took it off. A margin of nothing is
-                // still there to make: None, then the padding.
+                // still there to make: None, then the padding. Auto Balance goes off with
+                // it, because the stored source carries its shift and only turning it off
+                // takes that shift back out (`background_source`); kept on, the canvas
+                // given back was the picture moved by the shift, cut on one side.
                 let params = if chosen.is_none() {
-                    BackgroundParams { padding: 0.0, inset: 0.0, ..params }
+                    BackgroundParams { padding: 0.0, inset: 0.0, auto_balance: false, ..params }
                 } else {
                     params
                 };
@@ -1200,6 +1257,69 @@ pub fn wallpaper_home() -> std::path::PathBuf {
 }
 
 /// Every image in that folder, in a stable order.
+/// A wallpaper as a swatch's picture: decoded on a worker at [`swatch_decode_size`], so a
+/// JPEG is scaled by its own decoder rather than read whole. `None` when the file cannot be
+/// read, and the swatch stays empty, as it did before for a file GTK could not load.
+fn swatch_texture(
+    file: String,
+) -> impl std::future::Future<Output = Option<gtk::gdk::Texture>> + 'static {
+    use gtk::gdk_pixbuf::Pixbuf;
+    let read = gtk::gio::spawn_blocking(move || {
+        let target = (SWATCH.0 * SWATCH_DENSITY, SWATCH.1 * SWATCH_DENSITY);
+        let decoded = Pixbuf::file_info(&file).map(|(_, width, height)| {
+            match swatch_decode_size((width, height), target) {
+                Some((to_w, to_h)) => Pixbuf::from_file_at_scale(&file, to_w, to_h, false),
+                None => Pixbuf::from_file(&file),
+            }
+        });
+        let Some(Ok(pixbuf)) = decoded else {
+            // A format gdk-pixbuf has no loader for may still be one GTK reads itself:
+            // that at full size, as every swatch was read before, rather than none.
+            return gtk::gdk::Texture::from_filename(&file)
+                .map_err(|why| tracing::warn!(file, "the wallpaper would not load: {why}"))
+                .ok();
+        };
+        // Eight bits a channel, straight alpha or none: what gdk-pixbuf gives, in GDK's
+        // words for it.
+        let format = if pixbuf.has_alpha() {
+            gtk::gdk::MemoryFormat::R8g8b8a8
+        } else {
+            gtk::gdk::MemoryFormat::R8g8b8
+        };
+        let stride = usize::try_from(pixbuf.rowstride()).ok()?;
+        let bytes = pixbuf.read_pixel_bytes();
+        Some(
+            gtk::gdk::MemoryTexture::new(pixbuf.width(), pixbuf.height(), format, &bytes, stride)
+                .upcast::<gtk::gdk::Texture>(),
+        )
+    });
+    async move { read.await.ok().flatten() }
+}
+
+/// How many device pixels a swatch's picture has per logical one: two, so the tile is
+/// still sharp on a 200 % display, which is the most a swatch is drawn at in practice.
+const SWATCH_DENSITY: i32 = 2;
+
+/// The size a picture of `size` is decoded at to cover `target`, its shape kept; `None`
+/// when it is no larger than that already and is read as it is.
+fn swatch_decode_size(size: (i32, i32), target: (i32, i32)) -> Option<(i32, i32)> {
+    let ((width, height), (target_w, target_h)) = (size, target);
+    if width <= 0 || height <= 0 || target_w <= 0 || target_h <= 0 {
+        return None;
+    }
+    // The side with less far to come down decides, so both end at least as long as the
+    // target's and a cover crop of the swatch never has to stretch. Rounded, not raised:
+    // the deciding side lands on its whole target, and the other was already past its own.
+    let ratio =
+        (f64::from(target_w) / f64::from(width)).max(f64::from(target_h) / f64::from(height));
+    if ratio >= 1.0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let scaled = |n: i32| ((f64::from(n) * ratio).round() as i32).clamp(1, n);
+    Some((scaled(width), scaled(height)))
+}
+
 fn wallpaper_files() -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(wallpaper_home()) else { return Vec::new() };
     let mut files: Vec<String> = entries
@@ -1421,4 +1541,20 @@ fn install_background_css() {
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wallpaper_is_decoded_just_large_enough_to_cover_its_swatch() {
+        // A 4K landscape: the height decides, and the width still covers.
+        assert_eq!(swatch_decode_size((3840, 2160), (120, 84)), Some((149, 84)));
+        // A tall portrait: the width decides.
+        assert_eq!(swatch_decode_size((1000, 3000), (120, 84)), Some((120, 360)));
+        // Smaller than the swatch already, or with no size at all: read as it is.
+        assert_eq!(swatch_decode_size((100, 60), (120, 84)), None);
+        assert_eq!(swatch_decode_size((0, 0), (120, 84)), None);
+    }
 }

@@ -50,7 +50,9 @@ export interface RecordOptions {
  * (`REC-08`). On cancel they go straight back; on success the recording coordinator owns
  * them from `SetRecordingState` on, and restores them at Stop or if the app crashes. The
  * two share `DesktopIcons`' recording flag, so the coordinator's own hide is an idempotent
- * no-op over this one.
+ * no-op over this one. Until that first state arrives a guard holds them: if the app cannot
+ * be reached, or stays silent for `HANDOFF_GUARD_MS`, the icons and the pets are given back
+ * here.
  *
  * `settings` and `desktopIcons` are passed in rather than read from module globals, for the
  * same reason `runCapture` takes them: the flow stays testable and `disable()` cannot
@@ -127,7 +129,77 @@ export async function runRecording(
 
     // Any pet still inside goes now, before the first frame is kept.
     tellPets({ kind: 'recording', rect });
-    notifyRecord(rect, options.gif);
+    const pending = holdForApp(rect, desktopIcons);
+    notifyRecord(rect, options.gif, () => giveUp(pending, 'the app did not take the recording'));
     info(`recording requested: ${rect.width}x${rect.height} at ${rect.x},${rect.y}`);
     return true;
+}
+
+/**
+ * How long a handed-off recording may take to report its first state before the desktop
+ * is given back. Generous on purpose: a cold start of the app can take several seconds
+ * before the ScreenCast session is up, and giving up too early only means the icons blink
+ * back for a moment before the coordinator hides them again.
+ */
+const HANDOFF_GUARD_MS = 30_000;
+
+/**
+ * The window between `notifyRecord` and the app's first `SetRecordingState`, when the icons
+ * are hidden and the pets are out of the area but the coordinator does not own them yet. If
+ * the app never answers -- not installed, failed to start, refused the action -- nothing
+ * else would put them back.
+ */
+interface Handoff {
+    rect: Rect;
+    desktopIcons: DesktopIcons;
+    timeoutId: number;
+    gaveUp: boolean;
+}
+
+let handoff: Handoff | null = null;
+
+function holdForApp(rect: Rect, desktopIcons: DesktopIcons): Handoff {
+    dropRecordingHandoff();
+    const held: Handoff = { rect, desktopIcons, timeoutId: 0, gaveUp: false };
+    held.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HANDOFF_GUARD_MS, () => {
+        held.timeoutId = 0;
+        giveUp(held, 'no recording state arrived from the app');
+        return GLib.SOURCE_REMOVE;
+    });
+    handoff = held;
+    return held;
+}
+
+/**
+ * Restores what `runRecording` changed. The handoff is kept, marked given up, so that a
+ * recording that does begin afterwards can still send the pets out of its area.
+ */
+function giveUp(held: Handoff, why: string): void {
+    if (handoff !== held || held.gaveUp) return;
+    if (held.timeoutId !== 0) {
+        GLib.source_remove(held.timeoutId);
+        held.timeoutId = 0;
+    }
+    held.gaveUp = true;
+    info(`${why}; restoring the desktop`);
+    held.desktopIcons.endRecording();
+    tellPets({ kind: 'recording-stopped' });
+}
+
+/**
+ * Called by the recording coordinator when the app reports that a recording is on screen:
+ * from then on the coordinator owns the icons. Returns the area if the desktop had already
+ * been given back, so the coordinator can send the pets out of it again; `null` otherwise.
+ */
+export function recordingStateArrived(): Rect | null {
+    const held = handoff;
+    if (held === null) return null;
+    dropRecordingHandoff();
+    return held.gaveUp ? held.rect : null;
+}
+
+/** Forgets any pending handoff without touching the desktop, for `disable()`. */
+export function dropRecordingHandoff(): void {
+    if (handoff !== null && handoff.timeoutId !== 0) GLib.source_remove(handoff.timeoutId);
+    handoff = null;
 }

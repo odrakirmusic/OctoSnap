@@ -79,9 +79,15 @@ function wirePet(spec: PetSpec): Omit<WirePet, 'from'> {
 
 /** `listing` as `GetPetPacks`' JSON. */
 export function wirePacks(listing: PackListing): string {
-    return JSON.stringify({
-        folder: listing.folder,
-        pets: listing.pets.map(({ pack, from }) => ({ ...wirePet(pack.spec), from })),
-        problems: listing.problems,
-    });
+    const pets: WirePet[] = [];
+    const problems = [...listing.problems];
+    // A pet whose preview cannot be made is listed with its problem; the others still go.
+    for (const { pack, from } of listing.pets) {
+        try {
+            pets.push({ ...wirePet(pack.spec), from });
+        } catch (e) {
+            problems.push({ id: pack.spec.kind, from, problem: `its preview could not be made: ${e instanceof Error ? e.message : String(e)}` });
+        }
+    }
+    return JSON.stringify({ folder: listing.folder, pets, problems });
 }

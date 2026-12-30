@@ -322,9 +322,12 @@ pub fn register(app: &adw::Application) {
             warn!("scroll-direction invoked without a direction");
             return;
         };
-        action.set_state(&direction.as_wire().to_variant());
-        if let Some(scroller) = crate::scroller() {
-            scroller.set_direction(direction);
+        // Asked of the scroller first: a running capture keeps its direction, and the
+        // state must go on saying the one in use rather than the one asked for.
+        if crate::scroller().is_none_or(|scroller| scroller.set_direction(direction)) {
+            action.set_state(&direction.as_wire().to_variant());
+        } else {
+            info!("scroll-direction refused: the capture is already running");
         }
     });
     app.add_action(&scroll_direction);
@@ -348,7 +351,11 @@ pub fn register(app: &adw::Application) {
     stop_recording.connect_activate(|_, _| {
         info!("stop-recording");
         match crate::recorder() {
-            Some(recorder) if recorder.is_recording() => recorder.request_stop(),
+            // One being started counts: its frames may be kept already, and the recorder
+            // keeps the Stop for the moment it is running.
+            Some(recorder) if recorder.is_recording() || recorder.is_starting() => {
+                recorder.request_stop();
+            }
             Some(_) => info!("stop-recording: nothing is recording"),
             None => warn!("no recorder available"),
         }
@@ -570,7 +577,13 @@ pub fn register(app: &adw::Application) {
             }
         });
     });
-    app.add_action(&dump_settings);
+    // Only when the app was started as a harness (`OCTOSNAP_HARNESS=1`), as the editor's
+    // `dump-window` is: an application's actions answer any peer on the session bus, and
+    // this one writes a PNG over whatever path it is named.
+    let harness = crate::editor::actions::harness();
+    if harness {
+        app.add_action(&dump_settings);
+    }
 
     // `spec/05` §8: "opening a project from a card or history restores full editability".
     // An action rather than a command-line flag because that is how every other way into
@@ -640,15 +653,24 @@ pub fn register(app: &adw::Application) {
     app.add_action(&undo_trash);
 
     let copy_last = gio::SimpleAction::new("copy-last", None);
-    copy_last.connect_activate(move |_, _| {
-        glib::spawn_future_local(async move {
-            let Some(flow) = capture_flow() else { return };
-            match flow.copy_last().await {
-                Ok(path) => info!(path = %path.display(), "copy-last"),
-                Err(e) => warn!("copy-last failed: {e}"),
-            }
+    {
+        let app = app.clone();
+        copy_last.connect_activate(move |_, _| {
+            let app = app.clone();
+            glib::spawn_future_local(async move {
+                let Some(flow) = capture_flow() else { return };
+                match flow.copy_last().await {
+                    Ok(path) => info!(path = %path.display(), "copy-last"),
+                    // A shortcut has nothing on screen, so a failure that only logged
+                    // looked like a key that does nothing.
+                    Err(e) => {
+                        warn!("copy-last failed: {e}");
+                        notify::action_failed(&app, "Copy the last capture", &e.to_string());
+                    }
+                }
+            });
         });
-    });
+    }
     app.add_action(&copy_last);
 
     let save_last = gio::SimpleAction::new("save-last", None);
@@ -674,7 +696,10 @@ pub fn register(app: &adw::Application) {
                             settings::Settings::load().notifications_enabled(),
                         );
                     }
-                    Err(e) => warn!("save-last failed: {e}"),
+                    Err(e) => {
+                        warn!("save-last failed: {e}");
+                        notify::action_failed(&app, "Save the last capture", &e.to_string());
+                    }
                 }
             });
         });
@@ -804,7 +829,9 @@ pub fn register(app: &adw::Application) {
     }
     app.add_action(&quit);
 
-    info!(actions = ?REGISTERED, "registered GApplication actions");
+    let registered: Vec<&str> =
+        REGISTERED.iter().copied().filter(|name| harness || *name != "dump-settings").collect();
+    info!(actions = ?registered, "registered GApplication actions");
 }
 
 /// Opens the folder holding `path` in the file manager, with the file selected.

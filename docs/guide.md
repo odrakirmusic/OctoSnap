@@ -112,7 +112,8 @@ when you have.
 ### All-In-One
 
 All-In-One opens on the area you took last, with handles to adjust it and a toolbar under
-it. Nothing is taken until you confirm, which makes it the place to get an area exactly
+it, in the mode you used last. If that was Fullscreen, it opens on the whole screen the
+pointer is on. Nothing is taken until you confirm, which makes it the place to get an area exactly
 right, or to take the same one again with a change.
 
 | Key or gesture | What it does |
@@ -194,8 +195,21 @@ the pointer appear, for lining up on one pixel. They never show over the toolbar
 and Magnify pixels under the crosshair turns the magnified view on or off.
 
 The same group chooses whether to include the pointer in captures, whether to freeze the
-screen while you select so that video and animations hold still, and whether to hide the
-desktop icons while capturing.
+screen while you select, and whether to hide the desktop icons while capturing.
+
+The screen is frozen unless you turn that off. The picture is of the screen as it was when
+you pressed the shortcut, so an open menu or a message that shows while the pointer is over
+something is in it, and video and animations hold still. Capture Window is the exception: it
+takes the window after you choose it. Self-Timer, Scrolling Capture and recordings use the
+live screen.
+
+Tooltips, in browsers and in GNOME's own apps, close at any key press, and the shortcut's
+Ctrl is one, before OctoSnap hears of the shortcut. Any of these keeps the tooltip:
+
+- Hold the shortcut's Ctrl first, then point at the thing, and press the last key once the
+  tooltip shows.
+- Use a shortcut that is one key, such as Print. Settings → Shortcuts records one.
+- Use Self-Timer, and point at the thing while it counts.
 
 ## The card
 

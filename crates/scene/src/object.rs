@@ -375,10 +375,19 @@ impl Object {
             return None;
         }
         match self.geometry {
-            Geometry::Redact { bounds, .. }
-            | Geometry::Image { bounds, .. }
-            | Geometry::Rect { bounds, filled: true, .. } => Some(Cover::Rect(bounds.normalised())),
-            Geometry::Text { style, .. } if style.has_plate() => {
+            Geometry::Redact { bounds, .. } | Geometry::Image { bounds, .. } => {
+                Some(Cover::Rect(bounds.normalised()))
+            }
+            // A translucent fill is a tint the words still read through, which is what
+            // `spec/05` §4.4 offers it for, so only an opaque one hides them.
+            Geometry::Rect { bounds, filled: true, .. } if self.style.color.a >= 1.0 => {
+                Some(Cover::Rect(bounds.normalised()))
+            }
+            Geometry::Text { style, ink, background, .. }
+                if crate::style::label_colours(style, self.style.color, ink, background)
+                    .plate
+                    .is_some_and(|plate| plate.a >= 1.0) =>
+            {
                 Some(Cover::Rect(measured().normalised()))
             }
             // Always filled (`append_counter`), and a disc, not the square around it.
@@ -700,21 +709,34 @@ impl Object {
                     ((to.width.min(to.height) - stroke) / 2.0).max(crate::magnifier::LEAST_RADIUS);
                 *center = to.center();
             }
-            Geometry::Path { points, highlighter, pressure, .. } => {
+            Geometry::Path { points, highlighter, band, pressure, .. } => {
+                // The same half-width `bounds()` inflates by, or the box the points are
+                // mapped from is not the box the handles were on.
                 let half = if *highlighter {
-                    stroke * crate::tool::HIGHLIGHTER_WIDTH_FACTOR / 2.0
+                    crate::tool::highlighter_width(stroke, *band) / 2.0
                 } else {
                     pressed_half(stroke, pressure.as_deref())
                 };
+                // A stroke snapped to a line of text is a flat band, as tall as the band:
+                // a vertical drag scales the band with the points, so the wash fills the
+                // box it was dragged to. Its points have no height of their own to scale.
+                let banded = *highlighter && band.is_some_and(|b| b > 0.0);
                 // Both boxes without the stroke, so the mapping is between the points
                 // themselves and a one-point stroke does not collapse.
                 let raw_from = from.inflated(-half);
-                let raw_to = to.inflated(-half);
-                if raw_from.width <= 0.0 || raw_from.height <= 0.0 {
+                if raw_from.width <= 0.0 || (raw_from.height <= 0.0 && !banded) {
                     return;
                 }
+                let to_half = match band {
+                    Some(b) if banded => {
+                        *b *= to.height / from.height;
+                        *b / 2.0
+                    }
+                    _ => half,
+                };
+                let raw_to = to.inflated(-to_half);
                 let sx = raw_to.width / raw_from.width;
-                let sy = raw_to.height / raw_from.height;
+                let sy = if raw_from.height > 0.0 { raw_to.height / raw_from.height } else { 0.0 };
                 for point in points.iter_mut() {
                     *point = Point::new(
                         raw_to.x + (point.x - raw_from.x) * sx,
@@ -1060,6 +1082,34 @@ mod resize_tests {
         let Geometry::Path { points, .. } = &o.geometry else { panic!() };
         assert!(points.iter().all(|p| p.x.is_finite() && p.y.is_finite()), "{points:?}");
     }
+
+    /// Only an opaque fill hides what is under it (D188): a translucent rectangle or plate
+    /// is a tint the words read through.
+    #[test]
+    fn only_an_opaque_fill_paints_over_the_picture() {
+        let bounds = Bounds::new(0.0, 0.0, 100.0, 50.0);
+        let mut rect = object(Geometry::Rect { bounds, filled: true, radius: 0.0 });
+        assert_eq!(rect.paints_over(|| bounds), Some(Cover::Rect(bounds)));
+        rect.style.color.a = 0.3;
+        assert_eq!(rect.paints_over(|| bounds), None);
+
+        let label = |background| {
+            object(Geometry::Text {
+                pos: Point::new(0.0, 0.0),
+                text: "words".to_owned(),
+                style: crate::style::TextStyle::Box,
+                font_size: 20.0,
+                align: TextAlign::Start,
+                width: None,
+                tail: None,
+                ink: Some(Rgba::new(0.0, 0.0, 0.0, 1.0)),
+                background,
+            })
+        };
+        assert_eq!(label(None).paints_over(|| bounds), Some(Cover::Rect(bounds)));
+        let tint = Some(Rgba::new(1.0, 1.0, 0.0, 0.4));
+        assert_eq!(label(tint).paints_over(|| bounds), None);
+    }
 }
 
 #[cfg(test)]
@@ -1301,5 +1351,34 @@ mod highlighter_bounds_tests {
         let bounds = snapped.bounds();
         assert!((bounds.height - 18.0).abs() < 1e-9, "{bounds:?}");
         assert!((bounds.center().y - 50.0).abs() < 1e-9, "off-centre: {bounds:?}");
+    }
+
+    /// A snapped stroke resized lands on the box it was dragged to, as every box kind
+    /// does: wider by a side handle with its band kept, taller by a corner with its band
+    /// scaled, since a band is the stroke's height.
+    #[test]
+    fn a_snapped_stroke_is_resized_to_the_box_asked_for() {
+        let mut snapped = stroke(true);
+        if let Geometry::Path { band, .. } = &mut snapped.geometry {
+            *band = Some(20.0);
+        }
+        let from = snapped.bounds();
+        let close = |a: Bounds, b: Bounds| {
+            [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height]
+                .iter()
+                .all(|d| d.abs() < 1e-9)
+        };
+
+        let mut wider = snapped.clone();
+        let asked = Bounds::new(from.x, from.y, from.width + 50.0, from.height);
+        wider.resize(from, asked, Handle::Right);
+        assert!(close(wider.bounds(), asked), "{:?} for {asked:?}", wider.bounds());
+        let Geometry::Path { band, .. } = &wider.geometry else { panic!("not a path") };
+        assert_eq!(*band, Some(20.0));
+
+        let mut taller = snapped;
+        let asked = Bounds::new(from.x, from.y, from.width + 40.0, from.height * 2.0);
+        taller.resize(from, asked, Handle::BottomRight);
+        assert!(close(taller.bounds(), asked), "{:?} for {asked:?}", taller.bounds());
     }
 }

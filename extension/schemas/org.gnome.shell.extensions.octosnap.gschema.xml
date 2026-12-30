@@ -196,8 +196,11 @@
       <default>false</default>
       <summary>Include the pointer in captures</summary>
     </key>
+    <!-- On since D208. The overlay's grab takes the pointer from the window under it, which
+         closes whatever that window was showing for it, and only a frame taken before the
+         grab has it. GNOME's own screenshot UI works the same way. -->
     <key name="shot-freeze" type="b">
-      <default>false</default>
+      <default>true</default>
       <summary>Freeze the screen while selecting</summary>
     </key>
     <!-- spec/08 §1's "Self-Timer interval [5 Seconds]", which had no key and no row: the
@@ -278,6 +281,17 @@
     <key name="app-gif-defaults" type="a{sv}">
       <default>{}</default>
       <summary>The app's GIF defaults, as the app last saw them</summary>
+    </key>
+
+    <!-- spec/08 §9: the app's api-enabled ("Enable CLI / URL scheme"), copied here by the
+         app whenever it runs and whenever it changes, as app-gif-defaults is. While it is
+         false, the extension's D-Bus methods that start something for their caller
+         (BeginCapture, PickColor, the clipboard, the desktop icons) refuse every caller
+         but the app. Not a setting of its own: the app writes it, and the switch is the
+         app's. -->
+    <key name="app-api-enabled" type="b">
+      <default>true</default>
+      <summary>The app's "Enable CLI / URL scheme", as the app last saw it</summary>
     </key>
 
     <!-- CAP-01: spec/03 §1 opens All-In-One on "the last used" mode. -->

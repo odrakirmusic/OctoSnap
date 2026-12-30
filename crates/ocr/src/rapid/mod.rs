@@ -31,6 +31,7 @@ use std::{
 };
 
 use ort::{
+    environment::Environment,
     session::{Session, builder::GraphOptimizationLevel},
     value::Tensor,
 };
@@ -69,6 +70,8 @@ struct Recogniser {
 #[derive(Debug)]
 pub struct Rapid {
     home: PathBuf,
+    /// What every session is made in, the recognisers' included, which come later.
+    environment: Environment,
     detect: Mutex<Session>,
     /// Loaded when first asked for, because a pack is 8 MB of weights and a capture asks
     /// about one script.
@@ -83,10 +86,11 @@ impl Rapid {
     /// [`RUNTIME`] if it cannot be loaded, and an error about the model if the detection
     /// model is not installed or will not load.
     pub fn open(home: &Path) -> Result<Self, OcrError> {
-        runtime()?;
-        let detect = session(&home.join(DETECT).join(MODEL))?;
+        let environment = runtime()?;
+        let detect = session(&environment, &home.join(DETECT).join(MODEL))?;
         Ok(Self {
             home: home.to_path_buf(),
+            environment,
             detect: Mutex::new(detect),
             recognisers: Mutex::new(HashMap::new()),
         })
@@ -113,7 +117,7 @@ impl Rapid {
         let mut loaded = self.recognisers.lock().map_err(poisoned)?;
         if let std::collections::hash_map::Entry::Vacant(slot) = loaded.entry(script) {
             let directory = self.home.join(script.tag());
-            let session = session(&directory.join(MODEL))?;
+            let session = session(&self.environment, &directory.join(MODEL))?;
             let classes = classes(&session);
             let yml = std::fs::read_to_string(directory.join(METADATA))
                 .map_err(|why| OcrError::Engine(script.tag().to_string(), why.to_string()))?;
@@ -143,6 +147,7 @@ impl Rapid {
             .map(|script| {
                 let sure = self
                     .with(script, |recogniser| read_lines(recogniser, image, &sample))
+                    .and_then(|read| read)
                     .map(|words| confidence(&words))
                     .unwrap_or(0.0);
                 (script, sure)
@@ -165,13 +170,23 @@ impl Engine for Rapid {
     }
 
     fn read(&self, image: &Gray, script: Option<Script>) -> Result<Vec<Word>, OcrError> {
-        let (width, height, ratio) = detect::scout(image.width(), image.height());
-        let mut boxes = self.look(image, width, height, ratio)?;
-        // One throwaway look to find out how big the type is, then the real one at the
-        // scale that answer implies. See `detect::scout`.
-        if let Some(wanted) = detect::again(&boxes, ratio) {
-            let (width, height, ratio) = detect::fit(image.width(), image.height(), wanted);
-            boxes = self.look(image, width, height, ratio)?;
+        // A long capture is looked at a band at a time, each band as a screen would be,
+        // with the boxes moved back into the whole capture's pixels. See `detect::bands`.
+        let bands = detect::bands(image.width(), image.height());
+        let mut boxes = Vec::new();
+        if bands.len() == 1 {
+            boxes = self.find(image)?;
+        } else {
+            for (at, &(top, tall)) in bands.iter().enumerate() {
+                let whole = Bounds::new(0, top as i32, image.width() as i32, tall as i32);
+                let Some(band) = image.crop(whole) else { continue };
+                boxes.extend(
+                    self.find(&band)?
+                        .into_iter()
+                        .map(|found| Bounds { y: found.y + top as i32, ..found })
+                        .filter(|found| detect::owns(&bands, at, *found)),
+                );
+            }
         }
         if boxes.is_empty() {
             return Ok(Vec::new());
@@ -180,11 +195,24 @@ impl Engine for Rapid {
             Some(script) => script,
             None => self.guess(image, &boxes),
         };
-        self.with(script, |recogniser| read_lines(recogniser, image, &boxes))
+        self.with(script, |recogniser| read_lines(recogniser, image, &boxes))?
     }
 }
 
 impl Rapid {
+    /// Where the text is in `image`, in its own pixels.
+    fn find(&self, image: &Gray) -> Result<Vec<Bounds>, OcrError> {
+        let (width, height, ratio) = detect::scout(image.width(), image.height());
+        let mut boxes = self.look(image, width, height, ratio)?;
+        // One throwaway look to find out how big the type is, then the real one at the
+        // scale that answer implies. See `detect::scout`.
+        if let Some(wanted) = detect::again(&boxes, ratio) {
+            let (width, height, ratio) = detect::fit(image.width(), image.height(), wanted);
+            boxes = self.look(image, width, height, ratio)?;
+        }
+        Ok(boxes)
+    }
+
     /// One detection pass, at the size given.
     fn look(
         &self,
@@ -219,7 +247,11 @@ impl Rapid {
 /// Sorted by aspect first, because a batch is as wide as its widest member and every
 /// narrower line in it is padded out to that width -- pairing a word with a paragraph
 /// wastes more arithmetic than the batching saves.
-fn read_lines(recogniser: &mut Recogniser, image: &Gray, boxes: &[Bounds]) -> Vec<Word> {
+fn read_lines(
+    recogniser: &mut Recogniser,
+    image: &Gray,
+    boxes: &[Bounds],
+) -> Result<Vec<Word>, OcrError> {
     let lines: Vec<(usize, Gray)> = boxes
         .iter()
         .enumerate()
@@ -229,6 +261,7 @@ fn read_lines(recogniser: &mut Recogniser, image: &Gray, boxes: &[Bounds]) -> Ve
     order.sort_by(|a, b| aspect(&lines[*a].1).total_cmp(&aspect(&lines[*b].1)));
 
     let mut words = Vec::with_capacity(lines.len());
+    let mut failures: Vec<String> = Vec::new();
     for batch in order.chunks(BATCH) {
         let shaped: Vec<(usize, Vec<f32>, u32)> = batch
             .iter()
@@ -258,26 +291,60 @@ fn read_lines(recogniser: &mut Recogniser, image: &Gray, boxes: &[Bounds]) -> Ve
             }
         }
         let shape = [shaped.len() as i64, 3, recognise::ROWS as i64, i64::from(widest)];
-        let Ok(tensor) = Tensor::from_array((shape, values)) else { continue };
-        let name = input(&recogniser.session);
-        let Ok(outputs) = recogniser.session.run(ort::inputs![name => tensor]) else { continue };
-        let Some(value) = outputs.values().next() else { continue };
-        let Ok((size, logits)) = value.try_extract_tensor::<f32>() else { continue };
-        let dimensions: Vec<i64> = size.iter().copied().collect();
-        let [_, steps, classes] = dimensions.as_slice() else { continue };
-        let (steps, classes) = (*steps as usize, *classes as usize);
-        for (slot, (index, _, _)) in shaped.iter().enumerate() {
-            let Some(rows) = logits.get(slot * steps * classes..(slot + 1) * steps * classes)
-            else {
-                continue;
-            };
-            let (text, sure) = recognise::decode(rows, steps, classes, &recogniser.characters);
-            if !text.trim().is_empty() {
-                words.push(Word::new(text, boxes[*index], sure));
-            }
+        let indices: Vec<usize> = shaped.iter().map(|(index, _, _)| *index).collect();
+        if let Err(why) = recognise_batch(recogniser, shape, values, &indices, boxes, &mut words) {
+            tracing::warn!(lines = indices.len(), "a batch of lines could not be read: {why}");
+            failures.push(why);
         }
     }
-    words
+    finish(words, &failures)
+}
+
+/// One batch through the recogniser, its lines decoded into `words`.
+fn recognise_batch(
+    recogniser: &mut Recogniser,
+    shape: [i64; 4],
+    values: Vec<f32>,
+    indices: &[usize],
+    boxes: &[Bounds],
+    words: &mut Vec<Word>,
+) -> Result<(), String> {
+    let tensor = Tensor::from_array((shape, values)).map_err(|why| why.to_string())?;
+    let name = input(&recogniser.session);
+    let outputs =
+        recogniser.session.run(ort::inputs![name => tensor]).map_err(|why| why.to_string())?;
+    let value = outputs.values().next().ok_or("the model gave no output")?;
+    let (size, logits) = value.try_extract_tensor::<f32>().map_err(|why| why.to_string())?;
+    let dimensions: Vec<i64> = size.iter().copied().collect();
+    let [_, steps, classes] = dimensions.as_slice() else {
+        return Err(format!("an output of shape {dimensions:?}, not [lines, steps, classes]"));
+    };
+    let (steps, classes) = (*steps as usize, *classes as usize);
+    for (slot, index) in indices.iter().enumerate() {
+        let Some(rows) = logits.get(slot * steps * classes..(slot + 1) * steps * classes) else {
+            continue;
+        };
+        let (text, sure) = recognise::decode(rows, steps, classes, &recogniser.characters);
+        if !text.trim().is_empty() {
+            words.push(Word::new(text, boxes[*index], sure));
+        }
+    }
+    Ok(())
+}
+
+/// What a read comes to once every batch has been tried.
+///
+/// A batch that failed while others read keeps what the others found: a partial page is
+/// more use than an error. A read where batches failed and nothing was found is an error,
+/// because "no text" would tell the user the picture is blank when it is the model that
+/// would not run.
+fn finish(words: Vec<Word>, failures: &[String]) -> Result<Vec<Word>, OcrError> {
+    match failures.first() {
+        Some(why) if words.is_empty() => {
+            Err(OcrError::Engine("the recognition model".to_string(), why.clone()))
+        }
+        _ => Ok(words),
+    }
 }
 
 fn aspect(line: &Gray) -> f64 {
@@ -311,12 +378,12 @@ fn classes(session: &Session) -> usize {
         .map_or(0, |last| last as usize)
 }
 
-fn session(model: &Path) -> Result<Session, OcrError> {
+fn session(environment: &Environment, model: &Path) -> Result<Session, OcrError> {
     if !model.is_file() {
         return Err(OcrError::Missing("the model"));
     }
     let failed = |why: String| OcrError::Engine(model.display().to_string(), why);
-    let builder = Session::builder().map_err(|why| failed(why.to_string()))?;
+    let builder = Session::builder(environment).map_err(|why| failed(why.to_string()))?;
     let builder = builder
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|why| failed(why.to_string()))?;
@@ -345,31 +412,34 @@ pub const RUNTIME: &str = "onnxruntime";
 /// kept in the same `OnceLock` as the success, and the app is a service that runs until the
 /// session ends: the install did not count until the next login.
 ///
-/// **A library that is there and would not load is kept, failure and all**, and that is
-/// `ort`'s doing. Its `OnceLock` (2.0.0-rc.13, `util/once_lock_std.rs`) completes the
-/// `Once` when the load fails, with no library in it, and every later call into `ort` then
-/// looks a null handle up for `OrtGetApiBase` and panics -- inside its environment's lock,
-/// so the process aborts on its way out (D172 found it by hiding the library in a mount
-/// namespace and asking twice). So `ort` is asked once, and only about a file that exists.
-fn runtime() -> Result<(), OcrError> {
-    static TRIED: OnceLock<Result<(), String>> = OnceLock::new();
+/// **A library that is there and would not load is kept, failure and all.** That was `ort`'s
+/// doing: in 2.0.0-rc.13 a load that failed left its library lock completed and empty, and
+/// every later call into `ort` panicked with the environment's lock held, so the process
+/// aborted on its way out (D172 found it by hiding the library in a mount namespace and
+/// asking twice). 2.0.0-rc.15 leaves the lock open after a failure. The rule stays: `ort` is
+/// asked once, and only about a file that exists.
+///
+/// **The environment is kept here**, because since 2.0.0-rc.15 `ort` keeps none of its own:
+/// it is released with its last handle, and a process may only ever build one. So it is
+/// built inside the lock, where two first reads at once cannot each try.
+fn runtime() -> Result<Environment, OcrError> {
+    static TRIED: OnceLock<Result<Environment, String>> = OnceLock::new();
     let engine = |why: String| OcrError::Engine(RUNTIME.to_string(), why);
     if let Some(tried) = TRIED.get() {
         return tried.clone().map_err(engine);
     }
     // Not kept: `ort` has not been asked.
     let library = library().ok_or(OcrError::NoRuntime)?;
-    let tried = match ort::init_from(&library) {
-        // `commit` answers false when something already committed an environment, which
-        // is not a failure: the runtime is loaded either way, and this runs once per
-        // process.
-        Ok(environment) => {
-            let _ = environment.commit();
-            Ok(())
-        }
-        Err(why) => Err(format!("{}: {why}", library.display())),
-    };
-    TRIED.get_or_init(|| tried).clone().map_err(engine)
+    TRIED
+        .get_or_init(|| {
+            let named = |why: String| format!("{}: {why}", library.display());
+            ort::init_from(&library)
+                .map_err(|why| named(why.to_string()))?
+                .build()
+                .map_err(|why| named(why.to_string()))
+        })
+        .clone()
+        .map_err(engine)
 }
 
 /// The file name a linker would use, which is the one a `-dev` package installs.
@@ -455,4 +525,29 @@ fn ort_failed(why: ort::Error) -> OcrError {
 
 fn poisoned<T>(_: std::sync::PoisonError<T>) -> OcrError {
     OcrError::Engine("the engine".to_string(), "a previous read panicked".to_string())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn word() -> Word {
+        Word::new("text".to_string(), Bounds { x: 0, y: 0, width: 10, height: 10 }, 0.9)
+    }
+
+    /// A model that would not run is not a picture with no text in it.
+    #[test]
+    fn a_read_where_every_batch_failed_is_an_error() {
+        assert!(matches!(
+            finish(Vec::new(), &["bad shape".to_string()]),
+            Err(OcrError::Engine(..))
+        ));
+        assert_eq!(finish(Vec::new(), &[]).unwrap(), Vec::<Word>::new());
+    }
+
+    #[test]
+    fn a_batch_that_failed_beside_one_that_read_keeps_what_was_read() {
+        assert_eq!(finish(vec![word()], &["bad shape".to_string()]).unwrap(), vec![word()]);
+    }
 }

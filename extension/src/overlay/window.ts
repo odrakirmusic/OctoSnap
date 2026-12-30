@@ -27,7 +27,8 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { OverlayRoot, type MonitorGeometry } from './root.js';
 import { createOverlayHost } from './host.js';
 import { HIGHLIGHT_MOVE, OVERLAY_CANCEL, OVERLAY_OPEN, easing, fadeIn, fadeOutAndDrop } from './motion.js';
-import { cycle, type Rect } from './selection.js';
+import { cycle, toPhysical, type Rect } from './selection.js';
+import { currentMonitor } from '../capture.js';
 import { isFloating } from '../cards.js';
 import { error, info } from '../log.js';
 import { tellPets } from '../pets/events.js';
@@ -154,7 +155,9 @@ export class WindowPicker {
                 this.#roots.push(root);
             }
 
-            const current = global.display.get_current_monitor();
+            // The pointer's monitor, as a capture finds it: `get_current_monitor()`
+            // answers the same one wherever the pointer is (`capture.ts`).
+            const current = currentMonitor().index;
             this.#roots[current]?.setHint(HINT);
             // On the host, in stage coordinates. It used to hang off `#roots[0]` with
             // that monitor's origin subtracted by hand, which drew in the right place only
@@ -302,10 +305,10 @@ export class WindowPicker {
         const monitorIndex = found.window.get_monitor();
         const scale = global.display.get_monitor_scale(monitorIndex);
         const title = found.window.get_title() ?? '';
+        const [physicalWidth, physicalHeight] = toPhysical(found.buffer, scale);
         const hint =
             `${title || found.window.get_wm_class() || 'Window'} · ` +
-            `${Math.ceil(found.buffer.width * scale)} × ` +
-            `${Math.ceil(found.buffer.height * scale)}`;
+            `${physicalWidth} × ${physicalHeight}`;
         this.#roots.forEach((root, index) => root.setHint(index === monitorIndex ? hint : null));
     }
 

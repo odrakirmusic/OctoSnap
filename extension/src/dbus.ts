@@ -10,7 +10,7 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { PickPixel } from 'resource:///org/gnome/shell/ui/screenshot.js';
 
-import { CardFocus, isAlive } from './cards.js';
+import { CardFocus, isAlive, isAppWindow } from './cards.js';
 import type { DesktopIcons } from './desktop.js';
 import type { RecordingCoordinator } from './recording.js';
 import { currentMonitor } from './capture.js';
@@ -21,6 +21,7 @@ import {
     runCapture,
 } from './flow.js';
 import { metaToDict } from './app.js';
+import { OverlayGate } from './gate.js';
 import { Handoff } from './handoff.js';
 import { FIRST_FRAME_WAIT_MS, type FirstFrameEnds, waitForFirstFrame } from './firstFrame.js';
 import { placeAtEdge } from './place.js';
@@ -39,6 +40,7 @@ import {
 } from './protocol.js';
 import { ScrollFrame, ScrollSession, type ScrollDirection, isDirection } from './scrollAssist.js';
 import { PinShadows } from './pinShadow.js';
+import { pinRadius } from './shadow.js';
 import { tellPets } from './pets/events.js';
 import type { PetPacks } from './pets/packs.js';
 import { wirePacks } from './pets/packWire.js';
@@ -48,6 +50,7 @@ import { setAnnouncedSpool, spoolDir } from './spool.js';
 import { copyFile, readBytes, readHead, writeBytes } from './files.js';
 import { type ClipboardOffer, SNIFF_LENGTH, gifOffer, pngOffer, sniff } from './clipboardOffer.js';
 import { READ_NAME, chooseRead, firstUri, readName } from './clipboardRead.js';
+import { DISABLED_ERROR, DISABLED_MESSAGE, mayCall } from './externalControl.js';
 import { error, info, recentLog } from './log.js';
 
 /**
@@ -212,12 +215,17 @@ function findAppWindow(objectPath: string): Meta.Window | null {
     return null;
 }
 
-/** Every window that reports a GTK object path, with the path it reported. */
+/**
+ * Every window of the app's that reports a GTK object path, with the path it reported.
+ *
+ * Another application's window is left out, so a method naming it is answered exactly
+ * as one naming a window that is not there, and the error lists no other app's paths.
+ */
 function appWindows(): { window: Meta.Window; path: string }[] {
     const found: { window: Meta.Window; path: string }[] = [];
     for (const actor of global.get_window_actors()) {
         const window = actor.meta_window;
-        if (window === null) continue;
+        if (window === null || !isAppWindow(window)) continue;
         let path: string | null = null;
         try {
             path = window.get_gtk_window_object_path();
@@ -712,7 +720,13 @@ export class ShellService {
      * `spec/03` §6's state machine allows exactly one capture at a time: the overlay
      * takes a modal grab, so a second one would fight the first for input. A second
      * request is refused with `busy` rather than queued.
+     *
+     * The gate is what says an overlay is up, and it is the extension's own shortcuts'
+     * gate too (`gate.ts`). The handle is only the name of the capture this service is
+     * answering for: `CancelCapture` ends the name and leaves the gate held, since the
+     * overlay it cannot take down is still on screen.
      */
+    #gate: OverlayGate;
     #activeHandle: string | null = null;
     /**
      * Who has the keyboard while cards are up (`spec/04` §3), shared with the watcher
@@ -757,7 +771,9 @@ export class ShellService {
         recording: RecordingCoordinator | null = null,
         panel: UpdatePanel | null = null,
         packs: PetPacks | null = null,
+        gate: OverlayGate = new OverlayGate(),
     ) {
+        this.#gate = gate;
         this.#settings = settings;
         this.#desktopIcons = desktopIcons;
         this.#recording = recording;
@@ -835,6 +851,20 @@ export class ShellService {
         info('shell interface withdrawn');
     }
 
+    /**
+     * `spec/08` §9's switch for the methods `externalControl.ts` calls entry points: true,
+     * with the call answered `Error.Disabled`, when it is off and the caller is not the
+     * app. Those methods are `*Async` for this alone, since GJS hands the invocation, and
+     * so the sender, to nothing else.
+     */
+    #refusedWhileOff(invocation: Gio.DBusMethodInvocation): boolean {
+        const sender = invocation.get_sender();
+        if (mayCall(this.#settings.appApiEnabled, () => callerIsTheApp(sender))) return false;
+        info(`refused ${invocation.get_method_name()} from ${sender ?? 'nobody'}: the command line and links are off`);
+        invocation.return_dbus_error(DISABLED_ERROR, DISABLED_MESSAGE);
+        return true;
+    }
+
     // --- D-Bus methods. Names must match the interface XML exactly. ---------------
 
     /**
@@ -856,6 +886,7 @@ export class ShellService {
      */
     SetClipboardImageAsync(params: [string], invocation: Gio.DBusMethodInvocation): void {
         const [path] = params;
+        if (this.#refusedWhileOff(invocation)) return;
         void (async () => {
             try {
                 const format = sniff(await readHead(path, SNIFF_LENGTH));
@@ -883,10 +914,19 @@ export class ShellService {
      * through here: on Wayland the selection belongs to whoever has a surface and a
      * recent input serial, and a text capture copies without the app ever taking focus.
      */
-    SetClipboardText(text: string): void {
-        St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
-        info(`clipboard set to ${text.length} characters of text`);
-        tellPets({ kind: 'copied' });
+    SetClipboardTextAsync(params: [string], invocation: Gio.DBusMethodInvocation): void {
+        const [text] = params;
+        if (this.#refusedWhileOff(invocation)) return;
+        try {
+            St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
+            info(`clipboard set to ${text.length} characters of text`);
+            tellPets({ kind: 'copied' });
+        } catch (e) {
+            error('could not put the text on the clipboard', e);
+            returnError(invocation, e);
+            return;
+        }
+        invocation.return_value(null);
     }
 
     /**
@@ -1126,8 +1166,10 @@ export class ShellService {
     SetWindowShadow(objectPath: string, look: MonitorDict): void {
         const window = findAppWindow(objectPath);
         if (window === null) throw noWindowError(objectPath);
+        const radius = pinRadius(numberOption(look, 'radius') ?? 0);
+        if (radius === null) throw new Error('the pin shadow radius is not a finite number');
         this.#shadows.set(window, {
-            radius: Math.max(0, numberOption(look, 'radius') ?? 0),
+            radius,
             opacity: numberOption(look, 'opacity') ?? 1,
         });
     }
@@ -1176,7 +1218,11 @@ export class ShellService {
      * **Asynchronous**, like `PlaceWindow`: the reply waits for a person.
      */
     PickColorAsync(_params: [], invocation: Gio.DBusMethodInvocation): void {
-        if (this.#activeHandle !== null) {
+        if (this.#refusedWhileOff(invocation)) return;
+        // The picker holds the gate as an overlay does, so a shortcut pressed while it is
+        // up opens nothing over it either.
+        const release = this.#gate.take();
+        if (release === null) {
             returnError(invocation, new Error('busy: a capture is in progress'));
             return;
         }
@@ -1199,6 +1245,8 @@ export class ShellService {
             } catch (e) {
                 error('pick colour failed', e);
                 returnError(invocation, e);
+            } finally {
+                release();
             }
         })();
     }
@@ -1364,9 +1412,12 @@ export class ShellService {
         }
     }
 
-    /** `spec/10` §3.1's `CaptureActive` property. */
+    /**
+     * `spec/10` §3.1's `CaptureActive` property: whether an overlay is up, whoever opened
+     * it and whether or not its handle has been cancelled since.
+     */
     get CaptureActive(): boolean {
-        return this.#activeHandle !== null;
+        return this.#gate.held;
     }
 
     /**
@@ -1377,11 +1428,33 @@ export class ShellService {
      * and lets `CancelCapture` refer to a capture in flight. It also means every failure
      * path has to report through `CaptureCancelled` rather than by throwing, or a caller
      * that is waiting for a signal waits forever.
+     *
+     * The one exception is `spec/08` §9's switch: a caller it turns away is answered with
+     * an error and no handle, since it was never going to have a capture to wait for.
      */
-    BeginCapture(mode: string, options: Record<string, GLib.Variant>): string {
+    BeginCaptureAsync(
+        params: [string, Record<string, GLib.Variant>],
+        invocation: Gio.DBusMethodInvocation,
+    ): void {
+        if (this.#refusedWhileOff(invocation)) return;
+        const [mode, options] = params;
+        // Answered whatever happens: GJS turns what a plain method throws into a D-Bus
+        // error, and gives an `Async` one nothing, so the caller would wait out its timeout.
+        let handle: string;
+        try {
+            handle = this.#beginCapture(mode, options);
+        } catch (e) {
+            error(`BeginCapture ${mode} failed`, e);
+            returnError(invocation, e);
+            return;
+        }
+        invocation.return_value(new GLib.Variant('(s)', [handle]));
+    }
+
+    #beginCapture(mode: string, options: Record<string, GLib.Variant>): string {
         const handle = ulidFrom(Date.now(), () => GLib.random_int_range(0, 32));
 
-        if (this.#activeHandle !== null) {
+        if (this.#gate.held) {
             this.#emitCancelled(handle, 'busy');
             return handle;
         }
@@ -1396,8 +1469,13 @@ export class ShellService {
         // given a new cancellation reason, because a caller that wants the result asks the
         // app, and the CLI -- the only caller there is -- only wants the overlay opened.
         if (mode === 'scrolling') {
+            const release = this.#gate.take();
+            if (release === null) {
+                this.#emitCancelled(handle, 'busy');
+                return handle;
+            }
             this.#activeHandle = handle;
-            void this.#runScrolling(handle, parseOptions(options));
+            void this.#runScrolling(handle, parseOptions(options), release);
             return handle;
         }
 
@@ -1408,8 +1486,13 @@ export class ShellService {
             return handle;
         }
 
+        const release = this.#gate.take();
+        if (release === null) {
+            this.#emitCancelled(handle, 'busy');
+            return handle;
+        }
         this.#activeHandle = handle;
-        void this.#runCapture(handle, mode as CaptureModeName, parseOptions(options));
+        void this.#runCapture(handle, mode as CaptureModeName, parseOptions(options), release);
         return handle;
     }
 
@@ -1420,8 +1503,12 @@ export class ShellService {
      * than an oversight: the overlay owns a modal grab and lives inside the promise
      * `#runCapture` is awaiting, so interrupting it from here needs a cancel token
      * threaded through the flow. Until that exists, this marks the handle cancelled and
-     * the overlay's own Esc is the way out. Recorded so the next person does not read the
-     * `CaptureActive` property going false as proof the overlay is gone.
+     * the overlay's own Esc is the way out.
+     *
+     * So the gate stays held: the overlay is still up, and a `BeginCapture` let in now
+     * would open a second one over it. The cancelled handle is finished, though, and the
+     * capture it named says nothing more under it: no `CaptureCompleted` after this
+     * `CaptureCancelled`, and no second one.
      */
     CancelCapture(handle: string): void {
         if (this.#activeHandle !== handle) return;
@@ -1438,7 +1525,13 @@ export class ShellService {
      * and holding `#activeHandle` past that would block every other capture for as long as
      * the user kept scrolling.
      */
-    async #runScrolling(handle: string, options: CaptureOptions): Promise<void> {
+    async #runScrolling(
+        handle: string,
+        options: CaptureOptions,
+        release: () => void,
+    ): Promise<void> {
+        // False once `CancelCapture` has ended the handle: nothing more is said under it.
+        const live = () => this.#activeHandle === handle;
         try {
             // Built key by key rather than spread, because `exactOptionalPropertyTypes`
             // makes `{ rect: undefined }` a different thing from `{}` -- and the
@@ -1447,13 +1540,17 @@ export class ShellService {
             const ask: ScrollCaptureOptions = {};
             if (options.rect !== undefined) ask.rect = options.rect;
             if (options.start !== undefined) ask.start = options.start;
+            if (options.direction !== undefined) ask.direction = options.direction;
             const started = await runScrollingCapture(this.#settings, ask);
-            if (!started) this.#emitCancelled(handle, 'user');
+            if (!started && live()) this.#emitCancelled(handle, 'user');
         } catch (e) {
             error(`scrolling capture ${handle} failed`, e);
-            this.#emitCancelled(handle, `error:${e instanceof Error ? e.message : String(e)}`);
+            if (live())
+                this.#emitCancelled(handle, `error:${e instanceof Error ? e.message : String(e)}`);
         } finally {
-            this.#activeHandle = null;
+            // Its own handle only: the capture after a cancelled one has a handle too.
+            if (live()) this.#activeHandle = null;
+            release();
         }
     }
 
@@ -1461,7 +1558,10 @@ export class ShellService {
         handle: string,
         mode: CaptureModeName,
         options: CaptureOptions,
+        release: () => void,
     ): Promise<void> {
+        // False once `CancelCapture` has ended the handle: nothing more is said under it.
+        const live = () => this.#activeHandle === handle;
         try {
             const handoff = new Handoff();
             const meta = await runCapture(mode, this.#settings, {
@@ -1476,16 +1576,19 @@ export class ShellService {
                 // for `scrolling` itself. `spec/10` §3.1's reason vocabulary has no other
                 // word for either. Emitted first, then the hand-off runs with the handle
                 // still held, so a second `BeginCapture` is refused through the countdown.
-                this.#emitCancelled(handle, 'user');
+                if (live()) this.#emitCancelled(handle, 'user');
                 await handoff.run(this.#settings, this.#desktopIcons, this.#recording);
                 return;
             }
-            this.#emitCompleted(handle, meta);
+            if (live()) this.#emitCompleted(handle, meta);
         } catch (e) {
             error(`capture ${handle} failed`, e);
-            this.#emitCancelled(handle, `error:${e instanceof Error ? e.message : String(e)}`);
+            if (live())
+                this.#emitCancelled(handle, `error:${e instanceof Error ? e.message : String(e)}`);
         } finally {
-            this.#activeHandle = null;
+            // Its own handle only: the capture after a cancelled one has a handle too.
+            if (live()) this.#activeHandle = null;
+            release();
         }
     }
 
@@ -1684,12 +1787,24 @@ export class ShellService {
      * rather than "hidden" on vanilla GNOME. Added without a protocol bump, like
      * `PickColor`: an app that finds the method missing knows the extension is older.
      */
-    ToggleDesktopIcons(what: string): [boolean, boolean] {
+    ToggleDesktopIconsAsync(params: [string], invocation: Gio.DBusMethodInvocation): void {
+        const [what] = params;
+        if (this.#refusedWhileOff(invocation)) return;
         const icons = this.#desktopIcons;
-        if (icons === null) return [false, false];
-        const available = icons.available();
-        const hidden = icons.apply(what);
-        return [hidden, available];
+        if (icons === null) {
+            invocation.return_value(new GLib.Variant('(bb)', [false, false]));
+            return;
+        }
+        let answer: [boolean, boolean];
+        try {
+            const available = icons.available();
+            answer = [icons.apply(what), available];
+        } catch (e) {
+            error(`ToggleDesktopIcons ${what} failed`, e);
+            returnError(invocation, e);
+            return;
+        }
+        invocation.return_value(new GLib.Variant('(bb)', answer));
     }
 
     /**
@@ -1801,7 +1916,14 @@ export class ShellService {
     GetMonitors(): MonitorDict[] {
         const layout = Main.layoutManager;
         const display = global.display;
-        const currentIndex = display.get_current_monitor();
+        // No monitors (all outputs off, or mid-hotplug) is an empty list, not an error:
+        // `currentMonitor()` has no monitor to answer with then.
+        if (layout.monitors.length === 0) return [];
+        // The monitor the pointer is on, as a capture finds it (`capture.ts`), and not
+        // `display.get_current_monitor()`: that answered the same monitor wherever the
+        // pointer was, so everything that defaults to the `current` one -- a recording
+        // with no rectangle, the reading pill -- went to the wrong screen on two displays.
+        const currentIndex = currentMonitor().index;
         const primaryIndex = layout.primaryIndex;
 
         return layout.monitors.map((monitor, index): MonitorDict => {
@@ -1882,6 +2004,14 @@ function parseOptions(options: Record<string, GLib.Variant>): CaptureOptions {
 
     const start = options['start'];
     if (start?.get_type_string() === 'b') out.start = start.deep_unpack() as boolean;
+
+    // A scrolling capture's direction, for the one that asks for its selection here: the
+    // app is told it with the rectangle. Absent leaves the setting alone, like the rest.
+    const direction = options['direction'];
+    if (direction?.get_type_string() === 's') {
+        const value = direction.deep_unpack() as string;
+        if (isDirection(value)) out.direction = value;
+    }
 
     return out;
 }

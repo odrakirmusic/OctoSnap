@@ -323,16 +323,34 @@ impl Entry {
     }
 }
 
-/// The capture's id: its spool file's stem.
+/// The capture's id: its spool file's stem. `None` for a stem that is not a plain name --
+/// a file called `...png` has the stem `..` -- because the id names a directory under
+/// the history's root.
 #[must_use]
 pub fn id_of(capture: &CaptureResult) -> Option<String> {
-    capture.path.file_stem().map(|stem| stem.to_string_lossy().into_owned())
+    capture
+        .path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|id| is_plain_name(id))
 }
 
-/// `<root>/<id>`: where an entry's files go.
+/// `<root>/<id>`: where an entry's files go. `None` unless the id is a plain name, so
+/// that an id read from a record can never name the root itself or anything outside it.
 #[must_use]
-pub fn entry_dir(root: &Path, id: &str) -> PathBuf {
-    root.join(id)
+pub fn entry_dir(root: &Path, id: &str) -> Option<PathBuf> {
+    is_plain_name(id).then(|| root.join(id))
+}
+
+/// Whether `name` is one ordinary path component: not empty, not `.` or `..`, and with
+/// no separator in it.
+#[must_use]
+pub fn is_plain_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(only)), None) if only == name
+    )
 }
 
 /// A logical length at a scale, rounded to the pixel the file has.
@@ -412,6 +430,27 @@ pub fn sort_newest_first(entries: &mut [Entry]) {
     entries.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
 }
 
+/// What a restore of `selected` brings back when the stack shows at most `most` cards:
+/// the newest of the selection, oldest first so the newest lands nearest the corner, and
+/// how many of the selection stay behind. `entries` are newest first, as the store keeps
+/// them; an id with no entry is neither restored nor counted.
+#[must_use]
+pub fn to_restore(entries: &[Entry], selected: &[String], most: usize) -> (Vec<String>, usize) {
+    let wanted: std::collections::HashSet<&str> = selected.iter().map(String::as_str).collect();
+    let found = entries.iter().filter(|entry| wanted.contains(entry.id.as_str()));
+    let mut chosen: Vec<String> = Vec::new();
+    let mut left = 0;
+    for entry in found {
+        if chosen.len() < most {
+            chosen.push(entry.id.clone());
+        } else {
+            left += 1;
+        }
+    }
+    chosen.reverse();
+    (chosen, left)
+}
+
 /// `spec/07` §4.2's relative timestamp: "3 minutes ago", "2 hours ago", "18 hours ago",
 /// "rather than an absolute date".
 ///
@@ -486,6 +525,22 @@ mod tests {
         capture.path = PathBuf::from(format!("/spool/{id}.png"));
         capture.timestamp = created_at;
         Entry::filed(&capture, Path::new("/history").join(id).as_path(), filed_at, None, None)
+    }
+
+    /// Ctrl+A and Return restores what the stack shows, the newest of the selection, and
+    /// says how many stayed: not the whole history at once.
+    #[test]
+    fn a_restore_of_many_brings_back_the_newest_the_stack_shows() {
+        let mut entries: Vec<Entry> = (1..=8).map(|n| entry(&format!("0{n}"), n, n)).collect();
+        sort_newest_first(&mut entries);
+        let all: Vec<String> = entries.iter().map(|e| e.id.clone()).rev().collect();
+        let (chosen, left) = to_restore(&entries, &all, 3);
+        assert_eq!(chosen, vec!["06", "07", "08"], "oldest first, the newest last");
+        assert_eq!(left, 5);
+
+        let some = vec!["02".to_owned(), "gone".to_owned(), "05".to_owned()];
+        assert_eq!(to_restore(&entries, &some, 3), (vec!["02".to_owned(), "05".to_owned()], 0));
+        assert_eq!(to_restore(&entries, &[], 3), (Vec::new(), 0));
     }
 
     /// The recorder's two outputs share one mode, so the file decides (M5, D68).
@@ -683,6 +738,20 @@ mod tests {
         assert!(files(false, true));
         assert!(!files(true, false));
         assert!(files(true, true));
+    }
+
+    #[test]
+    fn an_entry_directory_is_only_ever_one_name_below_the_root() {
+        let root = Path::new("/h");
+        assert_eq!(entry_dir(root, "01A"), Some(PathBuf::from("/h/01A")));
+        for id in ["", ".", "..", "a/b", "/etc", "a/", "./a"] {
+            assert_eq!(entry_dir(root, id), None, "{id:?}");
+        }
+        let mut capture = capture();
+        capture.path = PathBuf::from("/spool/...png");
+        assert_eq!(id_of(&capture), None);
+        capture.path = PathBuf::from("/spool/..png");
+        assert_eq!(id_of(&capture), None);
     }
 
     #[test]

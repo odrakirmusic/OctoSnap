@@ -455,23 +455,30 @@ impl Control {
                 }
             }
             Self::TextBackground => {
-                // Only when it changes, so a value read off a label and written back
-                // leaves it alone -- a plain label kept its background when its style
-                // was set back to plain, and that is the user's to keep.
-                if let Geometry::Text { background, style, ink, .. } = &mut object.geometry
-                    && *background != settings.text_background
-                {
-                    // A label from before D197 is drawn the old way, which has no room
-                    // for a background: it takes the ink its glyphs were drawn in, and
-                    // is drawn the way every label now is.
-                    if ink.is_none() {
-                        let before =
-                            crate::style::label_colours(*style, object.style.color, None, None);
-                        *ink = Some(before.fill.unwrap_or(object.style.color));
-                    }
-                    *background = settings.text_background;
-                    if background.is_some() && !style.has_plate() && !style.is_outlined() {
-                        *style = style.boxed();
+                // Only when something changes, so a value read off a label and written
+                // back leaves it alone -- a plain label kept its background when its
+                // style was set back to plain, and that is the user's to keep. Settings
+                // read off a label carry its own style, so the two agree about the plate.
+                // The row's control is what makes them disagree: it boxes the row's
+                // style for a colour and unboxes it for "No background", and that is how
+                // a plain label that kept its colour is boxed again by choosing the same
+                // colour. The new style is the label's own, boxed or plain, not the
+                // row's, so a Rounded label stays Rounded. "Outlined" never gains or
+                // loses a plate; with no background its border is the automatic one.
+                if let Geometry::Text { background, style, ink, .. } = &mut object.geometry {
+                    let restyle =
+                        !style.is_outlined() && settings.text.has_plate() != style.has_plate();
+                    if *background != settings.text_background || restyle {
+                        // A label from before D197 is drawn the old way, which has no
+                        // room for a background: it takes the ink its glyphs were drawn
+                        // in, and is drawn the way every label now is.
+                        if ink.is_none() {
+                            let before =
+                                crate::style::label_colours(*style, object.style.color, None, None);
+                            *ink = Some(before.fill.unwrap_or(object.style.color));
+                        }
+                        *background = settings.text_background;
+                        *style = if background.is_some() { style.boxed() } else { style.plain() };
                     }
                 }
             }
@@ -708,6 +715,8 @@ pub struct Draft {
     /// `ANN-34` (D185): a pen's pressure at each kept point, while every event of the
     /// stroke has had one. A pencil's only, and empty until the first is felt.
     pressure: Option<Vec<f32>>,
+    /// Screen pixels per document unit while the gesture is drawn ([`Self::at_scale`]).
+    per_unit: f64,
 }
 
 impl Draft {
@@ -731,7 +740,28 @@ impl Draft {
             modifiers,
             held: None,
             pressure: (tool == Tool::Pencil).then(Vec::new),
+            per_unit: 1.0,
         })
+    }
+
+    /// The same gesture, drawn at `per_unit` screen pixels per document unit: the editor's
+    /// zoom times the picture's scale.
+    ///
+    /// A click's wobble is a few pixels on the screen whatever the zoom, so zoomed out it
+    /// is many units, and [`MIN_DRAG`] alone would take it for a drag.
+    #[must_use]
+    pub fn at_scale(mut self, per_unit: f64) -> Self {
+        if per_unit.is_finite() && per_unit > 0.0 {
+            self.per_unit = per_unit;
+        }
+        self
+    }
+
+    /// How far a press has to travel, in document units, to be a drag rather than a
+    /// click: [`MIN_DRAG`] units, and never less than [`MIN_DRAG`] screen pixels.
+    #[must_use]
+    pub fn min_drag(&self) -> f64 {
+        MIN_DRAG.max(MIN_DRAG / self.per_unit)
     }
 
     #[must_use]
@@ -795,6 +825,13 @@ impl Draft {
             return;
         };
         if pressure <= 0.0 {
+            // The event may still have kept a point, when the tip came up while moving:
+            // it is given the pressure the pen last drew with, or the stroke would have
+            // one point more than readings and lose its pressure altogether.
+            if let Some(&last) = felt.last() {
+                felt.truncate(self.points.len());
+                felt.resize(self.points.len(), last);
+            }
             return;
         }
         let pressure = crate::pressure::stored(pressure);
@@ -847,7 +884,7 @@ impl Draft {
             // reject a deliberate dot, which a pencil is allowed to draw.
             return self.points.len() >= 2;
         }
-        self.length() >= MIN_DRAG
+        self.length() >= self.min_drag()
     }
 
     /// The geometry this gesture describes right now, or `None` if it is still too small.
@@ -953,7 +990,11 @@ impl Draft {
             // up, and a click puts it over the spot, a loupe (`ANN-32`). Shift keeps the
             // line to 45°, as an arrow's.
             Tool::Magnifier => Geometry::Magnifier {
-                center: if self.length() >= MIN_DRAG { self.constrained_end() } else { self.start },
+                center: if self.length() >= self.min_drag() {
+                    self.constrained_end()
+                } else {
+                    self.start
+                },
                 radius: crate::magnifier::RADIUS,
                 source: self.start,
                 zoom: self.settings.magnifier_zoom,
@@ -981,7 +1022,7 @@ impl Draft {
     /// a click, the dragged rect's corner and width for a drag.
     #[must_use]
     pub fn text_box(&self) -> (Point, Option<f64>) {
-        if self.length() < MIN_DRAG {
+        if self.length() < self.min_drag() {
             return (self.start, None);
         }
         let bounds = self.dragged_bounds().normalised();
@@ -1104,6 +1145,30 @@ mod tests {
         let before = icons.len();
         icons.dedup();
         assert_eq!(icons.len(), before, "two tools share an icon");
+    }
+
+    /// The tip coming up while the pen still moves keeps one more point with a reading of
+    /// 0; that point is drawn with the last pressure, and the stroke keeps all of its own.
+    #[test]
+    fn a_pen_lifted_while_moving_keeps_its_pressure() {
+        let mut draft = Draft::begin(
+            Tool::Pencil,
+            ToolSettings::default(),
+            Point::new(0.0, 0.0),
+            Modifiers::none(),
+        )
+        .expect("a pencil begins");
+        draft.feel(Some(0.2));
+        draft.extend(Point::new(10.0, 0.0), Modifiers::none());
+        draft.feel(Some(0.6));
+        // The last event lands a whole spacing on, pressed with nothing.
+        draft.extend(Point::new(20.0, 0.0), Modifiers::none());
+        draft.feel(Some(0.0));
+        let Some(Geometry::Path { points, pressure, .. }) = draft.geometry(1) else {
+            panic!("a pencil draws a path");
+        };
+        assert_eq!(points.len(), 3);
+        assert_eq!(pressure, Some(vec![0.2, 0.6, 0.6]));
     }
 
     #[test]
@@ -1284,6 +1349,114 @@ mod tests {
         assert_eq!(ink, Some(red.contrasting()), "the letters stay the colour they were");
     }
 
+    /// A label for the background tests, with the style, background and ink given.
+    fn label(
+        style: TextStyle,
+        background: Option<crate::style::Rgba>,
+        ink: Option<crate::style::Rgba>,
+    ) -> Object {
+        let mut draft = Draft::begin(
+            Tool::Text,
+            ToolSettings::default(),
+            Point::new(0.0, 0.0),
+            Modifiers::none(),
+        )
+        .expect("creates");
+        draft.extend(Point::new(200.0, 40.0), Modifiers::none());
+        let mut text = draft.object(0, 0, 1).expect("committable");
+        if let Geometry::Text { style: s, background: b, ink: i, .. } = &mut text.geometry {
+            (*s, *b, *i) = (style, background, ink);
+        }
+        text
+    }
+
+    fn style_and_background(text: &Object) -> (TextStyle, Option<crate::style::Rgba>) {
+        let Geometry::Text { style, background, .. } = &text.geometry else { panic!("text") };
+        (*style, *background)
+    }
+
+    /// The row's two answers, as `background_button` writes them: a colour boxes the
+    /// row's style, "No background" unboxes it.
+    fn chose(read: ToolSettings, background: Option<crate::style::Rgba>) -> ToolSettings {
+        let text = if background.is_some() { read.text.boxed() } else { read.text.plain() };
+        ToolSettings { text_background: background, text, ..read }
+    }
+
+    /// A plain label that kept its colour when its style was set back to plain is boxed
+    /// again by choosing that same colour: the value is equal, the plate is not.
+    #[test]
+    fn the_same_background_chosen_again_boxes_a_plain_label_that_kept_it() {
+        let blue = crate::style::Rgba::new(0.1, 0.4, 0.8, 1.0);
+        let ink = Some(crate::style::Rgba::new(0.0, 0.0, 0.0, 1.0));
+        let mut text = label(TextStyle::Rounded, Some(blue), ink);
+        let read = ToolSettings::from_object(&text, ToolSettings::default());
+        assert!(Control::TextBackground.apply(&chose(read, Some(blue)), &mut text));
+        assert_eq!(style_and_background(&text), (TextStyle::RoundedBox, Some(blue)));
+    }
+
+    /// "No background" takes the plate away and keeps the family, whether the plate was
+    /// a chosen colour or the automatic one.
+    #[test]
+    fn no_background_unboxes_a_label_into_its_own_plain_style() {
+        let blue = crate::style::Rgba::new(0.1, 0.4, 0.8, 1.0);
+        let ink = Some(crate::style::Rgba::new(0.0, 0.0, 0.0, 1.0));
+        for (boxed, plain) in [
+            (TextStyle::Box, TextStyle::Standard),
+            (TextStyle::RoundedBox, TextStyle::Rounded),
+            (TextStyle::MonospacedBox, TextStyle::Monospaced),
+        ] {
+            for kept in [Some(blue), None] {
+                let mut text = label(boxed, kept, ink);
+                let read = ToolSettings::from_object(&text, ToolSettings::default());
+                assert!(Control::TextBackground.apply(&chose(read, None), &mut text));
+                assert_eq!(style_and_background(&text), (plain, None), "{boxed:?}, {kept:?}");
+            }
+        }
+    }
+
+    /// Settings read off a label and written back change nothing, for the two labels
+    /// whose style and background look as though they disagree.
+    #[test]
+    fn a_background_read_off_a_label_and_written_back_changes_nothing() {
+        let blue = crate::style::Rgba::new(0.1, 0.4, 0.8, 1.0);
+        let ink = Some(crate::style::Rgba::new(0.0, 0.0, 0.0, 1.0));
+        for (style, background) in [(TextStyle::Standard, Some(blue)), (TextStyle::Box, None)] {
+            let mut text = label(style, background, ink);
+            let read = ToolSettings::from_object(&text, ToolSettings::default());
+            assert!(!Control::TextBackground.apply(&read, &mut text), "{style:?}");
+            assert_eq!(style_and_background(&text), (style, background));
+        }
+    }
+
+    /// "Outlined" never gains or loses a plate: its background is its border.
+    #[test]
+    fn an_outlined_label_keeps_its_style_with_or_without_a_background() {
+        let blue = crate::style::Rgba::new(0.1, 0.4, 0.8, 1.0);
+        let ink = Some(crate::style::Rgba::new(0.0, 0.0, 0.0, 1.0));
+        let mut text = label(TextStyle::Outline, Some(blue), ink);
+        let read = ToolSettings::from_object(&text, ToolSettings::default());
+        assert!(Control::TextBackground.apply(&chose(read, None), &mut text));
+        assert_eq!(style_and_background(&text), (TextStyle::Outline, None));
+
+        let red = crate::style::Rgba::new(0.9, 0.1, 0.1, 1.0);
+        let read = ToolSettings::from_object(&text, ToolSettings::default());
+        assert!(Control::TextBackground.apply(&chose(read, Some(red)), &mut text));
+        assert_eq!(style_and_background(&text), (TextStyle::Outline, Some(red)));
+    }
+
+    /// A label from before the ink keeps its letters when "No background" takes its
+    /// plate away: white letters on a red Box stay white on no plate.
+    #[test]
+    fn no_background_keeps_an_old_labels_letters() {
+        let mut text = label(TextStyle::Box, None, None);
+        let red = text.style.color;
+        let read = ToolSettings::from_object(&text, ToolSettings::default());
+        assert!(Control::TextBackground.apply(&chose(read, None), &mut text));
+        let Geometry::Text { style, background, ink, .. } = text.geometry else { panic!("text") };
+        assert_eq!((style, background), (TextStyle::Standard, None));
+        assert_eq!(ink, Some(red.contrasting()), "the letters stay the colour they were");
+    }
+
     /// The head is its own control: changing it leaves the style, and a document from
     /// before there was a head field reads as the triangle it was drawn with.
     #[test]
@@ -1439,6 +1612,34 @@ mod tests {
                 "points closer than the spacing survived"
             );
         }
+    }
+
+    /// Zoomed out, a click's few pixels of wobble are many units, and still a click: the
+    /// minimum drag is never less than eight screen pixels. Zoomed in it stays eight units.
+    #[test]
+    fn a_clicks_wobble_is_a_click_at_any_zoom() {
+        let begin = |tool, per_unit| {
+            Draft::begin(tool, ToolSettings::default(), Point::new(0.0, 0.0), Modifiers::none())
+                .expect("creates")
+                .at_scale(per_unit)
+        };
+        // At 30 %, 3 screen pixels are 10 units.
+        let mut text = begin(Tool::Text, 0.3);
+        text.extend(Point::new(10.0, 0.0), Modifiers::none());
+        assert_eq!(text.text_box(), (Point::new(0.0, 0.0), None), "a click, not a drag");
+        let mut rect = begin(Tool::Rect, 0.3);
+        rect.extend(Point::new(10.0, 3.0), Modifiers::none());
+        assert!(rect.object(0, 0, 1).is_none(), "a wobble left a shape");
+        // Ten screen pixels at 30 % is a drag.
+        rect.extend(Point::new(34.0, 0.0), Modifiers::none());
+        assert!(rect.object(0, 0, 1).is_some());
+
+        // At 400 %, 8 units is 32 pixels and still the minimum.
+        let mut rect = begin(Tool::Rect, 4.0);
+        rect.extend(Point::new(5.0, 0.0), Modifiers::none());
+        assert!(rect.object(0, 0, 1).is_none());
+        rect.extend(Point::new(8.0, 0.0), Modifiers::none());
+        assert!(rect.object(0, 0, 1).is_some());
     }
 
     /// A pencil draft drawn round a box from its top-left corner, almost closed.

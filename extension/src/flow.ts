@@ -107,6 +107,8 @@ export interface CaptureOptions {
     linebreaks?: boolean;
     /** `spec/03` §4's scrolling URL parameter `start`, passed straight through. */
     start?: boolean;
+    /** A scrolling capture's `direction`, passed straight through like `start`. */
+    direction?: string;
     /**
      * `spec/14` §10: the mode All-In-One opens on when a pet's menu asked for one, instead
      * of the last used (`last-mode`). Only All-In-One reads it.
@@ -201,17 +203,28 @@ export async function runCapture(
             case 'previous-area': {
                 // `CAP-05`. An explicit rect wins, because the CLI and the URL scheme use
                 // this mode to mean "capture exactly this".
-                const remembered = options.rect ?? settings.lastArea;
-                if (remembered === null) {
+                //
+                // A rect the caller gave that cannot be captured is the caller's error, and
+                // throws. The remembered one is not: it was right when it was drawn, and a
+                // monitor unplugged or rearranged since has left it off every screen or
+                // across two scales. That is nothing to repeat, the same as none.
+                const repeat =
+                    options.rect !== undefined
+                        ? rectTarget(options.rect)
+                        : rememberedTarget(settings.lastArea);
+                if (repeat === null) {
                     // Nothing to repeat. Falling back to the overlay is more useful than
                     // failing: the user asked for a capture, and one selection later the
                     // shortcut works for good.
-                    info('no previous area remembered; falling back to a selection');
+                    info('no previous area to repeat; falling back to a selection');
                     overlay = new AreaOverlay();
                     target = await selectArea(overlay, settings, wantsFreeze, wantsCursor, opened);
                     if (target !== null) modifiers |= overlay.confirmModifiers;
+                    // A selection the user drew here, so it is remembered like an Area
+                    // one: that is what makes the next press repeat it.
+                    drawn = true;
                 } else {
-                    target = rectTarget(remembered);
+                    target = repeat;
                 }
                 break;
             }
@@ -236,7 +249,9 @@ export async function runCapture(
                     target = rectTarget(options.rect);
                 } else {
                     overlay = new AreaOverlay();
-                    target = await selectArea(overlay, settings, wantsFreeze, wantsCursor, opened);
+                    // Over the live screen whatever `shot-freeze` says: what is captured is
+                    // the screen when the count ends, never the frozen frame (D208).
+                    target = await selectArea(overlay, settings, false, wantsCursor, opened);
                     if (target !== null) modifiers |= overlay.confirmModifiers;
                 }
                 if (target === null) return null;
@@ -615,6 +630,20 @@ function rectTarget(rect: Rect): Target {
     );
     if (!resolved.ok) throw new Error(resolved.reason);
     return { rect, scale: resolved.scale };
+}
+
+/**
+ * The remembered area as a target, or `null` when there is none or it no longer fits the
+ * monitors there are -- which `rectTarget` says by throwing, for a caller's rect.
+ */
+function rememberedTarget(remembered: Rect | null): Target | null {
+    if (remembered === null) return null;
+    try {
+        return rectTarget(remembered);
+    } catch (e) {
+        info(`the previous area no longer fits the screen: ${e instanceof Error ? e.message : String(e)}`);
+        return null;
+    }
 }
 
 /**

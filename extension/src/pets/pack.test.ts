@@ -149,8 +149,22 @@ describe('a pack refused', () => {
         ['times the wrong way round', { ...BASE, acts: { spin: { times: [3, 1], steps: [{ ms: 10 }] } } }, /most times must be a whole number from 3 to 10/],
         ['an emote it does not have', { ...BASE, acts: { spin: { steps: [{ emote: 'poop' }] } } }, /emote must be one of/],
         ['too many acts', { ...BASE, acts: Object.fromEntries([...Array(9).keys()].map(i => [`a${i}`, { steps: [{ ms: 1 }] }])) }, /acts has 9 acts, more than 8/],
+        [
+            'an act of emotes alone, played over and over',
+            { ...BASE, acts: { spin: { times: [3, 3], steps: Array.from({ length: 32 }, () => ({ emote: 'spark' })) } } },
+            /the act spin cannot be played: a trick yielded too many steps without waiting/,
+        ],
+        ['an act longer than a preview', { ...BASE, acts: { spin: { steps: Array.from({ length: 16 }, () => ({ ms: 4000 })) } } }, /the act spin can play for more than 60 seconds/],
+        ['an act longer than a preview at its most times', { ...BASE, acts: { spin: { times: [1, 10], steps: [{ ms: 4000 }, { ms: 2000 }] } } }, /the act spin can play for more than 60 seconds/],
     ];
     for (const [what, manifest, message, grids, id] of cases) it(what, () => expect(problem(manifest, grids, id)).toMatch(message));
+
+    it('but not an act as long as a preview plays at its slowest', () => {
+        // 40 s, at 0.7 times its speed, is 57 s.
+        expect(problem({ ...BASE, acts: { spin: { steps: Array.from({ length: 10 }, () => ({ ms: 4000 })) } } })).toBe('read');
+        // 32 emotes played once are within what the runner takes at once.
+        expect(problem({ ...BASE, acts: { spin: { steps: Array.from({ length: 32 }, () => ({ emote: 'spark' })) } } })).toBe('read');
+    });
 
     it('a sheet that is not a PNG', () => {
         expect(problem(BASE, undefined, 'testy', new TextEncoder().encode('not a png'))).toMatch(/sheet.png does not read: it is not a PNG/);
@@ -437,6 +451,25 @@ describe('the packs handed to the app', () => {
         });
         // It blinks, and wiggles.
         expect(preview.frames.some(g => g.px[3 * 16 + 2] === C.b)).toBe(true);
+    });
+
+    it('list a pet whose preview throws as a problem, and still carry the others', () => {
+        const good = read({ ...BASE, tricks: ['wiggle'] });
+        const bad = read({ ...BASE, name: 'Broken' }, undefined, 'broken');
+        const broken: Pack = {
+            ...bad,
+            spec: {
+                ...bad.spec,
+                draw: () => {
+                    throw new Error('no art');
+                },
+            },
+        };
+        const json = JSON.parse(
+            wirePacks({ folder: '/f', pets: [{ pack: broken, from: '/x/broken' }, { pack: good, from: '/x/testy' }], problems: [] }),
+        ) as { pets: { id: string }[]; problems: { id: string; from: string; problem: string }[] };
+        expect(json.pets.map(p => p.id)).toEqual(['testy']);
+        expect(json.problems).toEqual([{ id: 'broken', from: '/x/broken', problem: 'its preview could not be made: no art' }]);
     });
 
     it('leave out of the preview the tricks that go somewhere', () => {

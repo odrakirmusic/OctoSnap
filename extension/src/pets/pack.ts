@@ -12,13 +12,14 @@
  * imports: `packs.ts` reads the files and hands them here, and vitest does the same.
  */
 
-import { ACTS, type ActFactory } from './acts.js';
+import { ACTS, type ActContext, type ActFactory } from './acts.js';
 import type { EmoteName } from './art/emotes.js';
 import { type Gait, type PetSpec, isBuiltinKind } from './art/index.js';
 import { type Grid, mirrorGrid, rotateGrid } from './art/painter.js';
 import { type Face, type Mood, type Pose, type View, quantizePose } from './art/pose.js';
 import { type Inflate, type Rgba, decodePng } from './png.js';
-import { type Act, fx, hold, move } from './runner.js';
+import { PLAYED_LIMIT_MS, PLAYED_TICK_MS } from './preview.js';
+import { type Act, Runner, fx, hold, move } from './runner.js';
 
 /** The format this release reads (`format` in `pet.json`). */
 export const PACK_FORMAT = 1;
@@ -357,8 +358,38 @@ function readActs(raw: unknown, names: ReadonlySet<string>): Record<string, ActF
             return step;
         });
         acts[name] = packAct(steps, times);
+        playable(name, acts[name]);
     }
     return acts;
+}
+
+/**
+ * Refuses an act that cannot be played to its end, whatever it rolls: one with more steps
+ * between two waits than the runner takes at once, or one that plays longer than a preview
+ * plays a trick. It is played as `played` plays it, at its most times, once at its slowest
+ * and once at its fastest. A pack that read but threw only when played would stop its pet on
+ * the desktop and take every pack's preview with it (`GetPetPacks`).
+ */
+function playable(name: string, act: ActFactory): void {
+    for (const speed of ['slowest', 'fastest'] as const) {
+        // A pack's act rolls only its times and its speed (`packAct`).
+        const rng = {
+            int: (_low: number, high: number) => high,
+            range: (low: number, high: number) => (speed === 'slowest' ? low : high),
+        };
+        try {
+            const runner = new Runner(act({ rng } as unknown as ActContext), 0);
+            for (let now = 0; !runner.done; now += PLAYED_TICK_MS) {
+                if (now > PLAYED_LIMIT_MS)
+                    fail(`the act ${name} can play for more than ${PLAYED_LIMIT_MS / 1000} seconds: give it fewer times or shorter steps`);
+                runner.update(now);
+                runner.takeFx();
+            }
+        } catch (e) {
+            if (e instanceof Problem) throw e;
+            fail(`the act ${name} cannot be played: ${e instanceof Error ? e.message : String(e)}; give some of its steps an ms`);
+        }
+    }
 }
 
 /**

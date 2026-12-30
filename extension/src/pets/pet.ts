@@ -282,7 +282,13 @@ export class Pet {
         if (this.state === 'asleep') this.state = 'ground';
         this.#act = name;
         this.#face = 'down';
-        this.#runner = new Runner(factory(this.#context(s), arg, arg2), now);
+        try {
+            this.#runner = new Runner(factory(this.#context(s), arg, arg2), now);
+        } catch (e) {
+            // A trick that throws as it starts never ran: the pet is doing nothing.
+            this.#act = null;
+            throw e;
+        }
         this.#takeFx(now, s);
     }
 

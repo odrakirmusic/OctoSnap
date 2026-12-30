@@ -19,7 +19,7 @@ import Clutter from 'gi://Clutter';
 import St from 'gi://St';
 
 import type { Rect } from './selection.js';
-import { HANDLES, type Handle, dimPieces, handleCentre, intersect } from './selection.js';
+import { HANDLES, type Handle, dimPieces, handleCentre, intersect, toPhysical } from './selection.js';
 import { HANDLES_APPEAR, HANDLES_FROM_SCALE, easing } from './motion.js';
 import { type Cursor, setCursor } from '../shellCompat.js';
 
@@ -280,9 +280,7 @@ export class OverlayRoot {
      * `spec/03` §12 item 2 requires the label to match the PNG exactly at every scale.
      */
     #placeLabel(rect: Rect, left: number, top: number, bottom: number): void {
-        const scale = this.monitor.scale;
-        const physicalWidth = Math.ceil(rect.width * scale);
-        const physicalHeight = Math.ceil(rect.height * scale);
+        const [physicalWidth, physicalHeight] = toPhysical(rect, this.monitor.scale);
         this.#label.text = `${physicalWidth} × ${physicalHeight}`;
         this.#label.visible = true;
 
@@ -398,9 +396,18 @@ export class OverlayRoot {
             height: stageHeight,
         });
         backdrop.set_content(content);
+        // Painted only over this monitor. Clutter does not clip to the root's allocation,
+        // so unclipped, every root's whole-stage backdrop would paint over the roots added
+        // before it -- their dim, frame and hint -- on every other monitor.
+        backdrop.set_clip(this.monitor.x, this.monitor.y, this.monitor.width, this.monitor.height);
         this.actor.insert_child_below(backdrop, this.#dim[0] ?? null);
         this.#backdrop = backdrop;
         return backdrop;
+    }
+
+    /** The frozen frame shown, or the live screen in its place. Nothing without a frame. */
+    setBackdropVisible(visible: boolean): void {
+        if (this.#backdrop !== null) this.#backdrop.visible = visible;
     }
 
     /**

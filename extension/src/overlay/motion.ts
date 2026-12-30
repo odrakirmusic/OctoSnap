@@ -89,7 +89,9 @@ export function settle(actor: Clutter.Actor): void {
  * `reactive = false` first, and that is the load-bearing line: the modal grab has already
  * been popped by the time this runs, so a still-reactive full-screen actor would swallow
  * every click for the length of the fade. The user would see the desktop and find it
- * dead, which is worse than a hard cut.
+ * dead, which is worse than a hard cut. It goes on every descendant too: Clutter picks a
+ * reactive child of a non-reactive parent, and the per-monitor roots under the host are
+ * reactive and full-screen themselves.
  *
  * `remove_all_transitions` guards the case where the overlay is torn down twice in quick
  * succession -- a second fade on an actor already fading would otherwise restart it and
@@ -103,7 +105,7 @@ export function settle(actor: Clutter.Actor): void {
  * mid-fade leaves an overlay on screen with no grab and no way to close it.
  */
 export function fadeOutAndDrop(actor: Clutter.Actor, motion: Motion, drop: () => void): void {
-    actor.reactive = false;
+    unreactive(actor);
     actor.remove_all_transitions();
     actor.ease(
         easing({
@@ -116,4 +118,10 @@ export function fadeOutAndDrop(actor: Clutter.Actor, motion: Motion, drop: () =>
             },
         }),
     );
+}
+
+/** `reactive = false` on `actor` and everything under it. */
+function unreactive(actor: Clutter.Actor): void {
+    actor.reactive = false;
+    for (const child of actor.get_children()) unreactive(child);
 }

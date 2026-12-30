@@ -34,7 +34,46 @@ struct Mirror {
     settings: gio::Settings,
     /// Set while this module writes a value it was told, so the write is not sent back.
     applying: Rc<Cell<bool>>,
+    /// The keys the extension last said it has, with the values it gave. The schema under
+    /// the mirror is the app's own copy, which names keys an older extension does not have,
+    /// and a write the extension refuses or never receives puts the key back to its value.
+    reported: Rc<RefCell<Reported>>,
     _changes: gio::SignalSubscription,
+}
+
+/// Whether the extension has `key`, when `settings` is one of the mirrors; always true of
+/// any other settings, whose schema is the one their reader has.
+pub fn reports(settings: &gio::Settings, key: &str) -> bool {
+    MIRRORS.with(|m| {
+        m.borrow()
+            .values()
+            .find(|mirror| mirror.settings == *settings)
+            .is_none_or(|mirror| mirror.reported.borrow().contains_key(key))
+    })
+}
+
+/// Every key the extension reported, with its value.
+type Reported = HashMap<String, glib::Variant>;
+
+fn keys(values: &[(String, glib::Variant)]) -> Reported {
+    values.iter().cloned().collect()
+}
+
+/// Settles `key` once the extension has answered a write of `wrote`, the value the mirror
+/// then held. Accepted, the extension has it now. Refused, or never received, the mirror
+/// must go back to what the extension last reported, which is returned; `None` when it
+/// never reported the key, and the mirror is left as it is.
+fn settled(
+    reported: &mut Reported,
+    key: &str,
+    wrote: glib::Variant,
+    accepted: bool,
+) -> Option<glib::Variant> {
+    if accepted {
+        reported.insert(key.to_owned(), wrote);
+        return None;
+    }
+    reported.get(key).cloned()
 }
 
 thread_local! {
@@ -62,23 +101,36 @@ pub fn open(schema_id: &str) -> Option<gio::Settings> {
     let settings = gio::Settings::new_full(&schema, Some(&backend), None::<&str>);
     let applying = Rc::new(Cell::new(false));
     apply_all(&settings, &schema, &values, &applying);
+    let reported = Rc::new(RefCell::new(keys(&values)));
 
     // Out: a change made here, by a row or a reset, goes to the extension.
     {
-        let (connection, applying, id) =
-            (connection.clone(), Rc::clone(&applying), schema_id.to_owned());
+        let (connection, applying, reported, id) =
+            (connection.clone(), Rc::clone(&applying), Rc::clone(&reported), schema_id.to_owned());
+        let schema = schema.clone();
         settings.connect_changed(None, move |settings, key| {
             if applying.get() {
                 return;
             }
-            let value = settings.user_value(key);
+            let (value, wrote) = (settings.user_value(key), settings.value(key));
             let (connection, id, key) = (connection.clone(), id.clone(), key.to_owned());
-            glib::spawn_future_local(async move { send(&connection, &id, &key, value).await });
+            let (settings, schema, applying, reported) =
+                (settings.clone(), schema.clone(), Rc::clone(&applying), Rc::clone(&reported));
+            glib::spawn_future_local(async move {
+                let accepted = send(&connection, &id, &key, value).await;
+                let restore = settled(&mut reported.borrow_mut(), &key, wrote, accepted);
+                // Under `applying`, as any value the extension tells this mirror, so the
+                // row shows what the extension holds and the old value is not sent back.
+                if let Some(value) = restore {
+                    apply_one(&settings, &schema, &key, &value, &applying);
+                }
+            });
         });
     }
     // In: a change made anywhere else -- GNOME Settings, the extension itself -- comes here.
     let changes = {
-        let (settings, schema, applying) = (settings.clone(), schema.clone(), Rc::clone(&applying));
+        let (settings, schema, applying, reported) =
+            (settings.clone(), schema.clone(), Rc::clone(&applying), Rc::clone(&reported));
         connection.subscribe_to_signal(
             Some(SHELL_BUS_NAME),
             Some(SHELL_INTERFACE),
@@ -87,13 +139,14 @@ pub fn open(schema_id: &str) -> Option<gio::Settings> {
             Some(schema_id),
             gio::DBusSignalFlags::NONE,
             move |signal| {
-                let params = signal.parameters;
-                let (Some(key), Some(value)) = (
-                    params.child_value(1).str().map(str::to_owned),
-                    params.child_value(2).as_variant(),
-                ) else {
+                let Some((key, value)) = changed_setting(signal.parameters) else {
+                    debug!(
+                        signature = signal.parameters.type_().as_str(),
+                        "a SettingChanged of another shape"
+                    );
                     return;
                 };
+                reported.borrow_mut().insert(key.clone(), value.clone());
                 apply_one(&settings, &schema, &key, &value, &applying);
             },
         )
@@ -102,7 +155,7 @@ pub fn open(schema_id: &str) -> Option<gio::Settings> {
     MIRRORS.with(|m| {
         m.borrow_mut().insert(
             schema_id.to_owned(),
-            Mirror { settings: settings.clone(), applying, _changes: changes },
+            Mirror { settings: settings.clone(), applying, reported, _changes: changes },
         );
     });
     watch_extension(&connection);
@@ -221,6 +274,15 @@ fn fetch(
     Ok(values)
 }
 
+/// The key and value of a `SettingChanged` signal's `(ssv)` body. Its match rule asks only
+/// for the first argument, and `child_value` panics past the end of a shorter body.
+fn changed_setting(params: &glib::Variant) -> Option<(String, glib::Variant)> {
+    if params.type_().as_str() != "(ssv)" {
+        return None;
+    }
+    Some((params.child_value(1).str()?.to_owned(), params.child_value(2).as_variant()?))
+}
+
 fn apply_all(
     settings: &gio::Settings,
     schema: &gio::SettingsSchema,
@@ -256,13 +318,14 @@ fn apply_one(
     applying.set(false);
 }
 
-/// Sends one change: the value, or `None` for a key put back to its default.
+/// Sends one change: the value, or `None` for a key put back to its default. True when
+/// the extension took it.
 async fn send(
     connection: &gio::DBusConnection,
     schema_id: &str,
     key: &str,
     value: Option<glib::Variant>,
-) {
+) -> bool {
     let (method, params) = match &value {
         Some(value) => (
             "SetSetting",
@@ -287,8 +350,14 @@ async fn send(
         )
         .await;
     match result {
-        Ok(_) => debug!(schema = schema_id, key, method, "sent a setting to the extension"),
-        Err(e) => warn!(schema = schema_id, key, "the extension refused a setting: {e}"),
+        Ok(_) => {
+            debug!(schema = schema_id, key, method, "sent a setting to the extension");
+            true
+        }
+        Err(e) => {
+            warn!(schema = schema_id, key, "the extension refused a setting: {e}");
+            false
+        }
     }
 }
 
@@ -310,11 +379,55 @@ fn watch_extension(connection: &gio::DBusConnection) {
                     if let Some(mirror) = m.borrow().get(&id)
                         && let Some(schema) = mirror.settings.settings_schema()
                     {
+                        mirror.reported.replace(keys(&values));
                         apply_all(&mirror.settings, &schema, &values, &mirror.applying);
                     }
                 });
             }
+            // D125's copy is compared with the mirror, so it is made again only now that
+            // the mirror holds what the extension has: the copy made when the extension
+            // appeared compared with a mirror from before it went away.
+            crate::settings::sync_gif_defaults(&crate::settings::Settings::load());
+            // And the copy of `api-enabled`, for the same reason.
+            crate::settings::sync_api_enabled(&crate::settings::Settings::load());
         },
         |_, _| {},
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_setting_changed_of_another_shape_is_ignored() {
+        let value = 5i32.to_variant();
+        let full = glib::Variant::tuple_from_iter([
+            "org.gnome.shell.extensions.octosnap".to_variant(),
+            "gif-fps".to_variant(),
+            glib::Variant::from_variant(&value),
+        ]);
+        assert_eq!(changed_setting(&full), Some(("gif-fps".to_owned(), value)));
+        let short = ("org.gnome.shell.extensions.octosnap",).to_variant();
+        assert_eq!(changed_setting(&short), None);
+        let unboxed = ("org.gnome.shell.extensions.octosnap", "gif-fps", 5i32).to_variant();
+        assert_eq!(changed_setting(&unboxed), None);
+    }
+
+    #[test]
+    fn a_refused_write_goes_back_to_what_the_extension_reported() {
+        let mut reported: Reported = [("gif-fps".to_owned(), 10i32.to_variant())].into();
+        assert_eq!(
+            settled(&mut reported, "gif-fps", 15i32.to_variant(), false),
+            Some(10i32.to_variant())
+        );
+        assert_eq!(reported["gif-fps"], 10i32.to_variant(), "a refusal changes nothing it knew");
+        assert_eq!(settled(&mut reported, "gif-fps", 20i32.to_variant(), true), None);
+        assert_eq!(
+            settled(&mut reported, "gif-fps", 25i32.to_variant(), false),
+            Some(20i32.to_variant()),
+            "an accepted write is what the extension holds"
+        );
+        assert_eq!(settled(&mut reported, "new-key", true.to_variant(), false), None);
+    }
 }

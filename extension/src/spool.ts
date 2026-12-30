@@ -108,15 +108,40 @@ async function coldStartSpool(): Promise<string> {
     return spoolFor(GLib.get_home_dir(), GLib.get_user_cache_dir(), APP_BUS_NAME, sandboxed);
 }
 
-/** Creates the spool directory if it is missing. Idempotent. */
+/**
+ * Creates the spool directory if it is missing. Idempotent.
+ *
+ * A spool the extension creates is the user's alone (0700): it holds every screenshot not
+ * yet handed over, and twins naming the window and app it came from, and `~/.cache` is not
+ * private on every system. Its parents are made with the default mode, since they are
+ * shared cache directories that other programs, Flatpak among them, expect to find as they
+ * would have made them. A spool that already exists is made 0700 as well, on every call:
+ * one made by an older extension, or by the app before the extension wrote to it, has the
+ * default mode, and a single chmod per capture is cheaper than asking first. A chmod that
+ * fails is logged and the capture goes on, since the file still has to be written. The
+ * PNGs and twins inside keep the default mode: the app copies them to the user's Pictures
+ * folder, and a copy keeps the mode it was given.
+ */
 export async function ensureSpoolDir(): Promise<string> {
     const dir = await spoolDir();
+    const spool = Gio.File.new_for_path(dir);
     try {
-        Gio.File.new_for_path(dir).make_directory_with_parents(null);
+        const parent = spool.get_parent();
+        try {
+            parent?.make_directory_with_parents(null);
+        } catch (e) {
+            if (!(e instanceof GLib.Error) || !e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS)) throw e;
+        }
+        spool.make_directory(null);
     } catch (e) {
         // Already there is the normal case, not a failure.
         if (!(e instanceof GLib.Error) || !e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS))
             error(`could not create the spool directory ${dir}`, e);
+    }
+    try {
+        spool.set_attribute_uint32('unix::mode', 0o700, Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+    } catch (e) {
+        error(`could not make the spool directory ${dir} private`, e);
     }
     return dir;
 }

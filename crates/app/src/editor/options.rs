@@ -52,6 +52,10 @@ use super::window::Editor;
 /// `[` and `]`'s step on the row's intensity slider: a tenth of its range (D137).
 const INTENSITY_STEP: f64 = 0.1;
 
+/// How close a slider and the value it shows have to be to count as the same: well under
+/// the slider's own step of a hundredth.
+const SLIDER_EPSILON: f64 = 1e-6;
+
 /// One control's way of showing fresh settings without being rebuilt.
 type Refresher = Box<dyn Fn(&ToolSettings)>;
 
@@ -531,12 +535,12 @@ impl Editor {
     ///
     /// The alpha of the pixel is not the alpha of the pen: sampling a colour off a
     /// transparent corner of a window capture would otherwise give an invisible pen.
-    /// §2's alpha slider is how opacity gets set. The step is closed here because the
-    /// popover that normally closes it -- `connect_closed` -> `end_live_change` -- went
-    /// down *before* the sample arrived.
+    /// §2's alpha slider is how opacity gets set, and a sample is a colour chosen whole
+    /// like a palette chip, so [`Picker::choose`] decides the alpha. The step is closed
+    /// here because the popover that normally closes it -- `connect_closed` ->
+    /// `end_live_change` -- went down *before* the sample arrived.
     fn take_picked(self: &Rc<Self>, picker: &Rc<Picker>, sampled: Rgba) {
-        let keep = picker.color().a;
-        picker.set_color(Rgba { a: keep, ..sampled });
+        picker.choose(sampled);
         self.end_live_change();
     }
 
@@ -628,14 +632,21 @@ impl Editor {
     /// is the label in small, an A in its colour on its plate, so the two buttons side
     /// by side say which is which. With opacity, since a plate at half strength over a
     /// busy picture is a thing people make. One chosen for a style without a plate
-    /// gives it its plate: Standard becomes Box, and so on.
+    /// gives it its plate: Standard becomes Box, and so on. The picker's first chip is
+    /// "No background", the way back: it takes the plate away again, Box to Standard,
+    /// and gives an Outlined label's border back to the automatic contrast.
     fn background_button(self: &Rc<Self>, settings: &ToolSettings) -> gtk::Widget {
         let face = Preview::new(plate_kind(settings));
         let button =
             gtk::MenuButton::builder().tooltip_text("Background colour").child(&face).build();
         button.update_property(&[gtk::accessible::Property::Label("Background colour")]);
 
-        let picker = Picker::new(plate_colour(settings), true, crate::settings::my_colors());
+        let picker = Picker::with_none(
+            plate_colour(settings),
+            true,
+            crate::settings::my_colors(),
+            "No background",
+        );
         {
             let editor = Rc::downgrade(self);
             let face = face.clone();
@@ -646,6 +657,21 @@ impl Editor {
                     if !s.text.has_plate() && !s.text.is_outlined() {
                         s.text = s.text.boxed();
                     }
+                });
+                let (_, settings, _) = editor.row_context();
+                face.set_kind(plate_kind(&settings));
+            });
+        }
+        {
+            let editor = Rc::downgrade(self);
+            let face = face.clone();
+            picker.connect_none(move || {
+                let Some(editor) = editor.upgrade() else { return };
+                // Live, like a colour: the chip pops the popover down after this, and its
+                // `closed` makes it one undo step.
+                editor.change_live(Control::TextBackground, |s| {
+                    s.text_background = None;
+                    s.text = s.text.plain();
                 });
                 let (_, settings, _) = editor.row_context();
                 face.set_kind(plate_kind(&settings));
@@ -880,12 +906,28 @@ impl Editor {
         scale.set_width_request(120);
         scale.set_draw_value(false);
         scale.set_tooltip_text(Some(tooltip));
+        // Whether a pointer or a finger is down on the slider: the one kind of change that
+        // has an end to wait for.
+        let held = Rc::new(Cell::new(false));
         {
             let editor = Rc::downgrade(self);
+            let held = Rc::clone(&held);
             scale.connect_value_changed(move |scale| {
                 let Some(editor) = editor.upgrade() else { return };
                 let value = scale.value();
+                if (current(&editor.row_context().1) - value).abs() < SLIDER_EPSILON {
+                    // The refresher moved the slider to what the row already shows -- after
+                    // an undo, say. Taken for the user's own change, that wrote the first
+                    // selected object's value onto every other one as a new step, which
+                    // also ended the redo the undo had just made.
+                    return;
+                }
                 editor.change_live(control, |s| set(s, value));
+                // An arrow key or the wheel has no release to close the step, and left
+                // open it took the next change to the same object into itself.
+                if !held.get() {
+                    editor.end_live_change();
+                }
             });
         }
         {
@@ -893,10 +935,16 @@ impl Editor {
             let release = gtk::EventControllerLegacy::new();
             release.set_propagation_phase(gtk::PropagationPhase::Capture);
             release.connect_event(move |_, event| {
-                if event.event_type() == gtk::gdk::EventType::ButtonRelease
-                    && let Some(editor) = editor.upgrade()
-                {
-                    editor.end_live_change();
+                use gtk::gdk::EventType;
+                match event.event_type() {
+                    EventType::ButtonPress | EventType::TouchBegin => held.set(true),
+                    EventType::ButtonRelease | EventType::TouchEnd | EventType::TouchCancel => {
+                        held.set(false);
+                        if let Some(editor) = editor.upgrade() {
+                            editor.end_live_change();
+                        }
+                    }
+                    _ => {}
                 }
                 glib::Propagation::Proceed
             });
@@ -906,7 +954,7 @@ impl Editor {
             let scale = scale.clone();
             self.register(Box::new(move |s| {
                 let value = current(s);
-                if (scale.value() - value).abs() > 1e-6 {
+                if (scale.value() - value).abs() > SLIDER_EPSILON {
                     scale.set_value(value);
                 }
             }));

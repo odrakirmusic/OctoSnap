@@ -249,6 +249,9 @@ pub struct Editor {
     pub(super) closing: Cell<Closing>,
     /// Whether [`Editor::hand_back`] has run: a close-request can be emitted twice.
     pub(super) handed_back: Cell<bool>,
+    /// The document a close was refused over, because it could not be rendered to keep.
+    /// The same document closed again is let go.
+    pub(super) refused_on: RefCell<Option<Scene>>,
     /// The document as a project file gave it (D108). A project closed with nothing
     /// changed hands nothing back, because the file already holds it. `None` for a
     /// capture, and for a document lent back by a card, which returns to its card however
@@ -538,6 +541,7 @@ impl Editor {
             project: RefCell::new(None),
             closing: Cell::new(Closing::ToPreview),
             handed_back: Cell::new(false),
+            refused_on: RefCell::new(None),
             opened_on: RefCell::new(None),
             picking: RefCell::new(None),
             pickers: RefCell::new(Vec::new()),
@@ -558,11 +562,9 @@ impl Editor {
             // the document with. Before `hold_until_closed`'s handler, which is connected
             // once this returns and lets go of the editor.
             let weak = Rc::downgrade(&editor);
-            window.connect_close_request(move |_| {
-                if let Some(editor) = weak.upgrade() {
-                    editor.hand_back();
-                }
-                glib::Propagation::Proceed
+            window.connect_close_request(move |_| match weak.upgrade() {
+                Some(editor) if !editor.hand_back() => glib::Propagation::Stop,
+                _ => glib::Propagation::Proceed,
             });
         }
 
@@ -845,6 +847,11 @@ impl Editor {
                 // rather than the window's -- the event carries a position relative to
                 // the surface, and the canvas sits below a header bar.
                 //
+                // The surface is not the window widget: a floating window's surface
+                // also holds its shadow, so the surface transform comes off first, as
+                // GTK's own translation of an event does. It is zero only when the
+                // window is maximised, tiled or fullscreen.
+                //
                 // Falling back to the widget's centre and not its origin: an event with
                 // no position is possible, a keyboard-driven zoom has none by definition,
                 // and the corner is the one anchor that always looks wrong.
@@ -852,11 +859,12 @@ impl Editor {
                     .current_event()
                     .and_then(|event| event.position())
                     .and_then(|(x, y)| {
+                        let (sx, sy) = editor.window.surface_transform();
                         editor
                             .window
                             .compute_point(
                                 &editor.canvas,
-                                &gtk::graphene::Point::new(x as f32, y as f32),
+                                &gtk::graphene::Point::new((x - sx) as f32, (y - sy) as f32),
                             )
                             .map(|p| (f64::from(p.x()), f64::from(p.y())))
                     })
@@ -979,6 +987,18 @@ impl Editor {
             });
         }
         self.window.add_controller(keys);
+        // A Space released while another window has the keyboard never reaches this one,
+        // and the flag would make every drag pan until Space was tapped again: losing the
+        // focus lets go of it.
+        {
+            let editor = Rc::downgrade(self);
+            self.window.connect_is_active_notify(move |window| {
+                let Some(editor) = editor.upgrade() else { return };
+                if !window.is_active() && editor.tools.space_down.replace(false) {
+                    editor.set_hover(super::cursor::Hover::Idle);
+                }
+            });
+        }
     }
 
     /// Whether the keyboard is currently typing into something -- §4.5's text overlay, a

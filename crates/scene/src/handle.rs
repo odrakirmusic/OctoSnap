@@ -226,20 +226,35 @@ pub fn grip_at(bounds: Bounds, at: Point, tolerance: f64, reach: f64) -> Grip {
 /// through itself.
 #[must_use]
 pub fn resize(bounds: Bounds, handle: Handle, to: Point) -> Bounds {
+    resize_at_least(bounds.normalised(), handle, to, MIN_EXTENT, MIN_EXTENT)
+}
+
+/// [`resize`] for a mark on the canvas, where an extent already thinner than
+/// [`MIN_EXTENT`] stops at its own size instead.
+///
+/// A redaction over one line of text or a hairline rectangle is drawn thin on purpose;
+/// a handle touched to widen it must not make it sixteen tall on the first motion, which
+/// covers the next line and cannot be taken back by handle. It still never inverts.
+#[must_use]
+pub fn resize_mark(bounds: Bounds, handle: Handle, to: Point) -> Bounds {
     let r = bounds.normalised();
+    resize_at_least(r, handle, to, MIN_EXTENT.min(r.width), MIN_EXTENT.min(r.height))
+}
+
+fn resize_at_least(r: Bounds, handle: Handle, to: Point, least_x: f64, least_y: f64) -> Bounds {
     let (dx, dy) = handle.direction();
     let (mut left, mut right) = (r.x, r.x + r.width);
     let (mut top, mut bottom) = (r.y, r.y + r.height);
 
     if dx < 0 {
-        left = to.x.min(right - MIN_EXTENT);
+        left = to.x.min(right - least_x);
     } else if dx > 0 {
-        right = to.x.max(left + MIN_EXTENT);
+        right = to.x.max(left + least_x);
     }
     if dy < 0 {
-        top = to.y.min(bottom - MIN_EXTENT);
+        top = to.y.min(bottom - least_y);
     } else if dy > 0 {
-        bottom = to.y.max(top + MIN_EXTENT);
+        bottom = to.y.max(top + least_y);
     }
     Bounds::new(left, top, right - left, bottom - top)
 }
@@ -376,6 +391,28 @@ mod tests {
         let flattened = resize(r, Handle::Top, Point::new(0.0, 4000.0));
         assert!((flattened.height - MIN_EXTENT).abs() < 1e-9, "{flattened:?}");
         assert!((flattened.y + flattened.height - 300.0).abs() < 1e-9, "{flattened:?}");
+    }
+
+    /// A mark drawn thinner than the minimum keeps its thickness when a corner widens it,
+    /// and still stops at that thickness rather than inverting; a crop rect still grows
+    /// to the minimum.
+    #[test]
+    fn a_thin_mark_is_not_thickened_by_a_touch_of_its_handle() {
+        let line = Bounds::new(100.0, 100.0, 200.0, 12.0);
+        let wider = resize_mark(line, Handle::BottomRight, Point::new(301.0, 112.0));
+        assert!(close(wider, Bounds::new(100.0, 100.0, 201.0, 12.0)), "{wider:?}");
+        let squeezed = resize_mark(line, Handle::Bottom, Point::new(0.0, 0.0));
+        assert!(close(squeezed, line), "{squeezed:?}");
+        let hairline = Bounds::new(0.0, 0.0, 200.0, 0.0);
+        let dragged = resize_mark(hairline, Handle::Right, Point::new(250.0, 0.0));
+        assert!(close(dragged, Bounds::new(0.0, 0.0, 250.0, 0.0)), "{dragged:?}");
+
+        let crop = resize(line, Handle::BottomRight, Point::new(301.0, 112.0));
+        assert!((crop.height - MIN_EXTENT).abs() < 1e-9, "{crop:?}");
+        // A mark at or above the minimum behaves as a crop rect does.
+        let r = rect();
+        let to = Point::new(4000.0, 0.0);
+        assert!(close(resize_mark(r, Handle::Left, to), resize(r, Handle::Left, to)));
     }
 
     #[test]

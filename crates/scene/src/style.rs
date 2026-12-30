@@ -557,6 +557,20 @@ impl TextStyle {
         }
     }
 
+    /// The style without a plate that this one is the boxed form of: what "No
+    /// background" turns a label into. The inverse of [`Self::boxed`], so a label taken
+    /// out of its box keeps its family -- Rounded Box goes back to Rounded, not to
+    /// Standard. A style without a plate, "Outlined" among them, is its own.
+    #[must_use]
+    pub const fn plain(self) -> Self {
+        match self {
+            Self::Box => Self::Standard,
+            Self::RoundedBox => Self::Rounded,
+            Self::MonospacedBox => Self::Monospaced,
+            other => other,
+        }
+    }
+
     /// `spec/05` §4.5: "the box has **padding 0.4em**".
     ///
     /// In ems, so the plate scales with the text rather than with the zoom -- a 288 pt
@@ -1156,6 +1170,24 @@ mod label_colour_tests {
         assert_eq!(TextStyle::Monospaced.boxed(), TextStyle::MonospacedBox);
         assert_eq!(TextStyle::Outline.boxed(), TextStyle::Outline);
         assert_eq!(TextStyle::Box.boxed(), TextStyle::Box);
+    }
+
+    #[test]
+    fn plain_and_boxed_undo_each_other() {
+        for (plain, boxed) in [
+            (TextStyle::Standard, TextStyle::Box),
+            (TextStyle::Rounded, TextStyle::RoundedBox),
+            (TextStyle::Monospaced, TextStyle::MonospacedBox),
+        ] {
+            assert_eq!(boxed.plain(), plain);
+            assert_eq!(plain.boxed().plain(), plain);
+            assert_eq!(boxed.plain().boxed(), boxed);
+            // Already plain stays plain.
+            assert_eq!(plain.plain(), plain);
+        }
+        // "Outlined" never gains or loses a plate.
+        assert_eq!(TextStyle::Outline.plain(), TextStyle::Outline);
+        assert_eq!(TextStyle::Outline.boxed().plain(), TextStyle::Outline);
     }
 
     #[test]

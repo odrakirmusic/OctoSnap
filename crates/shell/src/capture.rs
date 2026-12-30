@@ -114,6 +114,9 @@ pub fn request_to_variant(request: &CaptureRequest) -> glib::Variant {
     if let Some(start) = request.start {
         options.insert("start", start);
     }
+    if let Some(direction) = request.direction {
+        options.insert("direction", direction.as_wire());
+    }
     if let Some(linebreaks) = request.linebreaks {
         options.insert("linebreaks", linebreaks);
     }
@@ -160,6 +163,8 @@ pub fn request_from_variant(payload: &glib::Variant) -> Result<CaptureRequest, B
         timer: variant::i32_(&dict, "timer"),
         action: variant::string(&dict, "action").and_then(|a| RequestedAction::from_wire(&a)),
         start: variant::bool_(&dict, "start"),
+        direction: variant::string(&dict, "direction")
+            .and_then(|d| octosnap_core::ScrollDirection::from_wire(&d)),
         linebreaks: variant::bool_(&dict, "linebreaks"),
     })
 }
@@ -266,6 +271,24 @@ mod tests {
         let encoded = request_to_variant(&request);
         assert_eq!(encoded.type_().as_str(), "(sa{sv})");
         assert_eq!(request_from_variant(&encoded).expect("decode"), request);
+    }
+
+    /// A scrolling capture with no rect yet carries its direction to the selection and
+    /// back, and one that names none sends none.
+    #[test]
+    fn a_scrolling_request_carries_its_direction() {
+        let mut request = CaptureRequest::new(CaptureMode::Scrolling);
+        request.start = Some(true);
+        request.direction = Some(octosnap_core::ScrollDirection::Up);
+
+        let encoded = request_to_variant(&request);
+        let dict = glib::VariantDict::new(Some(&encoded.child_value(1)));
+        assert_eq!(dict.lookup::<String>("direction").expect("a string"), Some("up".to_owned()));
+        assert_eq!(request_from_variant(&encoded).expect("decode"), request);
+
+        let bare = request_to_variant(&CaptureRequest::new(CaptureMode::Scrolling));
+        let dict = glib::VariantDict::new(Some(&bare.child_value(1)));
+        assert!(dict.lookup_value("direction", None).is_none());
     }
 
     /// The distinction the type exists for: an option the caller never mentioned must

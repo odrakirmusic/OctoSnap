@@ -148,17 +148,28 @@ export class ScrollSession {
         this.#dir = framesDir(GLib.get_user_runtime_dir(), APP_BUS_NAME, handle);
     }
 
-    /** Creates the device, remembers where the pointer was, and parks it in the area. */
+    /**
+     * Creates the device, remembers where the pointer was, and parks it in the area.
+     *
+     * A step that throws takes the earlier ones back with it: the caller only reports the
+     * error and never holds the session, so nothing else would put the pointer back or
+     * remove the frames directory.
+     */
     start(): void {
-        GLib.mkdir_with_parents(this.#dir, 0o700);
-        const seat = Clutter.get_default_backend().get_default_seat();
-        this.#device = seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
-        const [x, y] = global.get_pointer();
-        this.#origin = [x, y];
-        const [cx, cy] = centreOf(this.rect);
-        this.#device.notify_absolute_motion(GLib.get_monotonic_time(), cx, cy);
-        this.#frame = new ScrollFrame(this.rect);
-        this.#touch();
+        try {
+            GLib.mkdir_with_parents(this.#dir, 0o700);
+            const seat = Clutter.get_default_backend().get_default_seat();
+            this.#device = seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
+            const [x, y] = global.get_pointer();
+            this.#origin = [x, y];
+            const [cx, cy] = centreOf(this.rect);
+            this.#device.notify_absolute_motion(GLib.get_monotonic_time(), cx, cy);
+            this.#frame = new ScrollFrame(this.rect);
+            this.#touch();
+        } catch (e) {
+            this.end();
+            throw e;
+        }
         info(`scroll assist ${this.handle}: ${this.direction} over ${this.rect.width}x${this.rect.height}`);
     }
 

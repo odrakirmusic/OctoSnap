@@ -110,15 +110,24 @@ pub fn snap(image: &Pixels, scale: f64, points: &[Point], reach: f64) -> Option<
         return None;
     }
     let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut high, mut low) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut sum = 0.0;
     for point in points {
         left = left.min(point.x);
         right = right.max(point.x);
+        high = high.min(point.y);
+        low = low.max(point.y);
         sum += point.y;
     }
     let middle = sum / points.len() as f64;
     let span = right - left;
+    let rise = low - high;
     if !span.is_finite() || span <= 0.0 || !middle.is_finite() {
+        return None;
+    }
+    // A stroke that goes further down than across runs over lines, not along one: snapped,
+    // a margin's worth of vertical stroke became a stub on whichever line its middle was.
+    if rise > span {
         return None;
     }
 
@@ -138,6 +147,11 @@ pub fn snap(image: &Pixels, scale: f64, points: &[Point], reach: f64) -> Option<
     // row `n` starts at `n / scale` and ends at `(n + 1) / scale`.
     let top = top as f64 / scale - MARGIN;
     let bottom = (bottom + 1) as f64 / scale + MARGIN;
+    // The same for a shallow slope across several lines: a stroke along this one stays
+    // within a band's height of it, and one that climbs further was not meant for it.
+    if rise > bottom - top {
+        return None;
+    }
     Some(Band { y: (top + bottom) / 2.0, left, right, height: bottom - top })
 }
 
@@ -294,6 +308,17 @@ mod tests {
         assert!((band.height - 18.0).abs() < 0.001, "height: {}", band.height);
         assert!((band.left - 10.0).abs() < 0.001);
         assert!((band.right - 380.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_stroke_down_or_across_lines_is_left_as_drawn() {
+        let image = page(400, 100, 40, 54);
+        // Down the margin, wobbling four units: further down than across.
+        let down = [Point::new(20.0, 10.0), Point::new(24.0, 47.0), Point::new(21.0, 90.0)];
+        assert!(snap(&image, 1.0, &down, 24.0).is_none());
+        // A shallow diagonal that climbs more than the line's band on its way across.
+        let slope = [Point::new(10.0, 20.0), Point::new(190.0, 47.0), Point::new(380.0, 75.0)];
+        assert!(snap(&image, 1.0, &slope, 24.0).is_none());
     }
 
     #[test]

@@ -307,10 +307,22 @@ pub fn cut_pixels(pixels: &Pixels, stored: Stored) -> Pixels {
 }
 
 /// The cut as one step: the base, every mark that moved, every mark on the band removed,
-/// the badges after them numbered on (`ANN-10`), and the canvas.
+/// the badges after them numbered on (`ANN-10`), and the canvas. `None` when the band would
+/// leave less than a unit of what is shown along its axis.
 #[must_use]
 pub fn plan(scene: &Scene, slice: Slice, file: String) -> Option<Command> {
     if slice.width() <= 0.0 {
+        return None;
+    }
+    // The band is kept inside the picture, not inside what is shown of it: over a crop, a
+    // drag from above it to below it fits the picture and takes the whole canvas, which
+    // left a document with nothing to copy, save or zoom to.
+    let shown = slice.bounds(scene.frame().map_or(scene.canvas, |(source, _)| source));
+    let left = match slice.axis {
+        Axis::Rows => shown.height,
+        Axis::Columns => shown.width,
+    };
+    if left < 1.0 {
         return None;
     }
     let after = slice.base(&scene.base, file);
@@ -509,5 +521,23 @@ mod tests {
         let mut history = crate::command::History::default();
         assert!(history.apply(&mut scene, command));
         assert_eq!(scene.canvas, Bounds::new(0.0, 0.0, 200.0, 130.0));
+    }
+
+    /// A band across the whole of a crop fits inside the picture, but cut, it would leave a
+    /// canvas of no height; it is refused instead.
+    #[test]
+    fn a_band_across_the_whole_crop_is_not_cut() {
+        let mut scene = Scene::new(base(400.0, 300.0));
+        scene.canvas = Bounds::new(100.0, 50.0, 200.0, 150.0);
+        let slice = Slice::dragged(Point::new(150.0, 40.0), Point::new(150.0, 210.0), 400.0, 300.0)
+            .expect("inside the picture");
+        assert!(plan(&scene, slice, "cut.png".into()).is_none());
+        // One that leaves some of the crop is still cut.
+        let slice = Slice { axis: Axis::Rows, from: 40.0, to: 190.0 };
+        let Some(Command::Batch(commands)) = plan(&scene, slice, "cut.png".into()) else {
+            panic!("a batch")
+        };
+        assert!(commands.iter().any(|c| matches!(c, Command::CanvasChange { after, .. }
+            if *after == Bounds::new(100.0, 40.0, 200.0, 10.0))));
     }
 }

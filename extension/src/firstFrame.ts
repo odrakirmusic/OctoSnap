@@ -97,7 +97,11 @@ export function waitForFirstFrame(
         return null;
     }
 
+    // `done` is "released"; `answered` is "one of `ends` has been called". They part only
+    // between the first frame and its later, when everything is released but the answer is
+    // still to come.
     let done = false;
+    let answered = false;
     let timerFired = false;
     // Replaced below, before anything can call them.
     let stopFirstFrame = (): void => {};
@@ -109,11 +113,16 @@ export function waitForFirstFrame(
         stopUnmanaged();
         if (!timerFired) stopTimer();
     };
+    const answer = (how: () => void): void => {
+        if (answered) return;
+        answered = true;
+        how();
+    };
     const end = (how: () => void): void => {
         if (done) return;
         done = true;
         release();
-        how();
+        answer(how);
     };
 
     stopFirstFrame = window.onFirstFrame(() => {
@@ -123,7 +132,10 @@ export function waitForFirstFrame(
         // `first-frame` is emitted while the frame is being painted, and placing restacks:
         // that mid-paint takes the shell down (D36). A later runs outside the paint, and is
         // a frame away, so whether the window is still there is asked again there (D49).
-        window.later(() => (window.alive() ? ends.drawn() : ends.gone()));
+        window.later(() => {
+            if (answered) return;
+            answer(window.alive() ? ends.drawn : ends.gone);
+        });
     });
     // Without this a window closed before it drew would hold the wait, and its caller's
     // answer, until the timer ran out (D49 had the timer at 500 ms, so it did not show).
@@ -132,5 +144,8 @@ export function waitForFirstFrame(
         timerFired = true;
         end(ends.late);
     });
-    return () => end(ends.stopped);
+    // An abandon between the first frame and its later answers `stopped` at once: the
+    // later still runs, since Mutter does not take it back, but it finds the wait answered
+    // and places nothing for an extension that has been turned off.
+    return () => (done ? answer(ends.stopped) : end(ends.stopped));
 }

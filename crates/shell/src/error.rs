@@ -40,6 +40,12 @@ pub enum BridgeError {
     )]
     NotDrawn { path: String },
 
+    /// A capture named a display no monitor has (`spec/10` §3.1's `display`). The app
+    /// resolves a connector to a monitor before it asks the extension, which cannot see
+    /// connectors at all (`docs/spikes/15`), so this is the app's answer, not a reply.
+    #[error("no monitor is named {connector}; `octosnap monitors` lists the ones there are")]
+    NoSuchDisplay { connector: String },
+
     #[error("D-Bus call failed: {0}")]
     Dbus(#[from] glib::Error),
 }

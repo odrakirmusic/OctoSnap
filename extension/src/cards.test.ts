@@ -19,7 +19,15 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { CARD_TITLE_PREFIX, PIN_TITLE_PREFIX, isAlive, isCard, isFloating } from './cards.js';
+import {
+    CARD_TITLE_PREFIX,
+    PIN_TITLE_PREFIX,
+    isAlive,
+    isAppWindow,
+    isCard,
+    isFloating,
+} from './cards.js';
+import { APP_BUS_NAME } from './protocol.js';
 
 type WindowLike = Parameters<typeof isAlive>[0];
 
@@ -82,5 +90,31 @@ describe('the titles a floating window is recognised by', () => {
         const untitled = { get_title: () => null } as unknown as WindowLike;
         expect(isFloating(untitled)).toBe(false);
         expect(isCard(untitled)).toBe(false);
+    });
+});
+
+describe('the windows the Shell\'s window methods will act on', () => {
+    const claiming = (id: string | null) => ({ get_gtk_application_id: () => id });
+
+    it('takes the app\'s own window, native or Flatpak', () => {
+        // Both builds run the application under its bus name.
+        expect(isAppWindow(claiming(APP_BUS_NAME))).toBe(true);
+    });
+
+    it('refuses another application\'s window', () => {
+        // Any session-bus peer could otherwise focus or move Nautilus by its object path.
+        expect(isAppWindow(claiming('org.gnome.Nautilus'))).toBe(false);
+        expect(isAppWindow(claiming(`${APP_BUS_NAME}.Shell`))).toBe(false);
+        expect(isAppWindow(claiming('io.github.odrakirmusic'))).toBe(false);
+    });
+
+    it('refuses a window with no application id, and one that cannot answer', () => {
+        expect(isAppWindow(claiming(null))).toBe(false);
+        const broken = {
+            get_gtk_application_id: (): string | null => {
+                throw new Error('not a GTK window');
+            },
+        };
+        expect(isAppWindow(broken)).toBe(false);
     });
 });

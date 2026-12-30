@@ -372,16 +372,7 @@ impl CaptureArgs {
         } else {
             self.mode
         };
-        if self.timer.is_some() && !matches!(mode, Mode::SelfTimer) {
-            return Err("--timer only applies to --mode self-timer".to_owned());
-        }
-        if let Some(seconds) = self.timer
-            && seconds < 0
-        {
-            return Err("--timer cannot be negative".to_owned());
-        }
-
-        Ok(CaptureRequest::new(mode.into())
+        let request = CaptureRequest::new(mode.into())
             .with_rect(rect)
             .with_display(self.display.clone().unwrap_or_default())
             // `--output` writes the file itself, so the app is asked to keep the capture
@@ -393,7 +384,10 @@ impl CaptureArgs {
             })
             .with_freeze(tristate(self.freeze, self.no_freeze))
             .with_cursor(tristate(self.cursor, self.no_cursor))
-            .with_timer(self.timer))
+            .with_timer(self.timer);
+        // The URL scheme checks the same rule, `CaptureRequest::validate`.
+        request.validate().map_err(|e| format!("--{}: {e}", e.option()))?;
+        Ok(request)
     }
 }
 
@@ -521,8 +515,8 @@ fn main() -> std::process::ExitCode {
             Command::Settings { tab } => {
                 activate(&connection, "open-settings", Some(glib::Variant::from(tab.as_wire())))
             }
-            Command::CopyLast => activate(&connection, "copy-last", None),
-            Command::SaveLast => activate(&connection, "save-last", None),
+            Command::CopyLast => gated(|| activate(&connection, "copy-last", None)),
+            Command::SaveLast => gated(|| activate(&connection, "save-last", None)),
             Command::Pin { path } => with_file(&connection, "pin-file", &path),
             Command::Annotate { path } => with_file(&connection, "annotate-file", &path),
             Command::OpenFromClipboard => {
@@ -676,15 +670,13 @@ fn handle_url(link: &str) -> std::process::ExitCode {
         }
     };
 
+    // One check for every link the setting covers, made before anything is started.
+    if link_is_gated(&command) && !api_enabled() {
+        say_disabled();
+        return std::process::ExitCode::FAILURE;
+    }
+
     let ok = match command {
-        url::Command::Capture(request) if !api_enabled() => {
-            eprintln!(
-                "octosnap: octosnap:// links are disabled. \
-                 Turn them back on in Settings > Advanced."
-            );
-            let _ = request;
-            false
-        }
         url::Command::Capture(request) => {
             activate(&connection, "capture", Some(capture::request_to_variant(&request)))
         }
@@ -695,31 +687,56 @@ fn handle_url(link: &str) -> std::process::ExitCode {
         url::Command::SaveLast => activate(&connection, "save-last", None),
         url::Command::Pin(path) => with_file(&connection, "pin-file", &path),
         url::Command::OpenAnnotate(path) => with_file(&connection, "annotate-file", &path),
-        url::Command::OpenFromClipboard => {
-            gated(|| activate(&connection, "open-from-clipboard", None))
-        }
-        url::Command::DesktopIcons(what) => gated(|| {
+        url::Command::OpenFromClipboard => activate(&connection, "open-from-clipboard", None),
+        url::Command::DesktopIcons(what) => {
             activate(&connection, "desktop-icons", Some(glib::Variant::from(what.as_wire())))
-        }),
+        }
         url::Command::AddQuickAccessOverlay(path) => with_file(&connection, "add-overlay", &path),
         url::Command::OpenHistory => activate(&connection, "open-history", None),
         url::Command::RestoreRecentlyClosed => activate(&connection, "restore-recent", None),
-        url::Command::RecordGif(rect) => gated(|| {
+        url::Command::RecordGif(rect) => {
             // A bare `record-gif` records the whole current monitor, which the extension
             // knows and this process does not, so it is resolved over the bus. An explicit
             // rect skips that round trip.
             let bridge = GnomeExtensionBridge::from_connection(connection.clone());
             glib::MainContext::default().block_on(record_gif(&connection, &bridge, rect))
-        }),
-        url::Command::StopRecording => gated(|| activate(&connection, "stop-recording", None)),
+        }
+        url::Command::StopRecording => activate(&connection, "stop-recording", None),
         url::Command::CaptureText { file, linebreaks } => read_text(&connection, &file, linebreaks),
-        url::Command::ScrollingCapture(request) => gated(|| {
+        url::Command::ScrollingCapture(request) => {
             let bridge = GnomeExtensionBridge::from_connection(connection.clone());
             scrolling_capture(&connection, &bridge, request)
-        }),
+        }
     };
 
     if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE }
+}
+
+/// Whether `spec/08` §9's `api-enabled` turns a link away.
+///
+/// Every link but the two that open a window the user can see, Settings and History, and
+/// the reopening of a card the user closed: Settings is how the switch is turned back on,
+/// and none of the three starts anything or reads a file the link names. A link that
+/// replaces the clipboard or writes a file, as `copy-last` and `save-last` do, is what the
+/// setting is there to stop. A match with no catch-all, so a new link is decided on here.
+fn link_is_gated(command: &url::Command) -> bool {
+    match command {
+        url::Command::OpenSettings(_)
+        | url::Command::OpenHistory
+        | url::Command::RestoreRecentlyClosed => false,
+        url::Command::Capture(_)
+        | url::Command::CopyLast
+        | url::Command::SaveLast
+        | url::Command::Pin(_)
+        | url::Command::OpenAnnotate(_)
+        | url::Command::OpenFromClipboard
+        | url::Command::DesktopIcons(_)
+        | url::Command::AddQuickAccessOverlay(_)
+        | url::Command::RecordGif(_)
+        | url::Command::StopRecording
+        | url::Command::CaptureText { .. }
+        | url::Command::ScrollingCapture(_) => true,
+    }
 }
 
 /// `spec/08` §9's `api-enabled`, checked here as well as in the app.
@@ -749,12 +766,17 @@ fn gated(run: impl FnOnce() -> bool) -> bool {
     if api_enabled() {
         return run();
     }
+    say_disabled();
+    false
+}
+
+/// What a command `api-enabled` turned away says: the setting, and how to change it.
+fn say_disabled() {
     eprintln!(
         "octosnap: the command line and octosnap:// links are disabled. \
          Turn them back on in Settings > Advanced, or with:\n  \
          gsettings set io.github.odrakirmusic.OctoSnap api-enabled true"
     );
-    false
 }
 
 /// Activates an action that takes a file, with the path made absolute here: the app is
@@ -811,6 +833,12 @@ fn read_text(
 /// Fire-and-forget by design: an action activation has no reply, so a failure the app
 /// hits *after* accepting the call cannot be reported here. `spec/10` §8 puts that
 /// reporting in the journal and, for anything the user needs to know, in a notification.
+///
+/// The wait is the bus's own, as [`launch`]'s is and for its reason: this call is often
+/// the one that starts the app, the reply comes only once the app has run the action, and
+/// a cold start takes longer than [`TIMEOUT_MS`]. Two seconds here said "could not reach
+/// OctoSnap" about an app that then came up and did what was asked, and let
+/// [`with_standard_input`] remove its file before the app had opened it.
 fn activate(
     connection: &gio::DBusConnection,
     action: &str,
@@ -837,7 +865,7 @@ fn activate(
         Some(&args),
         None,
         gio::DBusCallFlags::NONE,
-        TIMEOUT_MS,
+        -1,
         gio::Cancellable::NONE,
     ) {
         Ok(_) => true,
@@ -959,6 +987,9 @@ fn scrolling_capture(
     let Some(rect) = request.rect else {
         let mut capture = CaptureRequest::new(CaptureMode::Scrolling);
         capture.start = Some(request.start).filter(|start| *start);
+        // Carried to the selection and back from it: left out here, `?direction=up` with
+        // no rect scrolled the way the setting says.
+        capture.direction = request.direction;
         return match glib::MainContext::default().block_on(bridge.begin_capture(&capture)) {
             Ok(handle) => {
                 eprintln!("octosnap: scrolling capture {handle}");
@@ -1021,7 +1052,9 @@ fn print_ping(connection: &gio::DBusConnection, start: bool) -> bool {
             None,
             Some(reply_type),
             if start { gio::DBusCallFlags::NONE } else { gio::DBusCallFlags::NO_AUTO_START },
-            TIMEOUT_MS,
+            // The bus's own wait when this call may start the app, as [`activate`]'s is
+            // and for its reason; two seconds only where nothing is started.
+            if start { -1 } else { TIMEOUT_MS },
             gio::Cancellable::NONE,
         );
 
@@ -1107,10 +1140,15 @@ async fn record(
     use octosnap_media::recorder::{Options, Recording, Targeting};
     use octosnap_media::text::{badge, size_label};
 
-    if !args.seconds.is_finite() || args.seconds <= 0.0 {
-        eprintln!("octosnap: --seconds must be a positive number");
-        return false;
-    }
+    // `try_from` as well as the two tests: a number past what a `Duration` holds is finite
+    // and positive, and `from_secs_f64` panics on it.
+    let duration = match std::time::Duration::try_from_secs_f64(args.seconds) {
+        Ok(duration) if args.seconds.is_finite() && args.seconds > 0.0 => duration,
+        _ => {
+            eprintln!("octosnap: --seconds must be a positive number of seconds");
+            return false;
+        }
+    };
     let rect = match args.rect.as_deref().map(parse_rect) {
         Some(Ok(rect)) => Some(rect),
         Some(Err(e)) => {
@@ -1190,7 +1228,6 @@ async fn record(
         },
         mark_recording: args.mark_recording,
     };
-    let duration = std::time::Duration::from_secs_f64(args.seconds);
     // The frames are kept in a reel beside the GIF, which is written from them once the
     // recording has stopped (D113).
     let reel = octosnap_media::reel::beside(&output);
@@ -1381,20 +1418,16 @@ fn with_standard_input(connection: &gio::DBusConnection, action: &str) -> bool {
 /// The extension a picture's first bytes call for, among the ones the `.desktop` file
 /// offers to open.
 fn picture_extension(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("png")
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some("jpg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("gif")
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        Some("webp")
-    } else {
-        None
+    // A still is told from its bytes where every other still is (`ImageFormat::sniff`); a
+    // GIF is the one picture the app opens that it does not save a capture as.
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("gif");
     }
+    octosnap_core::ImageFormat::sniff(bytes).map(octosnap_core::ImageFormat::extension)
 }
 
 /// What became of one capture, from the extension's two signals.
+#[derive(Debug, PartialEq)]
 enum Outcome {
     /// `CaptureCompleted`, with the spool file it names.
     Completed(Option<PathBuf>),
@@ -1430,20 +1463,11 @@ async fn capture_to(
         None,
         gio::DBusSignalFlags::NONE,
         move |signal| {
-            let handle = signal.parameters.child_value(0).str().unwrap_or_default().to_owned();
-            let outcome = match signal.signal_name {
-                "CaptureCompleted" => {
-                    let result = glib::VariantDict::new(Some(&signal.parameters.child_value(1)));
-                    let path = result.lookup::<String>("path").ok().flatten().map(PathBuf::from);
-                    Outcome::Completed(path)
-                }
-                "CaptureCancelled" => Outcome::Cancelled(
-                    signal.parameters.child_value(1).str().unwrap_or_default().to_owned(),
-                ),
-                _ => return,
+            let Some(outcome) = capture_outcome(signal.signal_name, signal.parameters) else {
+                return;
             };
             // A closed channel is a process on its way out, with nothing left to tell.
-            let _ = sender.unbounded_send((handle, outcome));
+            let _ = sender.unbounded_send(outcome);
         },
     );
 
@@ -1473,6 +1497,31 @@ async fn capture_to(
     }
     eprintln!("octosnap: lost the session bus before the capture was taken");
     false
+}
+
+/// One of the extension's signals, read as a capture's outcome, or `None` for any other
+/// signal on the interface.
+///
+/// The name is matched and the body's type checked before anything is read from it:
+/// the subscription sees every signal the extension emits there, `PetPacksChanged` has no
+/// arguments at all, and `child_value` past the end aborts the process.
+fn capture_outcome(name: &str, parameters: &glib::Variant) -> Option<(String, Outcome)> {
+    let expected = match name {
+        "CaptureCompleted" => "(sa{sv})",
+        "CaptureCancelled" => "(ss)",
+        _ => return None,
+    };
+    if parameters.type_().as_str() != expected {
+        return None;
+    }
+    let handle = parameters.child_value(0).str().unwrap_or_default().to_owned();
+    let outcome = if name == "CaptureCompleted" {
+        let result = glib::VariantDict::new(Some(&parameters.child_value(1)));
+        Outcome::Completed(result.lookup::<String>("path").ok().flatten().map(PathBuf::from))
+    } else {
+        Outcome::Cancelled(parameters.child_value(1).str().unwrap_or_default().to_owned())
+    };
+    Some((handle, outcome))
 }
 
 /// `spec/10` §3.1's reasons, as a sentence.
@@ -1526,7 +1575,9 @@ fn app_capture(
             Some(&parameters),
             Some(reply_type),
             gio::DBusCallFlags::NONE,
-            TIMEOUT_MS,
+            // The bus's own wait, as [`activate`]'s: this call is often the one that
+            // starts the app, and a cold start takes longer than [`TIMEOUT_MS`].
+            -1,
             gio::Cancellable::NONE,
         ) {
             Ok(reply) => return Ok(reply.child_value(0).str().unwrap_or_default().to_owned()),
@@ -1559,6 +1610,42 @@ fn app_capture(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_enabled_turns_away_every_link_but_settings_history_and_restore() {
+        let gated = |link: &str| link_is_gated(&url::parse(link).expect(link));
+        for link in [
+            "octosnap://all-in-one",
+            "octosnap://capture-area",
+            "octosnap://capture-window",
+            "octosnap://capture-fullscreen",
+            "octosnap://capture-previous-area",
+            "octosnap://self-timer",
+            "octosnap://copy-last",
+            "octosnap://save-last",
+            "octosnap://pin?filepath=/tmp/a.png",
+            "octosnap://open-annotate?filepath=/tmp/a.png",
+            "octosnap://add-quick-access-overlay?filepath=/tmp/a.png",
+            "octosnap://open-from-clipboard",
+            "octosnap://toggle-desktop-icons",
+            "octosnap://hide-desktop-icons",
+            "octosnap://show-desktop-icons",
+            "octosnap://record-gif",
+            "octosnap://stop-recording",
+            "octosnap://capture-text",
+            "octosnap://capture-text?filepath=/tmp/a.png",
+            "octosnap://scrolling-capture",
+        ] {
+            assert!(gated(link), "{link}");
+        }
+        for link in [
+            "octosnap://open-settings",
+            "octosnap://open-history",
+            "octosnap://restore-recently-closed",
+        ] {
+            assert!(!gated(link), "{link}");
+        }
+    }
 
     #[test]
     fn a_picture_or_a_project_is_a_file_argument_and_a_subcommand_is_not() {
@@ -1596,6 +1683,40 @@ mod tests {
         assert_eq!(picture_extension(b"RIFF\x10\0\0\0WAVEfmt "), None);
         assert_eq!(picture_extension(b"%PDF-1.7"), None);
         assert_eq!(picture_extension(b""), None);
+    }
+
+    /// Every signal on the interface reaches the capture's callback, the extension's
+    /// argument-less `PetPacksChanged` among them.
+    #[test]
+    fn only_the_two_capture_signals_are_read() {
+        assert_eq!(
+            capture_outcome(
+                "PetPacksChanged",
+                &glib::Variant::tuple_from_iter(Vec::<glib::Variant>::new())
+            ),
+            None
+        );
+        assert_eq!(
+            capture_outcome(
+                "CaptureCompleted",
+                &glib::Variant::tuple_from_iter(Vec::<glib::Variant>::new())
+            ),
+            None
+        );
+        assert_eq!(capture_outcome("CaptureCancelled", &("h1",).to_variant()), None);
+
+        let cancelled = ("h1", "user").to_variant();
+        assert_eq!(
+            capture_outcome("CaptureCancelled", &cancelled),
+            Some(("h1".to_owned(), Outcome::Cancelled("user".to_owned())))
+        );
+        let result = glib::VariantDict::new(None);
+        result.insert("path", "/tmp/spool.png");
+        let completed = glib::Variant::tuple_from_iter(["h2".to_variant(), result.end()]);
+        assert_eq!(
+            capture_outcome("CaptureCompleted", &completed),
+            Some(("h2".to_owned(), Outcome::Completed(Some(PathBuf::from("/tmp/spool.png")))))
+        );
     }
 
     #[test]

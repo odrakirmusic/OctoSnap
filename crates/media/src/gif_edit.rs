@@ -151,9 +151,19 @@ fn delay_ms(centiseconds: u16) -> u64 {
 }
 
 fn open_decoder(path: &Path) -> Result<gif::Decoder<BufReader<File>>, GifEditError> {
+    open_decoder_with(path, false)
+}
+
+/// `timing_only` skips the LZW decoding of every frame's data, for a reader that wants
+/// each frame's header and never its pixels.
+fn open_decoder_with(
+    path: &Path,
+    timing_only: bool,
+) -> Result<gif::Decoder<BufReader<File>>, GifEditError> {
     let file = File::open(path)
         .map_err(|source| GifEditError::Open { path: path.to_path_buf(), source })?;
     let mut options = gif::DecodeOptions::new();
+    options.skip_frame_decoding(timing_only);
     // RGBA out, so a transparent index is an alpha of zero and the compositor never has
     // to look a palette up.
     options.set_color_output(gif::ColorOutput::RGBA);
@@ -171,13 +181,15 @@ pub fn scan(path: &Path) -> Result<Timeline, GifEditError> {
     if reel::is_reel(path) {
         return Ok(Reel::open(path)?.timeline().clone());
     }
-    let mut decoder = open_decoder(path)?;
+    // The delays are in each frame's header, so the image data is passed over undecoded:
+    // a long recording opens in the time it takes to read the file, not to decode it.
+    let mut decoder = open_decoder_with(path, true)?;
     let width = u32::from(decoder.width());
     let height = u32::from(decoder.height());
     let mut frames = Vec::new();
     let mut start_ms = 0;
     loop {
-        let frame = match decoder.read_next_frame() {
+        let frame = match decoder.next_frame_info() {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(source) => return Err(GifEditError::Decode { path: path.to_path_buf(), source }),
@@ -621,8 +633,32 @@ pub fn trim_reporting(
     // The bar can draw a fraction from here: the plan is what gifski will be asked for.
     progress.expect(planned.len());
     let encoder = Encoder::start_with(options.quality, nominal, out, rx, progress.clone())?;
+    // The sender is moved into `feed` and gone by the time it returns, error or not. The
+    // encoder's drop joins a collector that ends only once the sender is gone, so a frame
+    // that could not be read, returned from here with the sender still alive, would leave
+    // that join waiting for ever.
+    if let Err(e) = feed(&mut frames, &planned, shift, options.scale_percent, tx) {
+        // A GIF cut short is not the range asked for: gifski is stopped and the file goes.
+        encoder.abort();
+        return Err(e);
+    }
+    let mut written = encoder.finish()?;
+    // The encoder guesses the last frame from `fps`; the plan knows it exactly.
+    written.duration = Duration::from_millis(length);
+    Ok(written)
+}
+
+/// Reads each planned frame and sends it to the encoder, scaled. Takes the sender by value
+/// so that it is closed whichever way this returns.
+fn feed(
+    frames: &mut Frames,
+    planned: &[Planned],
+    shift: f64,
+    scale_percent: Option<u8>,
+    tx: mpsc::SyncSender<Frame>,
+) -> Result<(), GifEditError> {
     let (width, height) = (frames.width() as usize, frames.height() as usize);
-    let size = scaled_size(width, height, options.scale_percent);
+    let size = scaled_size(width, height, scale_percent);
     for (index, step) in planned.iter().enumerate() {
         if frames.seek(step.source)?.is_none() {
             break;
@@ -637,16 +673,12 @@ pub fn trim_reporting(
             pts: shift + step.start_ms as f64 / 1000.0,
             image: ImgVec::new(pixels, size.0, size.1),
         };
-        // The encoder gone means it failed; `finish` below reports why.
+        // The encoder gone means it failed; `finish` reports why.
         if tx.send(frame).is_err() {
             break;
         }
     }
-    drop(tx);
-    let mut written = encoder.finish()?;
-    // The encoder guesses the last frame from `fps`; the plan knows it exactly.
-    written.duration = Duration::from_millis(length);
-    Ok(written)
+    Ok(())
 }
 
 /// The output's size for a scale percentage, never below one pixel and never above the
@@ -893,6 +925,44 @@ mod tests {
         assert_eq!(timeline.frame_at_ms(10_000), 5);
     }
 
+    /// The timing `scan` reads without decoding is the timing a full decode reads.
+    #[test]
+    fn scan_reads_the_delays_a_full_decode_reads() {
+        let path = scratch("delays.gif");
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            let palette = [0, 0, 0, 255, 255, 255];
+            let mut encoder = gif::Encoder::new(&mut file, 8, 6, &palette).unwrap();
+            for (index, delay) in [0u16, 3, 7, 20, 0, 1].into_iter().enumerate() {
+                let (width, height) = if index % 2 == 0 { (8, 6) } else { (3, 2) };
+                let frame = gif::Frame {
+                    delay,
+                    width,
+                    height,
+                    buffer: std::borrow::Cow::Owned(
+                        (0..usize::from(width) * usize::from(height))
+                            .map(|i| ((i + index) % 2) as u8)
+                            .collect(),
+                    ),
+                    ..gif::Frame::default()
+                };
+                encoder.write_frame(&frame).unwrap();
+            }
+        }
+        let mut decoder = open_decoder(&path).unwrap();
+        let mut decoded = Vec::new();
+        while let Some(frame) = decoder.read_next_frame().unwrap() {
+            decoded.push(delay_ms(frame.delay));
+        }
+        let timeline = scan(&path).unwrap();
+        assert_eq!((timeline.width, timeline.height), (8, 6));
+        let scanned: Vec<u64> = timeline.frames.iter().map(|f| f.delay_ms).collect();
+        assert_eq!(scanned, decoded);
+        assert_eq!(scanned, [100, 30, 70, 200, 100, 10]);
+        assert_eq!(timeline.duration_ms(), 510);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn frames_compose_each_frame_over_the_last() {
         let path = scratch("frames.gif");
@@ -1034,6 +1104,52 @@ mod tests {
         let options = TrimOptions { fps: Some(10), ..TrimOptions::default() };
         let halved = trim(&dir, 0..10, options, &out).unwrap();
         assert_eq!((scan(&out).unwrap().len(), halved.duration), (5, Duration::from_millis(500)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A reel frame that cannot be read part way through a trim -- a crash or a full disk
+    /// left it short -- is an error the caller hears about, not a wait that never ends,
+    /// and the GIF it was making is not left behind.
+    #[test]
+    fn a_trim_whose_source_fails_part_way_is_an_error_not_a_hang() {
+        let dir = scratch("broken").with_extension(reel::EXTENSION);
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, rx) = mpsc::sync_channel::<Frame>(4);
+        let recorded = reel::Recorded {
+            width: W as u32,
+            height: H as u32,
+            fps: 20,
+            gif: TrimOptions::default(),
+            end_ms: None,
+        };
+        let writer = reel::Writer::start(&dir, recorded, rx).unwrap();
+        for index in 0..10 {
+            let pixels = vec![RGBA8::new(shade(index), 0, 255 - shade(index), 255); W * H];
+            let image = ImgVec::new(pixels, W, H);
+            tx.send(Frame { index, pts: index as f64 / 20.0, image }).unwrap();
+        }
+        drop(tx);
+        writer.finish().unwrap();
+        let mut pngs: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "png"))
+            .collect();
+        pngs.sort();
+        let bytes = std::fs::read(&pngs[5]).unwrap();
+        std::fs::write(&pngs[5], &bytes[..bytes.len() / 2]).unwrap();
+
+        let out = scratch("from-a-broken-reel.gif");
+        let (done, said) = mpsc::channel();
+        let (from, to) = (dir.clone(), out.clone());
+        std::thread::spawn(move || {
+            let _ = done.send(trim(&from, 0..10, TrimOptions::default(), &to));
+        });
+        let result = said
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the trim returned instead of waiting for ever");
+        assert!(result.is_err(), "a frame that cannot be read fails the trim");
+        assert!(!out.exists(), "and the GIF cut short is removed");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

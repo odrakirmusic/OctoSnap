@@ -5,6 +5,7 @@ import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import { activateApp, stopRecording } from './app.js';
 import { ShellService } from './dbus.js';
+import { OverlayGate } from './gate.js';
 import { DesktopIcons } from './desktop.js';
 import { type CaptureModeName, type CaptureOptions, runCapture } from './flow.js';
 import { Handoff } from './handoff.js';
@@ -112,12 +113,32 @@ export default class OctoSnapExtension extends Extension {
     #packs: PetPacks | null = null;
     /** The wait for the packs' first reading, before the pets come out anyway. */
     #packsWait = 0;
-    /** One capture at a time, for the same reason `ShellService` enforces it. */
-    #busy = false;
+    /** One overlay at a time: the gate `ShellService` asks too (`gate.ts`). */
+    #gate = new OverlayGate();
     /** `changed::debug-log` on the settings, which `disable` disconnects. */
     #debugLogChanged = 0;
 
+    /**
+     * GNOME Shell marks an extension whose `enable` throws as failed and never calls its
+     * `disable`, so whatever the steps before the throw connected or added would stay in the
+     * shell until logout. `disable` takes back a half-enabled extension as well as a whole
+     * one: every field it reads is null until its step has run.
+     */
     override enable(): void {
+        try {
+            this.#enable();
+        } catch (e) {
+            error('could not enable; taking back what was set up', e);
+            try {
+                this.disable();
+            } catch (undo) {
+                error('could not take everything back', undo);
+            }
+            throw e;
+        }
+    }
+
+    #enable(): void {
         const settings = new Settings(this.getSettings());
         this.#settings = settings;
         // First of all, so that enable's own lines follow it too.
@@ -141,8 +162,9 @@ export default class OctoSnapExtension extends Extension {
             toggleDesktopIcons: () => desktopIcons.apply('toggle'),
             desktopIcons: () => ({ available: desktopIcons.available(), hidden: desktopIcons.hidden }),
         });
-        indicator.enable();
+        // Held before `enable`, which adds the button, so a throw in it is still undone.
         this.#indicator = indicator;
+        indicator.enable();
 
         // The recording coordinator: the red frame, the panel timer, the hidden icons and
         // the crash watchdog. The service hands it the app's `SetRecordingState` and
@@ -155,7 +177,17 @@ export default class OctoSnapExtension extends Extension {
         const packs = new PetPacks();
         this.#packs = packs;
 
-        this.#service = new ShellService(settings, desktopIcons, recording, indicator, packs);
+        // A gate of this enabling's own: a capture still finishing from the last one gives
+        // back the gate it took, not this one.
+        this.#gate = new OverlayGate();
+        this.#service = new ShellService(
+            settings,
+            desktopIcons,
+            recording,
+            indicator,
+            packs,
+            this.#gate,
+        );
         this.#service.export();
 
         this.#keybindings = new Keybindings(settings.raw);
@@ -263,7 +295,6 @@ export default class OctoSnapExtension extends Extension {
         if (this.#debugLogChanged !== 0) this.#settings?.raw.disconnect(this.#debugLogChanged);
         this.#debugLogChanged = 0;
         this.#settings = null;
-        this.#busy = false;
 
         info('disabled');
         // Nothing of the extension's stays in module scope once it is off (D135).
@@ -274,20 +305,20 @@ export default class OctoSnapExtension extends Extension {
     /**
      * Starts a capture from a hotkey or the panel menu.
      *
-     * The `busy` guard is here as well as in `ShellService` because these two entry
-     * points do not go through each other: a hotkey pressed while the overlay is up would
-     * otherwise open a second overlay, and the second one's modal grab would fight the
+     * Behind the gate `ShellService` asks too, because these two ways in do not go through
+     * each other: a hotkey pressed while an overlay is up, whichever of them opened it,
+     * would otherwise open a second one, and the second one's modal grab would fight the
      * first for input with no way back for the user.
      */
     async #capture(mode: CaptureModeName, options: CaptureOptions): Promise<void> {
         const settings = this.#settings;
         if (settings === null) return;
-        if (this.#busy) {
+        const release = this.#gate.take();
+        if (release === null) {
             info(`ignoring ${mode}: a capture is already in progress`);
             return;
         }
 
-        this.#busy = true;
         const started = GLib.get_monotonic_time();
         // Filled if the All-In-One toolbar ends on Record or Scroll (`handoff.ts`).
         const handoff = new Handoff();
@@ -299,13 +330,13 @@ export default class OctoSnapExtension extends Extension {
                 onRecord: handoff.onRecord,
                 onScrolling: handoff.onScrolling,
             });
-            // Under the same `#busy`, so no second overlay can open between the two.
+            // With the gate still held, so no second overlay can open between the two.
             await handoff.run(settings, this.#desktopIcons, this.#recording);
         } catch (e) {
             error(`${mode} capture failed`, e);
             tellPets({ kind: 'failed' });
         } finally {
-            this.#busy = false;
+            release();
             // `spec/10` §7 caps a single extension callback at 2 ms. The await above is
             // not a callback -- it spans the user's whole selection -- so what is logged
             // here is the round trip, and the per-phase timings the flow itself reports
@@ -318,7 +349,7 @@ export default class OctoSnapExtension extends Extension {
     /**
      * Starts a GIF recording from a hotkey or the panel menu (`spec/06` §3).
      *
-     * Two guards, for two different clashes. `#busy` is the same one `#capture` uses: the
+     * Two guards, for two different clashes. The gate is the same one `#capture` takes: the
      * record overlay takes a modal grab, so a capture or a second record overlay opening
      * over it would fight for input. `isActive()` is the recorder's own: once a recording
      * is running, a second `record-gif` must not start a rival selection -- Stop first.
@@ -331,25 +362,25 @@ export default class OctoSnapExtension extends Extension {
             info('ignoring record: a recording is already in progress');
             return;
         }
-        if (this.#busy) {
+        const release = this.#gate.take();
+        if (release === null) {
             info('ignoring record: the overlay is already open');
             return;
         }
 
-        this.#busy = true;
         try {
             await runRecording(settings, desktopIcons, options);
         } catch (e) {
             error('recording failed to start', e);
         } finally {
-            this.#busy = false;
+            release();
         }
     }
 
     /**
      * Starts a scrolling capture from a hotkey or the panel menu (`spec/07` §1.1).
      *
-     * Guarded by `#busy` like the others, so a second shortcut cannot open a rival
+     * Behind the gate like the others, so a second shortcut cannot open a rival
      * overlay. Nothing guards against a *second scrolling capture*, because the app's own
      * `Scroller` refuses one -- the same division as recording, where the coordinator owns
      * the state and the extension owns the overlay.
@@ -357,7 +388,7 @@ export default class OctoSnapExtension extends Extension {
     async #scrolling(options: ScrollCaptureOptions): Promise<void> {
         const settings = this.#settings;
         if (settings === null) return;
-        if (this.#busy) {
+        if (this.#gate.held) {
             info('ignoring scrolling capture: the overlay is already open');
             return;
         }
@@ -370,13 +401,14 @@ export default class OctoSnapExtension extends Extension {
             return;
         }
 
-        this.#busy = true;
+        const release = this.#gate.take();
+        if (release === null) return;
         try {
             await runScrollingCapture(settings, options);
         } catch (e) {
             error('scrolling capture failed to start', e);
         } finally {
-            this.#busy = false;
+            release();
         }
     }
 }

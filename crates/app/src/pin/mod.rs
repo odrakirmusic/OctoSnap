@@ -170,6 +170,13 @@ impl<B: ShellBridge + 'static> Pins<B> {
         true
     }
 
+    /// Whether any pin shows one of `sources`: what [`Self::refresh`] would match, asked
+    /// before the editor renders anything for it.
+    #[must_use]
+    pub fn shows(&self, sources: &[std::path::PathBuf]) -> bool {
+        self.pins.borrow().values().any(|entry| sources.contains(&entry.pin.capture().path))
+    }
+
     /// `spec/05` §4.11: "A pinned window showing this image updates after crop."
     ///
     /// Answers how many pins took it. The identity is the *source* capture's path,

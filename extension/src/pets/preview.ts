@@ -27,6 +27,12 @@ export interface Preview {
     loop: [number, number, number][];
 }
 
+/** The longest a trick may play in a preview; `readPack` refuses an act that could play longer. */
+export const PLAYED_LIMIT_MS = 60_000;
+
+/** The clock a preview plays a trick on, in milliseconds a tick. */
+export const PLAYED_TICK_MS = 16;
+
 /** A trick played to the end on a 16 ms clock, as poses held for so long at so high. */
 export function played(spec: PetSpec, name: string, seed: number): PreviewStep[] {
     const factory = spec.acts?.[name] ?? ACTS[name];
@@ -43,8 +49,8 @@ export function played(spec: PetSpec, name: string, seed: number): PreviewStep[]
     };
     const runner = new Runner(factory(ctx), 0);
     const steps: PreviewStep[] = [];
-    for (let now = 0; !runner.done; now += 16) {
-        if (now > 60_000) throw new Error(`${spec.kind} ${name} did not finish`);
+    for (let now = 0; !runner.done; now += PLAYED_TICK_MS) {
+        if (now > PLAYED_LIMIT_MS) throw new Error(`${spec.kind} ${name} did not finish`);
         runner.update(now);
         runner.takeDx();
         runner.takeFx();

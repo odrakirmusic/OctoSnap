@@ -97,10 +97,16 @@ pub fn characters(yml: &str, classes: usize) -> Vec<String> {
         let Some(item) = line.strip_prefix("  - ") else { break };
         out.push(unquote(item));
     }
+    // Zero is a model whose output does not say its width (a dynamic dimension), not one
+    // with no classes: the dictionary is then taken as it stands, rather than cut down to
+    // the blank and every line read as nothing.
+    if classes == 0 {
+        return out;
+    }
     while out.len() < classes {
         out.push(" ".to_string());
     }
-    out.truncate(classes.max(1));
+    out.truncate(classes);
     out
 }
 
@@ -140,6 +146,13 @@ mod tests {
         assert_eq!(characters(YML, 6).last().map(String::as_str), Some(" "));
         // And one that was not gets no space bolted on.
         assert_eq!(characters(YML, 5).len(), 5);
+    }
+
+    /// `classes` is 0 when the model's output width is dynamic, which says nothing about
+    /// the alphabet.
+    #[test]
+    fn a_model_that_does_not_say_its_width_keeps_the_whole_dictionary() {
+        assert_eq!(characters(YML, 0), vec!["", "0", "a", "'", "\u{2660}"]);
     }
 
     #[test]

@@ -115,8 +115,21 @@ export class PetMenu {
         });
         this.#backdrop.connect('key-press-event', (_actor, event: Clutter.Event) => this.#key(event));
 
-        if (options.placement === 'around') this.#buildRing();
-        else this.#buildPill(options.placement);
+        // A menu that cannot be built is never handed to the crew, so nothing would close
+        // it: its full-stage backdrop goes now, or it would take every press until the pets
+        // are turned off. `closed` is not called, as the pet was never held for it.
+        try {
+            if (options.placement === 'around') this.#buildRing();
+            else this.#buildPill(options.placement);
+        } catch (e) {
+            this.#closed = true;
+            this.#backdrop?.destroy();
+            this.#backdrop = null;
+            this.#buttons = [];
+            this.#pieces = [];
+            this.#caption = null;
+            throw e;
+        }
 
         try {
             this.#grab = Main.pushModal(this.#backdrop, { actionMode: Shell.ActionMode.POPUP });

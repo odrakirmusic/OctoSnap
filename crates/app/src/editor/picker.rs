@@ -338,6 +338,9 @@ pub struct Picker {
     fields: [gtk::SpinButton; 4],
     saved: gtk::Box,
     color: Cell<Rgba>,
+    /// Whether this is §2's one row with opacity, which decides what a colour chosen
+    /// whole does with the alpha: see [`chosen_alpha`].
+    with_alpha: bool,
     /// The hue the user chose, kept because a grey cannot answer for it.
     hue: Cell<f64>,
     /// Guards the fields against each other: every one of them writes the colour, and
@@ -345,11 +348,34 @@ pub struct Picker {
     syncing: Cell<bool>,
     on_change: ColorSink,
     on_pick: Ping,
+    on_none: Ping,
 }
 
 impl Picker {
     /// Builds the popover. `with_alpha` follows §2's one row that has opacity.
     pub fn new(color: Rgba, with_alpha: bool, saved_colors: Vec<String>) -> Rc<Self> {
+        Self::build(color, with_alpha, saved_colors, None)
+    }
+
+    /// The same popover with a "none" chip first, named `none` -- a label's background,
+    /// where having no colour at all is a choice. Its own constructor rather than a flag on
+    /// [`Picker::new`], because every other colour in the editor has to be some colour:
+    /// a pen, a fill, a crop's expanded canvas.
+    pub fn with_none(
+        color: Rgba,
+        with_alpha: bool,
+        saved_colors: Vec<String>,
+        none: &str,
+    ) -> Rc<Self> {
+        Self::build(color, with_alpha, saved_colors, Some(none))
+    }
+
+    fn build(
+        color: Rgba,
+        with_alpha: bool,
+        saved_colors: Vec<String>,
+        none: Option<&str>,
+    ) -> Rc<Self> {
         let (hue, _, _) = color.to_hsv();
         let picker = Rc::new(Self {
             popover: gtk::Popover::new(),
@@ -369,14 +395,16 @@ impl Picker {
             ],
             saved: gtk::Box::new(gtk::Orientation::Vertical, 4),
             color: Cell::new(color),
+            with_alpha,
             hue: Cell::new(hue),
             syncing: Cell::new(false),
             on_change: RefCell::new(None),
             on_pick: RefCell::new(None),
+            on_none: RefCell::new(None),
         });
 
-        picker.stack.add_named(&picker.build_compact(with_alpha), Some("compact"));
-        picker.stack.add_named(&picker.build_expanded(with_alpha), Some("expanded"));
+        picker.stack.add_named(&picker.build_compact(none), Some("compact"));
+        picker.stack.add_named(&picker.build_expanded(none), Some("expanded"));
         // The stack takes the visible page's size, not the largest page's. Homogeneous is
         // the default and it made the compact palette as wide as the expanded picker --
         // a column of 20 px swatches in a 270 px popover, with nothing wrong in the
@@ -406,12 +434,13 @@ impl Picker {
         *self.on_pick.borrow_mut() = Some(Box::new(f));
     }
 
-    #[must_use]
-    pub fn color(&self) -> Rgba {
-        self.color.get()
+    /// Called when the "none" chip of [`Picker::with_none`] is pressed.
+    pub fn connect_none(&self, f: impl Fn() + 'static) {
+        *self.on_none.borrow_mut() = Some(Box::new(f));
     }
 
-    /// Sets the colour from outside -- the pipette, or a palette click.
+    /// Sets the colour from outside, alpha and all. A colour chosen whole goes through
+    /// [`Picker::choose`] instead, which decides the alpha.
     pub fn set_color(&self, color: Rgba) {
         // The hue is only re-read when the colour comes from elsewhere, and even then only
         // if it has one: sampling a grey off the screenshot must not reset the square.
@@ -422,6 +451,13 @@ impl Picker {
         self.color.set(color);
         self.sync();
         self.notify();
+    }
+
+    /// Sets a colour chosen whole -- a palette chip, a My Colors slot, a hex code, the
+    /// pipette -- with the alpha [`chosen_alpha`] gives it.
+    pub fn choose(&self, color: Rgba) {
+        let alpha = chosen_alpha(self.color.get().a, self.with_alpha);
+        self.set_color(Rgba { a: alpha, ..color });
     }
 
     fn notify(&self) {
@@ -463,12 +499,15 @@ impl Picker {
 impl Picker {
     /// §2's compact stage: "a single vertical column of ten swatches … Below a hairline
     /// sits a rainbow-wheel button that expands to the full picker."
-    fn build_compact(self: &Rc<Self>, with_alpha: bool) -> gtk::Widget {
+    fn build_compact(self: &Rc<Self>, none: Option<&str>) -> gtk::Widget {
         let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
         pad(&column);
+        if let Some(name) = none {
+            column.append(&self.none_button(name));
+        }
         for (name, hex) in PALETTE {
             let Some(color) = Rgba::from_hex(hex) else { continue };
-            column.append(&self.swatch_button(color, name, with_alpha));
+            column.append(&self.swatch_button(color, name));
         }
         column.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
@@ -494,7 +533,7 @@ impl Picker {
     }
 
     /// One palette chip, ringed when it is the current colour.
-    fn swatch_button(self: &Rc<Self>, color: Rgba, name: &str, with_alpha: bool) -> gtk::Widget {
+    fn swatch_button(self: &Rc<Self>, color: Rgba, name: &str) -> gtk::Widget {
         let chip = Preview::new(Kind::Color(color));
         chip.set_active(same_hue(color, self.color.get()));
         let button =
@@ -502,10 +541,27 @@ impl Picker {
         let picker = Rc::downgrade(self);
         button.connect_clicked(move |_| {
             let Some(picker) = picker.upgrade() else { return };
-            // §4.4: "palette colours default to 100 %". The one row with an opacity slider
-            // keeps whatever the user set there.
-            let alpha = if with_alpha { picker.color.get().a } else { 1.0 };
-            picker.set_color(Rgba { a: alpha, ..color });
+            picker.choose(color);
+            picker.popover.popdown();
+        });
+        button.upcast()
+    }
+
+    /// The "none" chip: a fully transparent colour, which [`Preview`] draws as the
+    /// checkerboard everyone reads as "nothing here". The change first and the popdown
+    /// second, as a palette chip does, so the popover's `closed` ends the live change and
+    /// the whole of it is one undo step.
+    fn none_button(self: &Rc<Self>, name: &str) -> gtk::Widget {
+        let chip = Preview::new(Kind::Color(Rgba::new(0.0, 0.0, 0.0, 0.0)));
+        let button =
+            gtk::Button::builder().child(&chip).tooltip_text(name).has_frame(false).build();
+        button.update_property(&[gtk::accessible::Property::Label(name)]);
+        let picker = Rc::downgrade(self);
+        button.connect_clicked(move |_| {
+            let Some(picker) = picker.upgrade() else { return };
+            if let Some(f) = picker.on_none.borrow().as_ref() {
+                f();
+            }
             picker.popover.popdown();
         });
         button.upcast()
@@ -514,7 +570,8 @@ impl Picker {
     /// §2's expanded stage, in the order §2 lists it: the ten presets, the ten My Colors
     /// slots, then the square, the two sliders, the round preview, Hex, the eyedropper,
     /// R G B Alpha, and Add to My Colors.
-    fn build_expanded(self: &Rc<Self>, with_alpha: bool) -> gtk::Widget {
+    fn build_expanded(self: &Rc<Self>, none: Option<&str>) -> gtk::Widget {
+        let with_alpha = self.with_alpha;
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         pad(&root);
 
@@ -536,6 +593,14 @@ impl Picker {
         let title = gtk::Label::new(Some("Custom colour"));
         title.add_css_class("heading");
         header.append(&title);
+        // At the end of the header, not above the presets: there it would push the two
+        // columns of ten out of line with each other.
+        if let Some(name) = none {
+            let chip = self.none_button(name);
+            chip.set_hexpand(true);
+            chip.set_halign(gtk::Align::End);
+            header.append(&chip);
+        }
         root.append(&header);
 
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -544,7 +609,7 @@ impl Picker {
         let presets = gtk::Box::new(gtk::Orientation::Vertical, 4);
         for (name, hex) in PALETTE {
             let Some(color) = Rgba::from_hex(hex) else { continue };
-            presets.append(&self.swatch_button(color, name, with_alpha));
+            presets.append(&self.swatch_button(color, name));
         }
         body.append(&presets);
         body.append(&self.saved);
@@ -599,7 +664,7 @@ impl Picker {
                 let Some(picker) = picker.upgrade() else { return };
                 let text = entry.text();
                 match Rgba::from_hex(text.trim()) {
-                    Some(color) => picker.set_color(Rgba { a: picker.color.get().a, ..color }),
+                    Some(color) => picker.choose(color),
                     // Put the real value back rather than leaving nonsense in the field.
                     None => picker.sync(),
                 }
@@ -725,7 +790,7 @@ impl Picker {
         for slot in 0..MY_COLORS {
             let color = colors.get(slot).and_then(|hex| Rgba::from_hex(hex));
             match color {
-                Some(color) => self.saved.append(&self.swatch_button(color, "Saved colour", true)),
+                Some(color) => self.saved.append(&self.swatch_button(color, "Saved colour")),
                 None => {
                     let empty = Preview::new(Kind::Empty);
                     let button = gtk::Button::builder()
@@ -764,7 +829,35 @@ fn pad(widget: &impl IsA<gtk::Widget>) {
     widget.set_margin_end(8);
 }
 
+/// The alpha a colour chosen whole is given: a chip, a slot, a hex code, a sample.
+///
+/// §4.4: "palette colours default to 100 %", and so does every row without an opacity
+/// slider. The one row with a slider keeps what the user set there -- unless that is 0 %,
+/// where keeping it made every colour chosen afterwards invisible, and the picker looked
+/// stuck on transparent. Zero is read as the Alpha field shows it, rounded to a whole
+/// percent, so a value the field calls 0 is not kept either.
+fn chosen_alpha(current: f64, with_alpha: bool) -> f64 {
+    if !with_alpha || current < 0.005 { 1.0 } else { current }
+}
+
 /// Whether two colours are the same swatch, ignoring opacity.
 fn same_hue(a: Rgba, b: Rgba) -> bool {
     (a.r - b.r).abs() < 1e-6 && (a.g - b.g).abs() < 1e-6 && (a.b - b.b).abs() < 1e-6
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chosen_alpha;
+
+    #[test]
+    fn a_colour_chosen_at_zero_opacity_is_shown() {
+        assert!((chosen_alpha(0.0, true) - 1.0).abs() < f64::EPSILON);
+        assert!((chosen_alpha(0.004, true) - 1.0).abs() < f64::EPSILON, "the field shows 0");
+        assert!((chosen_alpha(0.005, true) - 0.005).abs() < f64::EPSILON, "the field shows 1");
+        assert!((chosen_alpha(0.3, true) - 0.3).abs() < f64::EPSILON);
+        assert!((chosen_alpha(1.0, true) - 1.0).abs() < f64::EPSILON);
+        // A row without opacity is always opaque.
+        assert!((chosen_alpha(0.3, false) - 1.0).abs() < f64::EPSILON);
+        assert!((chosen_alpha(0.0, false) - 1.0).abs() < f64::EPSILON);
+    }
 }

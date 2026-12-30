@@ -103,6 +103,8 @@ pub struct Pin {
     /// client can have it (`core::pin::zoomed_size`).
     base_size: Cell<Size>,
     zoom: Cell<f64>,
+    /// Shift+scroll not yet spent on a whole notch (`core::pin::whole_notches`).
+    zoom_pending: Cell<f64>,
     /// `spec/07` §3.1's "small Drag me grip on hover" (`PIN-05`), the image's sibling like
     /// the chrome so lock mode can switch it off without touching the unlock control.
     grip: gtk::Widget,
@@ -128,12 +130,15 @@ impl Pin {
         host: &Rc<dyn PinHost>,
     ) -> Option<Rc<Self>> {
         let work = work_area(capture.rect);
-        let opening = pin::opening_rect(capture.rect, work);
-        if opening.width <= 0 || opening.height <= 0 {
+        let Some(opening) = pin::opening_rect(capture.rect, work) else {
             warn!(id, "a capture with no area cannot be pinned");
             return None;
-        }
+        };
         let size = Size::new(opening.width, opening.height);
+        // The capture's own size, not the window's: a capture the work area cannot hold
+        // opens fitted, and "Actual size" and the double-click have to know it was shrunk.
+        let base = Size::new(capture.rect.width, capture.rect.height);
+        let zoom = pin::fit_zoom(base, work);
 
         let window = gtk::ApplicationWindow::builder()
             .application(app)
@@ -235,8 +240,9 @@ impl Pin {
             hovered: Cell::new(false),
             opacity: Cell::new(1.0),
             look,
-            base_size: Cell::new(size),
-            zoom: Cell::new(1.0),
+            base_size: Cell::new(base),
+            zoom: Cell::new(zoom),
+            zoom_pending: Cell::new(0.0),
             grip: grip.upcast(),
             host: Rc::downgrade(host),
         });
@@ -302,10 +308,13 @@ impl Pin {
         let base = Size::new(capture.rect.width, capture.rect.height);
         *self.capture.borrow_mut() = capture;
         // A new picture is shown at 1:1, whatever zoom the old one had: its size is a
-        // property of the picture, and this is a different picture.
+        // property of the picture, and this is a different picture. Fitted instead when
+        // the work area cannot hold it at 1:1, as a new pin would be.
+        let at = self.current.get();
+        let zoom = pin::fit_zoom(base, work_area(Rect::new(at.x, at.y, base.width, base.height)));
         self.base_size.set(base);
-        self.zoom.set(1.0);
-        let size = self.resize_to(base);
+        self.zoom.set(zoom);
+        let size = self.resize_to(pin::zoomed_size(base, zoom));
         info!(id = self.id, width = size.width, height = size.height, "pin image replaced");
         true
     }
@@ -316,7 +325,10 @@ impl Pin {
     fn resize_to(self: &Rc<Self>, wanted: Size) -> Size {
         let at = self.current.get();
         let work = work_area(Rect::new(at.x, at.y, wanted.width, wanted.height));
-        let sized = pin::opening_rect(Rect::new(at.x, at.y, wanted.width, wanted.height), work);
+        let wanted_at = Rect::new(at.x, at.y, wanted.width, wanted.height);
+        // `wanted` always has area (`zoomed_size` never answers less than a pixel), so the
+        // fallback is never taken.
+        let sized = pin::opening_rect(wanted_at, work).unwrap_or(wanted_at);
         let size = Size::new(sized.width, sized.height);
         self.size.set(size);
         self.current.set(sized);
@@ -347,7 +359,13 @@ impl Pin {
     /// resize that keeps the aspect can only be the client asking for a size -- which is
     /// what this does, in `core::pin`'s steps (D66).
     fn set_zoom(self: &Rc<Self>, zoom: f64) {
-        let zoom = zoom.clamp(pin::ZOOM_MIN, pin::ZOOM_MAX);
+        // Held inside the work area here, so the window that `resize_to` asks for is the
+        // zoom's own size and the zoom recorded is the one on screen.
+        let base = self.base_size.get();
+        let at = self.current.get();
+        let wanted = pin::zoomed_size(base, zoom);
+        let work = work_area(Rect::new(at.x, at.y, wanted.width, wanted.height));
+        let zoom = pin::bounded_zoom(base, zoom, work);
         if (zoom - self.zoom.get()).abs() < 1e-9 {
             return;
         }
@@ -417,6 +435,12 @@ impl Pin {
             warn!(id = self.id, "pin has no surface at map time");
             return;
         };
+        // The input region belongs to the surface, and a pin back from Hide/Show has a new
+        // one with the whole window reactive. Without this a locked pin came back looking
+        // locked, taking every click, and with its drag handle still switched off.
+        if self.locked.get() {
+            self.set_locked(true);
+        }
         let clock = surface.frame_clock();
         let pin = Rc::downgrade(self);
         let handler = Rc::new(RefCell::new(None));
@@ -537,7 +561,12 @@ impl Pin {
             // Shift+scroll is the size (`spec/07` §3.1's resize); every other scroll is
             // the opacity the spec gives the plain wheel.
             if controller.current_event_state().contains(gdk::ModifierType::SHIFT_MASK) {
-                pin.set_zoom(pin::adjust_zoom(pin.zoom.get(), -dy));
+                // Whole notches only, with the fractions a touchpad sends carried over.
+                let (notches, rest) = pin::whole_notches(pin.zoom_pending.get(), -dy);
+                pin.zoom_pending.set(rest);
+                if notches != 0.0 {
+                    pin.set_zoom(pin::adjust_zoom(pin.zoom.get(), notches));
+                }
                 return glib::Propagation::Stop;
             }
             // Scrolling *down* makes it fainter, which is the direction every volume and
@@ -589,6 +618,12 @@ impl Pin {
     /// there is no handle to keep and none to cancel.
     fn show_opacity_readout(self: &Rc<Self>, value: f64) {
         self.readout.set(value);
+        // A fade still running from the previous burst would keep driving the opacity to
+        // zero under this one, so it is stopped first. `skip` lands it on 0, which the
+        // line after it overrides.
+        if let Some(fade) = self.readout_fade.borrow_mut().take() {
+            fade.skip();
+        }
         self.readout.root.set_opacity(1.0);
 
         let generation = self.readout_generation.get().wrapping_add(1);
@@ -776,7 +811,11 @@ impl Pin {
                 let capture = pin.capture();
                 let file = gio::File::for_path(&capture.path);
                 let mut providers = vec![gdk::ContentProvider::for_value(&file.to_value())];
-                if let Ok(texture) = gdk::Texture::from_filename(&capture.path) {
+                // The texture the pin is showing, which is that file decoded already: a
+                // second decode here, on the main loop at the drag's start, stalled for as
+                // long as a tall scrolling capture takes to read. Without one, the file
+                // alone is offered.
+                if let Some(texture) = pin.picture.paintable().and_downcast::<gdk::Texture>() {
                     providers.push(gdk::ContentProvider::for_value(&texture.to_value()));
                 }
                 Some(gdk::ContentProvider::new_union(&providers))

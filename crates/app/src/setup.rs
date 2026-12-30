@@ -407,7 +407,14 @@ pub fn classify(
                 info.error.clone().unwrap_or_else(|| "no reason given".to_owned()),
             );
         }
-        Some(s) if s == state::OUT_OF_DATE => return Status::OutOfDate,
+        // A copy written since the login, the app's own install or update among them, is
+        // what the next login reads; GNOME Shell's state is of the one it read at this one.
+        Some(s) if s == state::OUT_OF_DATE => {
+            let loaded = info.version_name.as_deref().filter(|v| !v.is_empty());
+            let replaced = matches!((on_disk, loaded), (Some(next), Some(loaded))
+                if !next.is_empty() && next != loaded);
+            return if replaced { Status::NeedsRestart } else { Status::OutOfDate };
+        }
         _ => {}
     }
     if !extensions_on {
@@ -705,11 +712,9 @@ async fn install_carried(
     if loaded(extension_info(connection).await.ok().as_ref()) {
         let changes = {
             let (from, to) = (from.clone(), to.clone());
-            gio::spawn_blocking(move || crate::bundled::changes_seen_before_login(&from, &to))
+            gio::spawn_blocking(move || changes_to_wait_for(&from, &to))
                 .await
                 .map_err(|_| "the comparison stopped part way".to_owned())?
-                // A folder that cannot be read through cannot be shown to be unchanged.
-                .unwrap_or_else(|e| vec![std::path::PathBuf::from(e.to_string())])
         };
         if !changes.is_empty() {
             let login =
@@ -747,6 +752,19 @@ async fn install_carried(
         settings::Settings::load().set_extension_installed(&format!("{}|{login}", carried.version));
     }
     Ok(Written::Now)
+}
+
+/// D161: what a copy into `to` now would change under the running extension, which
+/// [`install_carried`] waits for the session's end to write. Nothing when `to` holds no
+/// extension: GNOME Shell runs its copy from elsewhere, and [`write_later`] leaves alone a
+/// folder with no older copy in it, so a copy deferred there would never be made.
+fn changes_to_wait_for(from: &std::path::Path, to: &std::path::Path) -> Vec<std::path::PathBuf> {
+    if crate::bundled::version_at(to).is_none() {
+        return Vec::new();
+    }
+    crate::bundled::changes_seen_before_login(from, to)
+        // A folder that cannot be read through cannot be shown to be unchanged.
+        .unwrap_or_else(|e| vec![std::path::PathBuf::from(e.to_string())])
 }
 
 /// D161: the copy [`install_carried`] leaves for the session's end. `login` is this one,
@@ -1486,6 +1504,12 @@ mod tests {
             classify(None, &known(state::OUT_OF_DATE), true, Some("0.1.2"), false),
             Status::OutOfDate
         );
+        let loaded = Info { version_name: Some("0.1.1".to_owned()), ..known(state::OUT_OF_DATE) };
+        assert_eq!(classify(None, &loaded, true, Some("0.1.1"), false), Status::OutOfDate);
+        assert_eq!(classify(None, &loaded, true, None, false), Status::OutOfDate);
+        let found = classify(None, &loaded, true, Some("0.1.2"), false);
+        assert_eq!(found, Status::NeedsRestart, "another copy is there for the next login");
+        assert_eq!(found.remedy(), Some(Remedy::LogOut));
     }
 
     #[test]
@@ -1653,5 +1677,23 @@ mod tests {
             classify(None, &known(state::ACTIVE), true, Some("0.1.2"), false),
             Status::Failed(_)
         ));
+    }
+
+    /// An extension running from a system folder, with none in the user's own: the copy is
+    /// made at once, since the session's end would find no older copy to update.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_folder_with_no_extension_is_written_at_once() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::create_dir_all(&from).expect("from");
+        std::fs::write(from.join("metadata.json"), r#"{"version-name":"0.1.2"}"#).expect("meta");
+        std::fs::write(from.join("stylesheet.css"), "a {}").expect("css");
+        assert!(changes_to_wait_for(&from, &to).is_empty(), "no folder at all");
+        std::fs::create_dir_all(&to).expect("to");
+        assert!(changes_to_wait_for(&from, &to).is_empty(), "a folder with no extension");
+        std::fs::write(to.join("metadata.json"), r#"{"version-name":"0.1.1"}"#).expect("meta");
+        std::fs::write(to.join("stylesheet.css"), "b {}").expect("css");
+        assert_eq!(changes_to_wait_for(&from, &to), [std::path::PathBuf::from("stylesheet.css")]);
     }
 }

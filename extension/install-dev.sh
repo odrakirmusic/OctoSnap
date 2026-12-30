@@ -16,6 +16,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 UUID=$(python3 -c "import json;print(json.load(open('metadata.json'))['uuid'])")
+# Before the `rm -rf` below: with no uuid, the target is the folder every extension is in.
+[ -n "$UUID" ] || { echo "metadata.json has an empty uuid" >&2; exit 1; }
 TARGET="${HOME}/.local/share/gnome-shell/extensions/${UUID}"
 
 [ -d dist ] || { echo "dist/ missing: run ./build.sh first" >&2; exit 1; }

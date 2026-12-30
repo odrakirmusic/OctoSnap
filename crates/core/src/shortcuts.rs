@@ -151,6 +151,38 @@ pub fn same(a: &str, b: &str) -> bool {
     }
 }
 
+/// The key name a recorded chord is stored under, by GNOME Settings' rule (its
+/// `normalize_keyval_and_mask`). GDK reports the keyval the held Shift produced, so
+/// Super+Shift+4 arrives as `dollar`; GNOME spells that binding `<Shift><Super>4`, and the
+/// shell prefers a key whose level 0 is the keyval, which on some layouts is another key.
+/// The chord is therefore stored as the key's own name with Shift kept as a modifier.
+///
+/// `typed` is the keyval the event carried. `base` is the same key translated with no
+/// modifier held, and `shifted` with Shift alone, both in the event's layout; `None` when
+/// the layout has no symbol there, in which case the keyval typed is kept. A number-row key
+/// is stored as its digit even where the digit needs Shift (AZERTY), so the binding means
+/// the same key across layouts. Alt+Print reaches GDK as `Sys_Req`, which is stored as
+/// `Print`, and `ISO_Left_Tab` as `Tab`.
+#[must_use]
+pub fn recorded_key<'a>(
+    typed: &'a str,
+    base: Option<&'a str>,
+    shifted: Option<&'a str>,
+    alt: bool,
+) -> &'a str {
+    let digit = |name: &str| name.len() == 1 && name.as_bytes()[0].is_ascii_digit();
+    let key = match (base, shifted) {
+        (_, Some(shifted)) if digit(shifted) => shifted,
+        (Some(base), _) => base,
+        (None, _) => typed,
+    };
+    match key {
+        "ISO_Left_Tab" => "Tab",
+        "Sys_Req" if alt => "Print",
+        _ => key,
+    }
+}
+
 /// A key name as a keycap reads it.
 fn key_label(key: &str) -> String {
     match key.to_ascii_lowercase().as_str() {
@@ -364,6 +396,24 @@ mod tests {
         assert_eq!(print.key(), "Print");
         assert_eq!(Accelerator::parse("<Control>Q").expect("parses").canonical(), "<Control>q");
         assert_eq!(Accelerator::parse("<Super>Page_Up").expect("parses").key(), "Page_Up");
+    }
+
+    #[test]
+    fn a_chord_is_recorded_under_the_key_not_what_shift_typed() {
+        // Super+Shift+4 on a US layout: GDK says `dollar`, GNOME says `4`.
+        assert_eq!(recorded_key("dollar", Some("4"), Some("dollar"), false), "4");
+        // Shift+letter: the lower-case letter, with Shift kept by the caller.
+        assert_eq!(recorded_key("A", Some("a"), Some("A"), false), "a");
+        // AZERTY's number row: level 0 is `ampersand`, the digit needs Shift.
+        assert_eq!(recorded_key("ampersand", Some("ampersand"), Some("1"), false), "1");
+        assert_eq!(recorded_key("ISO_Left_Tab", Some("Tab"), Some("ISO_Left_Tab"), false), "Tab");
+        assert_eq!(recorded_key("ISO_Left_Tab", None, None, false), "Tab");
+        assert_eq!(recorded_key("Sys_Req", Some("Print"), Some("Print"), true), "Print");
+        assert_eq!(recorded_key("Sys_Req", None, None, true), "Print");
+        assert_eq!(recorded_key("Sys_Req", None, None, false), "Sys_Req");
+        // A key the layout has no level-0 symbol for keeps the keyval it typed.
+        assert_eq!(recorded_key("F13", None, None, false), "F13");
+        assert_eq!(recorded_key("F5", Some("F5"), Some("F5"), false), "F5");
     }
 
     #[test]

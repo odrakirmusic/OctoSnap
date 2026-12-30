@@ -273,9 +273,6 @@ impl Recording {
         };
 
         let (tx, rx) = std::sync::mpsc::sync_channel(channel_frames(plan.output));
-        let graph = Graph::build(plan, target, tx, capturing)?;
-        let built = began.elapsed();
-        timings.graph = built - announced;
         let recorded = Recorded {
             width: plan.output.width,
             height: plan.output.height,
@@ -283,8 +280,17 @@ impl Recording {
             gif: TrimOptions { quality: plan.quality, fps: None, scale_percent: None },
             end_ms: None,
         };
+        // The reel before the graph, and the order is load-bearing. Everything below can
+        // still fail, and a failure drops these two in the reverse of the order they were
+        // made in. The writer's drop joins a collector that returns only once the channel's
+        // sender is gone, and the sender lives in the graph: made the other way round, a
+        // graph that would not play left the main loop waiting on that join for ever.
+        let resolved = began.elapsed();
         let writer = Writer::start(path, recorded, rx)?;
-        timings.reel = began.elapsed() - built;
+        let reeled = began.elapsed();
+        timings.reel = reeled - resolved;
+        let graph = Graph::build(plan, target, tx, capturing)?;
+        timings.graph = (resolved - announced) + (began.elapsed() - reeled);
 
         let ending = Rc::new(Ending::default());
         let watch = {
@@ -446,11 +452,18 @@ impl Recording {
     /// `spec/06` §3 Trash: everything torn down, the frames removed.
     pub async fn trash(mut self) {
         self.graph.shutdown();
-        if let Some(writer) = self.writer.take() {
-            writer.abort();
-        }
+        // Off the main loop, as in `stop`: aborting joins the collector and its workers,
+        // which finish the frame each is writing, and then removes a directory of them.
+        // Started before the session is stopped rather than after it, so a future dropped
+        // while it waits for the compositor has still handed the frames to be removed.
+        let aborting = self.writer.take().map(|writer| gio::spawn_blocking(move || writer.abort()));
         if let Err(e) = self.session.stop().await {
             tracing::warn!("could not stop the session: {e}");
+        }
+        if let Some(aborting) = aborting
+            && aborting.await.is_err()
+        {
+            tracing::warn!("the reel's writer panicked while it was being trashed");
         }
         tracing::info!(path = %self.path.display(), "recording trashed");
     }

@@ -156,6 +156,82 @@ fn to_gdk(color: Rgba) -> gtk::gdk::RGBA {
     gtk::gdk::RGBA::new(color.r as f32, color.g as f32, color.b as f32, color.a as f32)
 }
 
+/// The stored texture's pixel under a document point, or `None` off the picture.
+///
+/// The document is the texture turned and mirrored by `Base::orientation` and drawn into
+/// `Base`'s size (D91), so a point goes back through the orientation into the stored
+/// image's units and then `per_unit` pixels to each of them: the way `snap_highlighter`
+/// reads the same texture.
+#[allow(clippy::cast_possible_truncation)]
+fn base_texel(
+    at: Point,
+    base: &octosnap_scene::Base,
+    per_unit: f64,
+    (width, height): (i32, i32),
+) -> Option<(i32, i32)> {
+    let stored = base.orientation.unplace(at, base.width, base.height);
+    let (x, y) = ((stored.x * per_unit).floor(), (stored.y * per_unit).floor());
+    if x < 0.0 || y < 0.0 || x >= f64::from(width) || y >= f64::from(height) {
+        return None;
+    }
+    Some((x as i32, y as i32))
+}
+
+#[cfg(test)]
+mod texel_tests {
+    use super::base_texel;
+    use octosnap_scene::{Base, Orientation, Point};
+
+    fn base(width: f64, height: f64, orientation: Orientation) -> Base {
+        Base { orientation, ..Base::new("base.png", width, height, 1.0) }
+    }
+
+    #[test]
+    fn an_upright_picture_is_read_where_it_is_drawn() {
+        let upright = base(1920.0, 1080.0, Orientation::UPRIGHT);
+        assert_eq!(base_texel(Point::new(10.5, 20.5), &upright, 1.0, (1920, 1080)), Some((10, 20)));
+        assert_eq!(base_texel(Point::new(1920.0, 0.0), &upright, 1.0, (1920, 1080)), None);
+        assert_eq!(base_texel(Point::new(-0.5, 0.0), &upright, 1.0, (1920, 1080)), None);
+    }
+
+    #[test]
+    fn a_flip_reads_the_mirrored_pixel() {
+        let flipped = base(1920.0, 1080.0, Orientation { quarter: 0, mirrored: true });
+        assert_eq!(
+            base_texel(Point::new(10.5, 20.5), &flipped, 1.0, (1920, 1080)),
+            Some((1909, 20))
+        );
+    }
+
+    #[test]
+    fn a_quarter_turn_swaps_the_axes() {
+        // Rotate right on 1920 x 1080: the document is 1080 x 1920 and its top-left corner
+        // is the texture's bottom-left.
+        let turned = base(1080.0, 1920.0, Orientation { quarter: 1, mirrored: false });
+        assert_eq!(base_texel(Point::new(0.5, 0.5), &turned, 1.0, (1920, 1080)), Some((0, 1079)));
+        assert_eq!(
+            base_texel(Point::new(1079.5, 1919.5), &turned, 1.0, (1920, 1080)),
+            Some((1919, 0))
+        );
+        assert!(base_texel(Point::new(500.0, 1500.0), &turned, 1.0, (1920, 1080)).is_some());
+    }
+
+    #[test]
+    fn a_resize_reads_through_the_pixel_scale() {
+        // Resized to half: two stored pixels to each document unit.
+        let half = base(960.0, 540.0, Orientation::UPRIGHT);
+        assert_eq!(
+            base_texel(Point::new(450.0, 250.0), &half, 2.0, (1920, 1080)),
+            Some((900, 500))
+        );
+        assert_eq!(
+            base_texel(Point::new(959.5, 539.5), &half, 2.0, (1920, 1080)),
+            Some((1919, 1079))
+        );
+        assert_eq!(base_texel(Point::new(960.0, 0.0), &half, 2.0, (1920, 1080)), None);
+    }
+}
+
 /// `spec/09`'s `accent`: "GNOME accent colour … fallback #3584E4".
 ///
 /// Read from libadwaita rather than hard-coded, because the fallback is only a fallback:
@@ -1503,7 +1579,13 @@ mod imp {
         /// screen at every zoom; a pattern that scaled with the document would read as
         /// content.
         fn draw_checkerboard(&self, snapshot: &gtk::Snapshot, canvas: Bounds) {
-            let rect = self.widget_rect(canvas);
+            // Only the part of the canvas inside the widget: at 400 % most of a large
+            // capture is off screen, and every frame paid for its squares too.
+            let widget = self.obj();
+            #[allow(clippy::cast_precision_loss)]
+            let shown =
+                graphene::Rect::new(0.0, 0.0, widget.width() as f32, widget.height() as f32);
+            let Some(rect) = self.widget_rect(canvas).intersection(&shown) else { return };
             if rect.width() <= 0.0 || rect.height() <= 0.0 {
                 return;
             }
@@ -1513,32 +1595,15 @@ mod imp {
             let dark = gtk::gdk::RGBA::new(0.52, 0.52, 0.54, 1.0);
             snapshot.append_color(&light, &rect);
 
-            // Anchored to the widget's origin rather than the canvas's, so the squares do
-            // not crawl while the document is panned.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let first_col = (rect.x() / CHECKER).floor() as i32;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let first_row = (rect.y() / CHECKER).floor() as i32;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let cols = (rect.width() / CHECKER).ceil() as i32 + 2;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let rows = (rect.height() / CHECKER).ceil() as i32 + 2;
-            for row in first_row..first_row + rows {
-                for col in first_col..first_col + cols {
-                    if (row + col) % 2 == 0 {
-                        continue;
-                    }
-                    snapshot.append_color(
-                        &dark,
-                        &graphene::Rect::new(
-                            col as f32 * CHECKER,
-                            row as f32 * CHECKER,
-                            CHECKER,
-                            CHECKER,
-                        ),
-                    );
-                }
-            }
+            // One tile of two dark squares, repeated: a handful of nodes at any size, where
+            // a node per square was tens of thousands a frame for a full-screen canvas.
+            // The tile sits at the widget's origin rather than the canvas's, so the
+            // squares do not crawl while the document is panned.
+            let tile = graphene::Rect::new(0.0, 0.0, CHECKER * 2.0, CHECKER * 2.0);
+            snapshot.push_repeat(&rect, Some(&tile));
+            snapshot.append_color(&dark, &graphene::Rect::new(CHECKER, 0.0, CHECKER, CHECKER));
+            snapshot.append_color(&dark, &graphene::Rect::new(0.0, CHECKER, CHECKER, CHECKER));
+            snapshot.pop();
             snapshot.pop();
         }
 
@@ -1801,6 +1866,8 @@ impl Canvas {
         *imp.base.borrow_mut() = texture;
         *imp.base_pixels.borrow_mut() = None;
         *imp.base_rgba.borrow_mut() = None;
+        // The detected fill was the old picture's border, and a Cut Out's picture has its own.
+        imp.border.set(None);
         imp.cache.borrow_mut().clear();
     }
 
@@ -2065,10 +2132,27 @@ impl Canvas {
     /// Takes the whole object rather than a tool and two points, because the object is
     /// what `scene::Draft` already answers with -- and handing the canvas anything less
     /// would mean a second place that knows how a rectangle is built from a drag.
+    ///
+    /// The draft it replaces leaves the node cache with it, unless it is in the document
+    /// now or the new draft is the same object. A drag's draft is a new object every frame
+    /// (`Draft::object` gives each one its own id), so its cached node could never be hit
+    /// again, and a long pencil stroke kept hundreds of them until the next edit.
     pub fn set_draft(&self, draft: Option<Object>) {
         let changed = *self.imp().draft.borrow() != draft;
         if changed {
-            *self.imp().draft.borrow_mut() = draft;
+            let new_id = draft.as_ref().map(|object| object.id);
+            let old = self.imp().draft.replace(draft);
+            if let Some(old) = old
+                && Some(old.id) != new_id
+                && !self
+                    .imp()
+                    .scene
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|scene| scene.get(old.id).is_some())
+            {
+                self.imp().cache.borrow_mut().remove(&old.id);
+            }
             self.queue_draw();
         }
     }
@@ -2276,11 +2360,7 @@ impl Canvas {
     #[must_use]
     pub fn export_size(&self, scale: f64) -> Option<(i32, i32)> {
         let scene = self.imp().scene.borrow().clone()?;
-        #[allow(clippy::cast_possible_truncation)]
-        Some((
-            (scene.canvas.width * scale).round() as i32,
-            (scene.canvas.height * scale).round() as i32,
-        ))
+        super::actions::export_extent(scene.canvas.width, scene.canvas.height, scale)
     }
 
     /// The base image's colour at a document point, for `spec/05` §2's pipette.
@@ -2298,12 +2378,16 @@ impl Canvas {
     pub fn sample(&self, at: Point) -> Option<Rgba> {
         let imp = self.imp();
         let texture = imp.base.borrow().clone()?;
-        let scene = imp.scene.borrow().clone()?;
-        let origin = scene.base.bounds();
-        #[allow(clippy::cast_possible_truncation)]
-        let x = (at.x - origin.x).floor() as i32;
-        #[allow(clippy::cast_possible_truncation)]
-        let y = (at.y - origin.y).floor() as i32;
+        let base = imp.scene.borrow().as_ref()?.base.clone();
+        let per_unit = self.base_pixel_scale()?;
+        let (x, y) = base_texel(at, &base, per_unit, (texture.width(), texture.height()))?;
+        self.texel(x, y)
+    }
+
+    /// The stored base image's own pixel at `(x, y)`, in the texture's rows and columns.
+    fn texel(&self, x: i32, y: i32) -> Option<Rgba> {
+        let imp = self.imp();
+        let texture = imp.base.borrow().clone()?;
         if x < 0 || y < 0 || x >= texture.width() || y >= texture.height() {
             return None;
         }
@@ -2600,7 +2684,7 @@ impl Canvas {
     ///
     /// Measured off the base texture's own border and cached for the document's life --
     /// the pixels cannot change, since annotations do not touch the base image, and
-    /// `set_scene` is the only thing that invalidates it.
+    /// `set_scene` and a new base file are the only things that invalidate it.
     ///
     /// Sampled with a stride rather than exhaustively: a 5120x2880 capture has 16 000
     /// border pixels and the median of 256 of them, evenly spaced, is the same colour for
@@ -2618,9 +2702,10 @@ impl Canvas {
     }
 
     fn measure_border(&self) -> Option<Rgba> {
-        let scene = self.imp().scene.borrow().clone()?;
-        let base = scene.base.bounds();
-        let (w, h) = (base.width, base.height);
+        // The stored texture's own edge, in its own pixels: whichever way Rotate and Flip
+        // laid it and whatever size Resize drew it, its border is the picture's (D91).
+        let texture = self.imp().base.borrow().clone()?;
+        let (w, h) = (f64::from(texture.width()), f64::from(texture.height()));
         if w < 1.0 || h < 1.0 {
             return None;
         }
@@ -2630,8 +2715,9 @@ impl Canvas {
         let step_y = (h / PER_SIDE).max(1.0);
 
         let mut samples = Vec::new();
+        #[allow(clippy::cast_possible_truncation)]
         let mut push = |x: f64, y: f64| {
-            if let Some(color) = self.sample(Point::new(x, y)) {
+            if let Some(color) = self.texel(x as i32, y as i32) {
                 samples.push(color);
             }
         };

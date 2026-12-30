@@ -284,10 +284,23 @@ impl Editor {
             self.commit_text_edit();
         }
         let was_cropping = self.cropping();
+        if was_cropping && tool != Tool::Crop {
+            // Crop mode is left before the tool is taken: `cancel_crop` calls back into
+            // `set_tool(Select)`, and run afterwards that pass would replace the tool asked
+            // for with Select. The inner pass finds crop mode gone and does not call back
+            // again; this one then goes on to the tool asked for.
+            self.cancel_crop();
+        }
         self.stop_holding();
-        self.tools.active.set(tool);
         // Leaving a tool abandons anything half-drawn: a draft belongs to the tool that
-        // started it, and keeping it would commit a rectangle with the ellipse tool.
+        // started it, and keeping it would commit a rectangle with the ellipse tool. And a
+        // move or a resize has already changed the scene for its preview, so it is put
+        // back rather than dropped, or the object would stay moved with no undo step.
+        // Crop mode's own drag is not the tool's gesture and is left to it.
+        if !self.cropping() {
+            self.cancel_gesture();
+        }
+        self.tools.active.set(tool);
         *self.tools.gesture.borrow_mut() = None;
         self.canvas.set_draft(None);
         self.canvas.set_marquee(None);
@@ -306,14 +319,8 @@ impl Editor {
         // `spec/05` §2's row belongs to the tool, so it is rebuilt here rather than
         // anywhere the tool could have changed without this being noticed.
         self.refresh_options();
-        if tool == Tool::Crop {
-            if !was_cropping {
-                self.enter_crop();
-            }
-        } else if was_cropping {
-            // `cancel_crop` calls back into `set_tool(Select)`, which is why the state is
-            // read once at the top: the second pass finds `was_cropping` false and stops.
-            self.cancel_crop();
+        if tool == Tool::Crop && !was_cropping {
+            self.enter_crop();
         }
         debug!(tool = tool.label(), "tool selected");
     }
@@ -521,9 +528,10 @@ impl Editor {
                     && !matches!(tool, Tool::Counter | Tool::Magnifier),
             );
             self.stop_holding();
+            let per_unit = self.canvas.zoom() * self.canvas.picture_scale();
             let draft = Draft::begin(tool, self.settings(), at, modifiers).map(|mut draft| {
                 draft.feel(pressure);
-                draft
+                draft.at_scale(per_unit)
             });
             self.preview_draft(draft.as_ref());
             *self.tools.gesture.borrow_mut() = draft.map(Gesture::Creating);
@@ -556,13 +564,16 @@ impl Editor {
                 self.canvas.set_selection(selection.clone());
 
                 // "Alt-drag duplicates": the copies are made now and it is the copies
-                // that move, so the originals stay where they were.
-                let selection = if modifiers.alt && !selection.is_empty() {
-                    self.duplicate(&selection, 0.0)
+                // that move, so the originals stay where they were. The copies are only in
+                // the scene committed since `scene` was read, so the move's `before` is taken
+                // from that one, and they are what is selected, as Ctrl+D's are.
+                let before = if modifiers.alt && !selection.is_empty() {
+                    let copies = self.duplicate(&selection, 0.0);
+                    self.canvas.set_selection(copies.clone());
+                    self.canvas.scene().map(|now| objects_of(&now, &copies)).unwrap_or_default()
                 } else {
-                    selection
+                    objects_of(&scene, &selection)
                 };
-                let before = objects_of(&scene, &selection);
                 *self.tools.gesture.borrow_mut() =
                     Some(Gesture::Moving { before, from: at, click_edits });
                 self.set_hover(Hover::Moving);
@@ -595,7 +606,10 @@ impl Editor {
             self.crop_motion(ox, oy);
             return;
         }
-        let zoom = self.canvas.zoom();
+        // Widget pixels per picture unit: the zoom *and* `spec/05` §4.13's background, whose
+        // inset shrinks the picture on the canvas, so an object dragged over a padded
+        // picture stays under the pointer (`Canvas::to_document` undoes both for the press).
+        let zoom = self.canvas.zoom() * self.canvas.picture_scale();
         let (dx, dy) = (ox / zoom, oy / zoom);
         let mut gesture = self.tools.gesture.borrow_mut();
         match gesture.as_mut() {
@@ -645,7 +659,9 @@ impl Editor {
                 let bounds = if modifiers.shift && !from.is_empty() {
                     handle::resize_to_ratio(from, handle, to, from.width / from.height)
                 } else {
-                    handle::resize(from, handle, to)
+                    // Not the crop's minimum: a mark already thinner than it keeps its own
+                    // extent, rather than jumping to the minimum at the first motion.
+                    handle::resize_mark(from, handle, to)
                 };
                 self.preview_resize(&before, from, bounds, handle);
             }
@@ -843,7 +859,11 @@ impl Editor {
                 // The band's own bounds, re-derived: the pointer has stopped, so the last
                 // update's rectangle is the final one.
                 let Some(bounds) = self.last_marquee(from) else { return };
-                let mut picked = hit::within(&scene, bounds);
+                let canvas = self.canvas.clone();
+                let mut picked = hit::within_measured(&scene, bounds, &|object| {
+                    matches!(object.geometry, octosnap_scene::Geometry::Text { .. })
+                        .then(|| canvas.measured_bounds(object))
+                });
                 if additive {
                     let mut selection = self.canvas.selection();
                     selection.retain(|id| !picked.contains(id));
@@ -1140,8 +1160,8 @@ impl Editor {
     ///
     /// `History::apply` folds a change into the previous one while the gesture is open, so
     /// a slider's forty ticks become one undo step. The caller closes it when the pointer
-    /// lifts; until then the *next* closed commit closes it too, which is the right
-    /// answer for a drag that was interrupted by something else.
+    /// lifts; until then the *next* closed commit closes it first, and is a step of its
+    /// own, which is the right answer for a drag that was interrupted by something else.
     pub(super) fn commit_batch_open(&self, mut commands: Vec<Command>) {
         let command = match commands.len() {
             0 => return,
@@ -1158,6 +1178,10 @@ impl Editor {
     /// Applies one command and records it as a finished step.
     pub(super) fn commit(&self, command: Command) {
         let Some(mut scene) = self.canvas.scene() else { return };
+        // A step a slider left open is ended first: `History::apply` folds into the last
+        // command while the gesture is open, and a finished edit of the same shape -- a
+        // move after a wheel turn on the opacity slider -- would otherwise be undone with it.
+        self.history.borrow_mut().end_gesture();
         if self.history.borrow_mut().apply(&mut scene, command) {
             self.canvas.update_scene(scene);
             self.history.borrow_mut().end_gesture();
@@ -1424,25 +1448,7 @@ impl Editor {
     /// `spec/05` §4.1: "Ctrl+] / Ctrl+[ bring forward/back".
     pub(super) fn reorder_selection(self: &Rc<Self>, forward: bool) {
         let Some(scene) = self.canvas.scene() else { return };
-        let extreme = if forward {
-            scene.top_z().saturating_add(1)
-        } else {
-            scene.objects().iter().map(|o| o.z).min().unwrap_or(0).saturating_sub(1)
-        };
-        let changes: Vec<Command> = self
-            .canvas
-            .selection()
-            .iter()
-            .filter_map(|id| {
-                let object = scene.get(*id)?;
-                (object.z != extreme).then_some(Command::Reorder {
-                    id: *id,
-                    before: object.z,
-                    after: extreme,
-                })
-            })
-            .collect();
-        self.commit_batch(changes);
+        self.commit_batch(reordered(&scene, &self.canvas.selection(), forward));
     }
 
     /// D162's lock, from the canvas menu: the selection stays where it is, and a left
@@ -1539,7 +1545,21 @@ impl Editor {
         self.change(octosnap_scene::tool::Control::Size, |s| s.style.size = level);
     }
 
+    /// A move, resize or end's drag still under way is put back before an undo or redo:
+    /// its preview lives in the scene the history acts on, and the `Change` its release
+    /// would commit would name a `before` the history no longer holds.
+    fn cancel_preview(self: &Rc<Self>) {
+        let previewing = matches!(
+            *self.tools.gesture.borrow(),
+            Some(Gesture::Moving { .. } | Gesture::Resizing { .. } | Gesture::Ending { .. })
+        );
+        if previewing {
+            self.cancel_gesture();
+        }
+    }
+
     pub(super) fn undo(self: &Rc<Self>) {
+        self.cancel_preview();
         let Some(mut scene) = self.canvas.scene() else { return };
         if self.history.borrow_mut().undo(&mut scene) {
             // A selection can name an object the undo has just removed, or locked again.
@@ -1553,6 +1573,7 @@ impl Editor {
     }
 
     pub(super) fn redo(self: &Rc<Self>) {
+        self.cancel_preview();
         let Some(mut scene) = self.canvas.scene() else { return };
         if self.history.borrow_mut().redo(&mut scene) {
             let live = self.pruned_selection(&scene);
@@ -1691,6 +1712,36 @@ fn objects_of(scene: &Scene, ids: &[ObjectId]) -> Vec<Object> {
     ids.iter().filter_map(|id| scene.get(*id).cloned()).collect()
 }
 
+/// Bring to Front's and Send to Back's edits: the selected objects go above (or below)
+/// everything else, each on a `z` of its own, in the order they were stacked in among
+/// themselves. One shared `z` left their order to the scene's tiebreak, which reversed it
+/// -- a picture brought forward with the redaction over it ended up drawn over its own
+/// redaction. `layers::move_to` keeps its `z`s apart for the same reason.
+fn reordered(scene: &Scene, selection: &[ObjectId], forward: bool) -> Vec<Command> {
+    // `objects()` is the stacking order, bottom first, so the selection is taken in it
+    // rather than in the order it was selected.
+    let moving: Vec<&Object> =
+        scene.objects().iter().filter(|object| selection.contains(&object.id)).collect();
+    let count = i32::try_from(moving.len()).unwrap_or(i32::MAX);
+    let lowest = if forward {
+        scene.top_z().saturating_add(1)
+    } else {
+        scene.objects().iter().map(|o| o.z).min().unwrap_or(0).saturating_sub(count)
+    };
+    moving
+        .iter()
+        .zip(0..)
+        .filter_map(|(object, step)| {
+            let z = lowest.saturating_add(step);
+            (object.z != z).then_some(Command::Reorder {
+                id: object.id,
+                before: object.z,
+                after: z,
+            })
+        })
+        .collect()
+}
+
 /// A draft's own starting point, so an update can be absolute.
 fn draft_origin(draft: &Draft) -> Point {
     draft.start()
@@ -1740,5 +1791,71 @@ fn accelerator_label(tool: Tool) -> String {
     match accel.strip_prefix("<Shift>") {
         Some(letter) => format!("Shift+{}", letter.to_uppercase()),
         None => accel.to_uppercase(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octosnap_scene::{Base, Geometry, History, Rgba, Style};
+
+    /// Rectangles at z 1, 2 and 3, from the bottom.
+    fn stack() -> (Scene, [ObjectId; 3]) {
+        let mut scene = Scene::new(Base::new("base.png", 100.0, 100.0, 1.0));
+        let ids = [1, 2, 3].map(|z| {
+            let object = Object::new(
+                z,
+                0,
+                Style::new(Rgba::new(1.0, 0.0, 0.0, 1.0), 3, false),
+                Geometry::Rect {
+                    bounds: Bounds::new(0.0, 0.0, 10.0, 10.0),
+                    filled: false,
+                    radius: 0.0,
+                },
+            );
+            let id = object.id;
+            scene.add(object);
+            id
+        });
+        (scene, ids)
+    }
+
+    fn applied(mut scene: Scene, commands: Vec<Command>) -> Vec<ObjectId> {
+        let mut history = History::new();
+        assert!(history.apply(&mut scene, Command::Batch(commands)));
+        let zs: Vec<i32> = scene.objects().iter().map(|o| o.z).collect();
+        assert!(zs.windows(2).all(|pair| pair[0] < pair[1]), "z values tie: {zs:?}");
+        scene.objects().iter().map(|o| o.id).collect()
+    }
+
+    #[test]
+    fn bringing_several_to_the_front_keeps_their_order() {
+        let (scene, [a, b, c]) = stack();
+        // Selected top first, which is not the order they are stacked in.
+        let commands = reordered(&scene, &[c, a], true);
+        assert_eq!(applied(scene, commands), vec![b, a, c]);
+    }
+
+    #[test]
+    fn sending_several_to_the_back_keeps_their_order() {
+        let (scene, [a, b, c]) = stack();
+        let commands = reordered(&scene, &[c, b], false);
+        assert_eq!(applied(scene, commands), vec![b, c, a]);
+    }
+
+    #[test]
+    fn bringing_everything_to_the_front_changes_nothing_it_shows() {
+        let (scene, [a, b, c]) = stack();
+        let commands = reordered(&scene, &[b, c, a], true);
+        assert_eq!(applied(scene, commands), vec![a, b, c]);
+    }
+
+    #[test]
+    fn one_object_goes_one_past_the_rest() {
+        let (scene, [a, _, c]) = stack();
+        let to_back = reordered(&scene, &[c], false);
+        assert!(matches!(to_back[..], [Command::Reorder { after: 0, .. }]));
+        let to_front = reordered(&scene, &[a], true);
+        assert!(matches!(to_front[..], [Command::Reorder { after: 5, .. }]));
     }
 }

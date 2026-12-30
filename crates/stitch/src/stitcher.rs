@@ -356,7 +356,11 @@ impl Stitcher {
         // smaller step is matched against the same anchor rather than against a frame
         // nobody trusted.
         self.last = Some(previous);
-        self.misses += 1;
+        // Saturating, because a capture somebody is driving goes on past the stop this
+        // counts to and a `u8` would overflow; and a miss ends a run of unmoved frames, so
+        // each counter is of frames in a row, as `spec/07` §1.2 counts them.
+        self.misses = self.misses.saturating_add(1);
+        self.repeats = 0;
         tracing::debug!(misses = self.misses, "a frame the matcher could not place");
         Ok(if self.misses >= MISSES { Next::Stop(End::Unmatched) } else { Next::Smaller })
     }
@@ -602,7 +606,10 @@ impl Stitcher {
     /// `spec/07` §1.2's end of content.
     fn unmoved(&mut self, previous: Frame) -> Next {
         self.last = Some(previous);
-        self.repeats += 1;
+        // As in `push`'s miss: saturating, and an unmoved frame was placed (at nought), so
+        // it ends a run of misses.
+        self.repeats = self.repeats.saturating_add(1);
+        self.misses = 0;
         tracing::debug!(repeats = self.repeats, "the page did not move");
         if self.repeats >= REPEATS { Next::Stop(End::Content) } else { Next::Scroll }
     }
@@ -787,6 +794,22 @@ mod tests {
         assert_eq!(stitcher.push(bottom.clone(), 120).expect("f2"), Next::Scroll);
         assert_eq!(stitcher.push(bottom, 120).expect("f3"), Next::Stop(End::Content));
         assert_eq!(stitcher.size(), (64, 320));
+    }
+
+    /// A capture somebody is driving keeps offering frames after the stitcher has said
+    /// "stop", as a reader whose caret blinks does for minutes. The count must not
+    /// overflow, and the capture must still take the next scroll.
+    #[test]
+    fn a_page_that_stays_put_for_ever_neither_overflows_nor_stops_taking_frames() {
+        let mut stitcher = Stitcher::new(Direction::Down, Limits::default()).both_ways();
+        let still = window(64, 200, 0, 0);
+        stitcher.push(still.clone(), 60).expect("f0");
+        for i in 0..300 {
+            let next = stitcher.push(still.clone(), 60).expect("an unmoved frame");
+            assert!(matches!(next, Next::Scroll | Next::Stop(End::Content)), "frame {i}");
+        }
+        assert_eq!(stitcher.push(window(64, 200, 60, 0), 60).expect("moved"), Next::Scroll);
+        assert_eq!(stitcher.size(), (64, 260));
     }
 
     /// D94, the whole way through: the page the user was capturing was Google Calendar's

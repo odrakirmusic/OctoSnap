@@ -174,6 +174,9 @@ pub struct Shot {
     pub frame: Frame,
     /// Why it stopped, or `None` when the user pressed Done.
     pub ended: Option<End>,
+    /// What went wrong, when something did after the first frame: the capture is what was
+    /// stitched until then, and the user is told it was cut short.
+    pub cut: Option<String>,
     /// The physical pixels one logical pixel of the selection turned out to be.
     pub scale: f64,
 }
@@ -397,7 +400,8 @@ async fn drive<B: ShellBridge, S: Stream>(
     let hint = ((f64::from(step) * scale).round() as u32).max(1);
     debug!(scale, hint, width = first.width(), height = first.height(), "the first frame");
     let mut settled = first.clone();
-    let (next_stitcher, _, preview) = push(stitcher, first, hint, true).await?;
+    let (next_stitcher, _, preview) =
+        push(stitcher, first, hint, true).await.map_err(|(_, message)| message)?;
     stitcher = next_stitcher;
     progress(report(&stitcher), preview);
     let mut shown = Instant::now();
@@ -407,6 +411,10 @@ async fn drive<B: ShellBridge, S: Stream>(
     // Frames the matcher was shown, accepted or not -- the denominator `accepted` needs.
     let mut offered = 0u32;
     let mut ended = None;
+    // An error past the first frame ends the capture with what is stitched, as a live view
+    // that ends does: a frame the shell would not grab, or one of another size after a
+    // monitor changed mode, is no reason to throw away a minute of scrolling.
+    let mut cut = None;
     loop {
         match control.get() {
             Command::Run => {}
@@ -419,7 +427,15 @@ async fn drive<B: ShellBridge, S: Stream>(
             warn!("the live view ended; keeping what was stitched");
             break;
         }
-        let Some(frame) = source.watch(&settled).await? else { continue };
+        let frame = match source.watch(&settled).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => continue,
+            Err(message) => {
+                warn!("the capture was cut short; keeping what was stitched: {message}");
+                cut = Some(message);
+                break;
+            }
+        };
         settled = frame.clone();
         keep(kept.as_deref(), offered + 1, &frame).await;
         let wanted = shown.elapsed() >= PREVIEW_INTERVAL;
@@ -432,7 +448,17 @@ async fn drive<B: ShellBridge, S: Stream>(
         // of the step let an hour grid's false one through and clipped the search below
         // the answer (D94, found again by its test).
         let expected = if stitcher.growth() > 0 { stitcher.growth() } else { hint };
-        let (next_stitcher, next, preview) = push(stitcher, frame, expected, wanted).await?;
+        let (next_stitcher, next, preview) = match push(stitcher, frame, expected, wanted).await {
+            Ok(pushed) => pushed,
+            Err((Some(kept), message)) => {
+                warn!("the capture was cut short; keeping what was stitched: {message}");
+                stitcher = *kept;
+                cut = Some(message);
+                break;
+            }
+            // The worker died with the stitcher in it: there is nothing left to keep.
+            Err((None, message)) => return Err(message),
+        };
         stitcher = next_stitcher;
         offered += 1;
         if preview.is_some() {
@@ -499,8 +525,14 @@ async fn drive<B: ShellBridge, S: Stream>(
             "not one frame of this capture could be placed"
         );
     }
-    let frame = stitcher.finish().map_err(|e| e.to_string())?;
-    Ok(Shot { frame, ended, scale })
+    // Off the main loop: composing copies the whole canvas and turns it the user's way up,
+    // which on a capture near the size limit is hundreds of megabytes and seconds of a
+    // frozen app with the pill already gone.
+    let frame = gio::spawn_blocking(move || stitcher.finish())
+        .await
+        .map_err(|_| "the stitcher did not come back".to_owned())?
+        .map_err(|e| e.to_string())?;
+    Ok(Shot { frame, ended, cut, scale })
 }
 
 /// `spec/07` §1.2: "wait until two consecutive frames are identical (content settled) or
@@ -592,12 +624,16 @@ async fn keep(dir: Option<&Path>, index: u32, frame: &Frame) {
 /// which is a dropped frame of the preview strip every step if it runs here. The stitcher
 /// travels to the worker and back rather than living behind a lock, because there is
 /// exactly one of it and exactly one thing using it at a time.
+///
+/// A push that fails hands the stitcher back with the error, so the caller can keep what
+/// it holds: `Stitcher::push` refuses a frame of the wrong size before it changes
+/// anything. Only a worker that died has no stitcher to give back.
 async fn push(
     mut stitcher: Stitcher,
     frame: Frame,
     hint: u32,
     preview: bool,
-) -> Result<(Stitcher, Next, Option<Frame>), String> {
+) -> Result<(Stitcher, Next, Option<Frame>), (Option<Box<Stitcher>>, String)> {
     let joined = gio::spawn_blocking(move || {
         let next = stitcher.push(frame, hint);
         // Composed here too, on the same trip: the canvas is already warm in this
@@ -610,9 +646,12 @@ async fn push(
         (stitcher, next, thumb)
     })
     .await
-    .map_err(|_| "the stitcher did not come back".to_owned())?;
+    .map_err(|_| (None, "the stitcher did not come back".to_owned()))?;
     let (stitcher, next, thumb) = joined;
-    Ok((stitcher, next.map_err(|e| e.to_string())?, thumb))
+    match next {
+        Ok(next) => Ok((stitcher, next, thumb)),
+        Err(e) => Err((Some(Box::new(stitcher)), e.to_string())),
+    }
 }
 
 fn report(stitcher: &Stitcher) -> Progress {
@@ -651,22 +690,34 @@ fn scale_of(frame: &Frame, rect: Rect, direction: ScrollDirection) -> f64 {
 /// the twin describes it, and everything downstream -- the card, the editor, the history,
 /// a save -- treats it as it treats a screenshot, which is the point of `spec/07` §1.1's
 /// "the stitched image goes through the normal post-capture path".
-pub fn file(shot: &Shot, rect: Rect, display: String) -> Result<CaptureResult, String> {
+///
+/// The PNG is encoded off the main loop, which a capture near the size limit would
+/// otherwise hold for seconds.
+pub async fn file(shot: Shot, rect: Rect, display: String) -> Result<CaptureResult, String> {
     let spool = crate::history::History::default_spool();
     std::fs::create_dir_all(&spool)
         .map_err(|e| format!("the spool {} could not be created: {e}", spool.display()))?;
     let path = spool.join(format!("{}.png", octosnap_core::capture::fresh_id()));
-    shot.frame.write(&path).map_err(|e| format!("the capture could not be written: {e}"))?;
+    // The selection's logical origin, with the length the capture actually grew to: a
+    // card, a pin and a restore all measure from this, and a scrolling capture is taller
+    // than the rect it was taken through.
+    let (rect, scale) = (grown(rect, &shot), shot.scale);
+    let target = path.clone();
+    let written = gio::spawn_blocking(move || write_whole(&shot.frame, &target)).await;
+    match written {
+        Ok(result) => result?,
+        Err(_) => {
+            remove_partial(&path);
+            return Err("the capture writer did not come back".to_owned());
+        }
+    }
     let now = glib::real_time().unsigned_abs();
     let capture = CaptureResult {
         meta_path: path.with_extension("json"),
         path,
         mode: CaptureMode::Scrolling,
-        // The selection's logical origin, with the length the capture actually grew to:
-        // a card, a pin and a restore all measure from this, and a scrolling capture is
-        // taller than the rect it was taken through.
-        rect: grown(rect, shot),
-        scale: shot.scale,
+        rect,
+        scale,
         display,
         cursor_rect: None,
         source_window: SourceWindow::default(),
@@ -681,15 +732,27 @@ pub fn file(shot: &Shot, rect: Rect, display: String) -> Result<CaptureResult, S
         linebreaks: None,
         project: None,
     };
-    match serde_json::to_vec_pretty(&capture) {
-        Ok(bytes) => {
-            if let Err(e) = std::fs::write(&capture.meta_path, bytes) {
-                warn!(path = %capture.meta_path.display(), "could not write the twin: {e}");
-            }
-        }
-        Err(e) => warn!("could not serialise the twin: {e}"),
-    }
+    crate::import::write_twin(&capture);
     Ok(capture)
+}
+
+/// Writes `frame` to `path`, or leaves no file there at all.
+///
+/// A write that fails part of the way -- a full disk -- leaves a truncated PNG in the
+/// spool that nothing points at and nothing will ever clean up.
+fn write_whole(frame: &Frame, path: &Path) -> Result<(), String> {
+    frame.write(path).map_err(|e| {
+        remove_partial(path);
+        format!("the capture could not be written: {e}")
+    })
+}
+
+fn remove_partial(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => debug!(path = %path.display(), "a partly written capture was removed"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!(path = %path.display(), "a partly written capture was left behind: {e}"),
+    }
 }
 
 /// The selection, grown to the size the capture reached.
@@ -753,6 +816,9 @@ pub struct Scroller {
     app: adw::Application,
     flow: crate::SharedFlow,
     active: std::cell::RefCell<Option<Active>>,
+    /// A capture's pill is being built: `active` is not set yet, and the capture is
+    /// already this one's (`begin`).
+    starting: Cell<bool>,
     runs: Cell<u64>,
 }
 
@@ -772,6 +838,7 @@ impl Scroller {
             app: app.clone(),
             flow,
             active: std::cell::RefCell::new(None),
+            starting: Cell::new(false),
             runs: Cell::new(0),
         })
     }
@@ -779,7 +846,7 @@ impl Scroller {
     /// True while a capture is up, so a second request can be refused rather than queued.
     #[must_use]
     pub fn is_scrolling(&self) -> bool {
-        self.active.borrow().is_some()
+        self.starting.get() || self.active.borrow().is_some()
     }
 
     /// `spec/07` §1.1 items 1 and 2: the selection is made, so show its controls.
@@ -791,8 +858,16 @@ impl Scroller {
             warn!("a scrolling capture is already running");
             return;
         }
+        // Claimed before the first await, not when the pill is up: building it waits for
+        // a frame and a placement, and a second request in that time passed the check
+        // above, built a second pill and took `active` over from the first.
+        // Lowered by a guard, so a `begin` dropped while it waits cannot leave the claim up
+        // and every later capture refused.
+        self.starting.set(true);
+        let starting = crate::recording::Raised(&self.starting);
         let display = self.display_for(request.rect).await;
         let (pill, in_shot) = self.build_pill(request).await;
+        drop(starting);
         let run = self.runs.get() + 1;
         self.runs.set(run);
         *self.active.borrow_mut() = Some(Active {
@@ -859,15 +934,18 @@ impl Scroller {
         self.ask(if running { controls::Ask::Done } else { controls::Ask::Start });
     }
 
-    /// Changes the direction before the capture starts.
-    pub fn set_direction(&self, direction: ScrollDirection) {
+    /// Changes the direction before the capture starts. `false` when a capture is already
+    /// running, whose direction is fixed, so the `scroll-direction` action can leave its
+    /// state saying the direction actually in use.
+    pub fn set_direction(&self, direction: ScrollDirection) -> bool {
         if let Some(active) = self.active.borrow().as_ref() {
             if active.pill.is_running() {
-                return;
+                return false;
             }
             active.direction.set(direction);
             active.pill.show_direction(direction);
         }
+        true
     }
 
     /// Runs the loop, and files what it produces.
@@ -958,26 +1036,39 @@ impl Scroller {
     /// The stitched result through `spec/07` §1.1 item 4's "normal post-capture path".
     async fn finish(self: &Rc<Self>, shot: Shot, rect: Rect, display: String) {
         let (width, height) = (shot.frame.width(), shot.frame.height());
-        match file(&shot, rect, display) {
+        let (ended, cut) = (shot.ended, shot.cut.clone());
+        match file(shot, rect, display).await {
             Ok(capture) => {
                 info!(
                     path = %capture.path.display(),
-                    width, height, ended = ?shot.ended,
+                    width, height, ?ended, cut = cut.is_some(),
                     "scrolling capture filed"
                 );
-                // `spec/07` §1.1 item 4: "a warning appears when the result is very long".
-                // Told after the fact rather than during, because it is not a reason to
-                // stop -- a 30 000 px changelog is a real thing to capture -- and the pill
-                // has already said so in yellow while it grew.
-                // A capture that stopped on its own was cut short, which the user has to
-                // hear about; one that is merely long gets the tray.
-                if let Some(reason) = ending(shot.ended, width.max(height)) {
+                if let Some(message) = cut {
+                    // Cut short by an error: kept, and the user told what stopped it,
+                    // since the capture is not the whole of what they scrolled. Instead of
+                    // the notice below rather than as well: both go under one id, and the
+                    // second would replace the first.
+                    notify::tell(
+                        &self.app,
+                        "scrolling",
+                        "Scrolling capture cut short",
+                        &format!("Kept what was stitched. {message}"),
+                        true,
+                    );
+                } else if let Some(reason) = ending(ended, width.max(height)) {
+                    // `spec/07` §1.1 item 4: "a warning appears when the result is very
+                    // long". Told after the fact rather than during, because it is not a
+                    // reason to stop -- a 30 000 px changelog is a real thing to capture --
+                    // and the pill has already said so in yellow while it grew.
+                    // A capture that stopped on its own was cut short, which the user has
+                    // to hear about; one that is merely long gets the tray.
                     notify::tell(
                         &self.app,
                         "scrolling",
                         "Scrolling capture",
                         &reason,
-                        shot.ended.is_some(),
+                        ended.is_some(),
                     );
                 }
                 let outcome = self.flow.handle(&capture).await;
@@ -1762,6 +1853,36 @@ mod tests {
             .expect("a capture");
         assert_eq!(shot.frame, typed(400, 360, 0), "what was stitched is kept");
         assert_eq!(bridge.scroll_ends().len(), 1, "the session is always ended");
+    }
+
+    /// A frame of another size -- a monitor that changed mode under the capture -- is an
+    /// error from the stitcher, and the capture ends on it with what it had rather than
+    /// losing all of it, and says why.
+    #[test]
+    fn a_frame_of_another_size_ends_the_capture_with_what_was_stitched() {
+        let frames = vec![typed(400, 300, 0), typed(400, 300, 25), typed(400, 200, 60)];
+        let stream = Played::new(frames, false);
+        let bridge = NullBridge::default();
+        let control = Control::new();
+        let rect = Rect::new(0, 0, 400, 300);
+        let shot =
+            run_on(run_live(&bridge, &stream, rect, Options::default(), &control, |_, _| {}))
+                .expect("a capture, cut short");
+        assert_eq!(shot.frame, typed(400, 325, 0), "what was stitched is kept");
+        assert!(shot.cut.is_some(), "and the capture says it was cut short");
+        assert_eq!(bridge.scroll_ends().len(), 1, "the session is always ended");
+    }
+
+    #[test]
+    fn a_capture_that_cannot_be_written_leaves_no_file() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        // A directory that is not there: the write fails, and nothing is left behind.
+        let path = dir.path().join("missing").join("shot.png");
+        assert!(write_whole(&typed(40, 30, 0), &path).is_err());
+        assert!(!path.exists());
+        let path = dir.path().join("shot.png");
+        write_whole(&typed(40, 30, 0), &path).expect("written");
+        assert!(path.exists());
     }
 
     #[test]

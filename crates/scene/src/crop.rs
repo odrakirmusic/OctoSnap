@@ -350,14 +350,26 @@ impl Crop {
             Drag::New { from } => {
                 let fresh = Bounds::from_corners(from, to);
                 match ratio {
-                    // A new rect is dragged by its bottom-right corner from its origin,
-                    // which is what makes the ratio apply the same way a resize does.
-                    Some(ratio) => handle::resize_to_ratio(
-                        Bounds::new(from.x, from.y, handle::MIN_EXTENT, handle::MIN_EXTENT),
-                        Handle::BottomRight,
-                        to,
-                        ratio,
-                    ),
+                    // A new rect is dragged by the corner the pointer went towards, with
+                    // the opposite one held at the press, which is what makes the ratio
+                    // apply the same way a resize does in whichever direction it goes.
+                    Some(ratio) => {
+                        let (left, up) = (to.x < from.x, to.y < from.y);
+                        let corner = match (left, up) {
+                            (true, true) => Handle::TopLeft,
+                            (false, true) => Handle::TopRight,
+                            (true, false) => Handle::BottomLeft,
+                            (false, false) => Handle::BottomRight,
+                        };
+                        let side = handle::MIN_EXTENT;
+                        let start = Bounds::new(
+                            if left { from.x - side } else { from.x },
+                            if up { from.y - side } else { from.y },
+                            side,
+                            side,
+                        );
+                        handle::resize_to_ratio(start, corner, to, ratio)
+                    }
                     None => fresh,
                 }
             }
@@ -481,6 +493,20 @@ fn best_nudge(edges: &[f64], targets: &[f64]) -> f64 {
         .filter(|nudge| nudge.abs() > 0.0)
         .min_by(|a, b| a.abs().total_cmp(&b.abs()))
         .unwrap_or(0.0)
+}
+
+/// `rect` on whole units, as Enter applies it, and at least one unit each way.
+///
+/// The edges are rounded and the size is what lies between them. Rounding the origin and
+/// the size each on its own moved the far edge when both ended in a half: a rect from 10.5
+/// to the picture's 1600 became 11 to 1601, and the crop then reached a unit past the
+/// picture and filled it.
+#[must_use]
+pub fn whole_units(rect: Bounds) -> Bounds {
+    let r = rect.normalised();
+    let (left, top) = (r.x.round(), r.y.round());
+    let (right, bottom) = ((r.x + r.width).round(), (r.y + r.height).round());
+    Bounds::new(left, top, (right - left).max(1.0), (bottom - top).max(1.0))
 }
 
 /// Whether a crop rect reaches outside the base image, so `spec/05` §11 item 7's
@@ -707,6 +733,31 @@ mod tests {
         let moving = Drag::Move { start, from: press };
         assert_eq!(moving.target(press, 5.0, 7.0), Point::new(238.0, 117.0));
         assert_eq!(Drag::New { from: press }.target(press, 5.0, 7.0), Point::new(238.0, 117.0));
+    }
+
+    #[test]
+    fn an_applied_crop_rounds_its_edges_not_its_size() {
+        // 10.5 to 1600: the far edge stays on the picture's.
+        let applied = whole_units(Bounds::new(10.5, 0.0, 1589.5, 900.0));
+        assert_eq!(applied, Bounds::new(11.0, 0.0, 1589.0, 900.0));
+        assert!(!expands(applied, base()));
+        // Less than a unit is still one.
+        assert_eq!(whole_units(Bounds::new(4.2, 4.2, 0.1, 0.1)), Bounds::new(4.0, 4.0, 1.0, 1.0));
+    }
+
+    /// A new rect with a ratio set grows towards the pointer in all four directions, held at
+    /// the press, as one without a ratio does.
+    #[test]
+    fn a_new_rect_with_a_ratio_follows_a_drag_up_or_left() {
+        let mut c = crop();
+        c.set_aspect(Aspect::SixteenNine, base());
+        let drag = Drag::New { from: Point::new(800.0, 500.0) };
+        let none = Targets::default();
+        let to = |x, y| c.drag_to(&drag, Point::new(x, y), &none, base());
+        assert_eq!(to(480.0, 320.0), Bounds::new(480.0, 320.0, 320.0, 180.0));
+        assert_eq!(to(1120.0, 320.0), Bounds::new(800.0, 320.0, 320.0, 180.0));
+        assert_eq!(to(480.0, 680.0), Bounds::new(480.0, 500.0, 320.0, 180.0));
+        assert_eq!(to(1120.0, 680.0), Bounds::new(800.0, 500.0, 320.0, 180.0));
     }
 
     /// The order matters: the pointer snaps, then the ratio corrects the other axis. A

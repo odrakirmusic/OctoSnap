@@ -72,6 +72,13 @@ impl Editor {
             debug!("the band is less than a pixel of the picture, or all of it");
             return false;
         };
+        // Asked before anything is written. A band that would leave nothing of what is
+        // shown is refused by the plan, and refused only after the cut picture was in the
+        // spool it left a file there that no document drew on.
+        if slice::plan(&scene, band, String::new()).is_none() {
+            debug!("the band is all of what is shown; nothing was cut");
+            return false;
+        }
         let cut = slice::cut_pixels(&pixels, stored);
         let Some(texture) = texture_of(cut) else { return false };
         let Some(path) = self.picture_file(&texture, "cut") else {

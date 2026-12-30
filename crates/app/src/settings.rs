@@ -546,6 +546,51 @@ pub fn sync_gif_defaults(config: &Settings) {
     }
 }
 
+/// The app key [`sync_api_enabled`] copies.
+pub const API_ENABLED_KEYS: &[&str] = &["api-enabled"];
+
+thread_local! {
+    /// Whether the log has said that the extension is too old for the copy of `api-enabled`.
+    static SAID_NO_API_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `spec/08` §9: copies `api-enabled` into the extension's `app-api-enabled`, which its
+/// D-Bus methods that start something for their caller read, so that while the switch is
+/// off they refuse every caller but this app (`extension/src/externalControl.ts`). Every
+/// command-line and link path ends in one of them, and the command line calls
+/// `BeginCapture` itself for a scrolling capture with no rectangle. Called when the
+/// extension appears and when the switch changes, as [`sync_gif_defaults`] is.
+///
+/// An extension too old to have the copy is said once to the log and left alone: its
+/// methods take any caller, as they always have, and there is nothing the user can do
+/// about it but update.
+pub fn sync_api_enabled(config: &Settings) {
+    const COPY: &str = "app-api-enabled";
+    let Some(ext) = extension_settings() else { return };
+    // The mirror's schema is this app's copy, which has the key whatever the extension has.
+    let has_copy = ext.settings_schema().is_some_and(|schema| schema.has_key(COPY))
+        && crate::remote_settings::reports(&ext, COPY);
+    let enabled = config.api_enabled();
+    let copy = if has_copy { ext.boolean(COPY) } else { enabled };
+    match api_copy_to_write(has_copy, copy, enabled) {
+        Some(value) => match ext.set_boolean(COPY, value) {
+            Ok(()) => info!(enabled = value, "copied api-enabled to the extension"),
+            Err(e) => warn!("could not copy api-enabled to the extension: {e}"),
+        },
+        None if !has_copy && !SAID_NO_API_COPY.replace(true) => info!(
+            "the extension's schema has no {COPY}; its D-Bus methods take any caller \
+             whatever api-enabled says"
+        ),
+        None => {}
+    }
+}
+
+/// What [`sync_api_enabled`] writes into the extension's copy: the switch, when the
+/// extension has a copy and it differs; nothing otherwise.
+fn api_copy_to_write(has_copy: bool, copy: bool, enabled: bool) -> Option<bool> {
+    (has_copy && copy != enabled).then_some(enabled)
+}
+
 /// Parses the action list, skipping anything this build does not recognise.
 ///
 /// A value written by a newer build must not empty the list -- that would silently turn
@@ -927,4 +972,20 @@ fn open_settings() -> Option<gio::Settings> {
         return None;
     }
     Some(gio::Settings::new(SCHEMA_ID))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_extensions_copy_of_api_enabled_follows_the_switch() {
+        assert_eq!(api_copy_to_write(true, true, false), Some(false), "turned off");
+        assert_eq!(api_copy_to_write(true, false, true), Some(true), "turned back on");
+        assert_eq!(api_copy_to_write(true, true, true), None, "already the same");
+        assert_eq!(api_copy_to_write(true, false, false), None);
+        // An older extension has no copy, and nothing is written to it either way.
+        assert_eq!(api_copy_to_write(false, true, false), None);
+        assert_eq!(api_copy_to_write(false, false, true), None);
+    }
 }

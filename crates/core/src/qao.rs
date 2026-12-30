@@ -298,6 +298,10 @@ pub struct Holds {
     /// written, the card would take its "Writing GIF…" badge with it and leave nothing on
     /// screen to say a file is on its way.
     pub rendering: bool,
+    /// A save chooser opened from the card is waiting for an answer. Not `menu_open`: the
+    /// menu that opened the chooser closes as the chooser appears, and the card has to
+    /// outlast the chooser, or the name the user picks would have no capture to save.
+    pub choosing: bool,
 }
 
 impl Holds {
@@ -308,11 +312,17 @@ impl Holds {
         uploading: false,
         dragging: false,
         rendering: false,
+        choosing: false,
     };
 
     #[must_use]
     pub const fn any(self) -> bool {
-        self.hovered || self.menu_open || self.uploading || self.dragging || self.rendering
+        self.hovered
+            || self.menu_open
+            || self.uploading
+            || self.dragging
+            || self.rendering
+            || self.choosing
     }
 }
 
@@ -617,6 +627,31 @@ impl Stack {
         }
         evicted
     }
+
+    /// How many cards of `height` the work area holds at once, never fewer than one.
+    ///
+    /// What a restore of many captures at once is bounded by: any more would only be
+    /// shown to be evicted again on the same turn.
+    #[must_use]
+    pub fn capacity(work_area_height: i32, height: i32) -> usize {
+        let room = work_area_height - 2 * MARGIN + GAP;
+        let stride = (height + GAP).max(1);
+        usize::try_from(room / stride).unwrap_or(0).max(1)
+    }
+}
+
+/// The height of the work area the stack stands in: the pointer's monitor when the cards
+/// follow it, the primary otherwise, as `PlaceWindow` chooses (`spec/04` §10 item 1).
+///
+/// `None` when the monitor list names neither, for the caller's fallback.
+#[must_use]
+pub fn stack_work_height(monitors: &[crate::Monitor], follow_pointer: bool) -> Option<i32> {
+    let chosen = if follow_pointer {
+        monitors.iter().find(|m| m.current).or_else(|| monitors.iter().find(|m| m.primary))
+    } else {
+        monitors.iter().find(|m| m.primary)
+    };
+    chosen.or_else(|| monitors.first()).map(|m| m.work_area.height).filter(|h| *h > 0)
 }
 
 /// `spec/04` §3's "Restore recently closed".
@@ -717,6 +752,12 @@ impl<T> PendingTrash<T> {
     pub fn take(&mut self, token: u64) -> Option<T> {
         let at = self.items.iter().position(|pending| pending.token == token)?;
         Some(self.items.remove(at).item)
+    }
+
+    /// Everything still waiting, oldest first, left where it is: what the history janitor
+    /// asks, since a capture in its undo window has no card to say it is still held.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.items.iter().map(|pending| &pending.item)
     }
 
     /// The newest entry, for an undo that has no token to offer.
@@ -1037,6 +1078,17 @@ mod tests {
         assert!(!timer.counts_down(), "a hairline that never moves looks broken");
     }
 
+    /// The menu that opened a save chooser closes under it; the chooser still holds.
+    #[test]
+    fn an_open_save_chooser_holds_the_card_after_its_menu_closes() {
+        let mut timer = CloseTimer::new(AutoClose::exact(5));
+        timer.set_holds(Holds { menu_open: true, choosing: true, ..Holds::default() });
+        timer.set_holds(Holds { choosing: true, ..Holds::default() });
+        assert!(!timer.tick(10_000));
+        timer.set_holds(Holds::default());
+        assert!(timer.tick(5_000));
+    }
+
     /// Overlapping holds: the reason `Holds` is a set and not a boolean.
     #[test]
     fn leaving_a_card_with_its_menu_open_does_not_resume_it() {
@@ -1184,6 +1236,47 @@ mod tests {
         assert_eq!(Stack::new().evict_for(400, 5_000), Vec::<CardId>::new());
     }
 
+    /// The capacity is the count `evict_for` would leave: five 129 px cards on a 736 px
+    /// work area, and never none.
+    #[test]
+    fn the_capacity_agrees_with_eviction() {
+        assert_eq!(Stack::capacity(768 - 32, 129), 5);
+        let mut stack = Stack::new();
+        for id in 1..=5 {
+            stack.push_newest(slot(id, 129));
+        }
+        assert!(stack.fits(768 - 32));
+        assert_eq!(stack.evict_for(768 - 32, 129).len(), 1, "a sixth does not fit");
+        assert_eq!(Stack::capacity(400, 5_000), 1);
+        assert_eq!(Stack::capacity(0, 129), 1);
+    }
+
+    /// The stack stands on one monitor, and that monitor's work area is what it fits in:
+    /// not the tallest monitor's whole height.
+    #[test]
+    fn the_stack_is_measured_on_its_own_monitor() {
+        let monitor = |height: i32, panel: i32, primary: bool, current: bool| crate::Monitor {
+            index: 0,
+            connector: String::new(),
+            geometry: Rect::new(0, 0, 1920, height),
+            work_area: Rect::new(0, panel, 1920, height - panel),
+            scale: 1.0,
+            geometry_scale: 1,
+            primary,
+            current,
+            refresh: None,
+        };
+        let laptop = monitor(1080, 32, true, true);
+        let external = monitor(2160, 0, false, false);
+        let monitors = [external.clone(), laptop.clone()];
+        assert_eq!(stack_work_height(&monitors, true), Some(1048));
+        assert_eq!(stack_work_height(&monitors, false), Some(1048));
+        let pointer_outside = [monitor(2160, 0, false, true), laptop];
+        assert_eq!(stack_work_height(&pointer_outside, true), Some(2160));
+        assert_eq!(stack_work_height(&pointer_outside, false), Some(1048));
+        assert_eq!(stack_work_height(&[], true), None);
+    }
+
     /// The reason [`SHADOW_MARGIN`] is capped at [`MARGIN`]: a wider band would put the
     /// window outside the work area, and Mutter's silent clamp would move the card.
     #[test]
@@ -1231,6 +1324,19 @@ mod tests {
         assert_eq!(pending.take(first), Some("first"), "the older one is still there");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.take(second), Some("second"));
+    }
+
+    /// What is waiting can be looked at without being taken: the janitor asks which
+    /// captures are in their undo window, and asking must not end the window.
+    #[test]
+    fn what_is_waiting_can_be_read_without_taking_it() {
+        let mut pending = PendingTrash::new();
+        let first = pending.push("first");
+        pending.push("second");
+        assert_eq!(pending.iter().copied().collect::<Vec<_>>(), ["first", "second"]);
+        assert_eq!(pending.len(), 2);
+        pending.take(first);
+        assert_eq!(pending.iter().copied().collect::<Vec<_>>(), ["second"]);
     }
 
     /// A click and a timeout landing in the same turn. Whichever is second finds nothing,

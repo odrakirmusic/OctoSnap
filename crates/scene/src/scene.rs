@@ -56,6 +56,32 @@ pub struct Scene {
     objects: Vec<Object>,
     /// `spec/05` §4.9: counters auto-increment, with a configurable start.
     next_number: u32,
+    /// Where each object sits among the others on its `z`. Not written: the file's own
+    /// order is what it is read back from.
+    #[serde(skip)]
+    stacking: Stacking,
+}
+
+/// The order objects on one `z` are drawn in, kept per id for the whole session.
+///
+/// An object's place is given once, when the scene first sees it (in creation order, or
+/// in file order for a document read back), and is kept when the object is removed. So
+/// an undone delete or an undone reorder puts the object back exactly where it was among
+/// its equals, which a sort on `z` alone cannot: it only knows the order the list happens
+/// to be in after the object left. `spec/05` §11 item 4's byte-identical `objects.json`
+/// after undo depends on it.
+#[derive(Debug, Clone, Default)]
+struct Stacking {
+    places: std::collections::HashMap<ObjectId, u64>,
+    next: u64,
+}
+
+/// Bookkeeping rather than content: two scenes holding the same objects in the same order
+/// are the same document, whatever ids either has seen and let go of.
+impl PartialEq for Stacking {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// How far past the canvas, the picture's frame or a spotlight's shape a word's box may
@@ -67,7 +93,7 @@ impl Scene {
     #[must_use]
     pub fn new(base: Base) -> Self {
         let canvas = base.bounds();
-        Self { base, canvas, objects: Vec::new(), next_number: 1 }
+        Self { base, canvas, objects: Vec::new(), next_number: 1, stacking: Stacking::default() }
     }
 
     #[must_use]
@@ -107,13 +133,27 @@ impl Scene {
     /// Adds an object, keeping the list in `z` order.
     ///
     /// Sorted on insert rather than on read because [`Self::render_order`] is called every
-    /// frame and an insert happens once per gesture. The sort is stable, so two objects
-    /// at the same z keep the order they were created in -- which is the only sensible
-    /// tiebreak and it has to be deterministic for `spec/05` §11 item 4's byte-identical
-    /// `objects.json`.
+    /// frame and an insert happens once per gesture. Two objects at the same z keep the
+    /// order they were created in -- which is the only sensible tiebreak -- and an object
+    /// put back by an undo takes its old place among them ([`Stacking`]).
     pub fn add(&mut self, object: Object) {
         self.objects.push(object);
-        self.objects.sort_by_key(|o| o.z);
+        self.restack();
+    }
+
+    /// Sorts by `z`, ties by each object's [`Stacking`] place, giving a place to any
+    /// object that has none yet in the order the list holds them now.
+    fn restack(&mut self) {
+        let stacking = &mut self.stacking;
+        for object in &self.objects {
+            stacking.places.entry(object.id).or_insert_with(|| {
+                let place = stacking.next;
+                stacking.next += 1;
+                place
+            });
+        }
+        let places = &self.stacking.places;
+        self.objects.sort_by_key(|o| (o.z, places.get(&o.id).copied().unwrap_or(u64::MAX)));
     }
 
     /// Removes an object and hands it back, so a command can put it there again.
@@ -129,7 +169,7 @@ impl Scene {
     pub fn replace(&mut self, object: Object) -> Option<Object> {
         let at = self.objects.iter().position(|o| o.id == object.id)?;
         let previous = std::mem::replace(&mut self.objects[at], object);
-        self.objects.sort_by_key(|o| o.z);
+        self.restack();
         Some(previous)
     }
 
@@ -428,10 +468,22 @@ impl Scene {
     }
 
     /// Replaces every object from `objects.json`.
+    ///
+    /// Everything finds an object by its id, so one repeated in the file would hide every
+    /// object after the first from the editor, and from the project's own checks. The
+    /// first keeps the id and the others get their own.
     pub fn load_objects_json(&mut self, json: &str) -> Result<(), serde_json::Error> {
         let mut objects: Vec<Object> = serde_json::from_str(json)?;
-        objects.sort_by_key(|o| o.z);
+        let mut taken = std::collections::HashSet::with_capacity(objects.len());
+        for object in &mut objects {
+            while !taken.insert(object.id) {
+                object.id = ObjectId::new();
+            }
+        }
+        // Places are handed out in file order, so ties are drawn as the file lists them.
+        self.stacking = Stacking::default();
         self.objects = objects;
+        self.restack();
         Ok(())
     }
 }
@@ -885,6 +937,46 @@ mod tests {
         let previous = s.replace(raised).expect("it is in the scene");
         assert_eq!(previous.z, 0);
         assert_eq!(s.render_order().last(), Some(&id), "it is on top now");
+    }
+
+    /// Three marks on one `z`: a delete or a reorder undone puts the mark back where it
+    /// was among them, not on top of them, so the file is the same bytes again.
+    #[test]
+    fn an_undo_puts_a_mark_back_in_its_place_among_equals() {
+        let mut s = scene();
+        let marks: Vec<Object> = (0..3).map(|i| rect_at(5, f64::from(i) * 100.0)).collect();
+        for mark in &marks {
+            s.add(mark.clone());
+        }
+        let before = s.to_objects_json().expect("serialises");
+        let mut history = crate::History::new();
+
+        for mark in &marks {
+            assert!(history.apply(&mut s, crate::Command::Remove(mark.clone())));
+            history.end_gesture();
+            assert!(history.undo(&mut s));
+            assert_eq!(s.to_objects_json().expect("serialises"), before, "removed {:?}", mark.id);
+
+            assert!(
+                history.apply(&mut s, crate::Command::Reorder { id: mark.id, before: 5, after: 6 })
+            );
+            history.end_gesture();
+            assert!(history.undo(&mut s));
+            assert_eq!(s.to_objects_json().expect("serialises"), before, "raised {:?}", mark.id);
+        }
+    }
+
+    /// A document read back draws its ties in the order the file lists them.
+    #[test]
+    fn a_document_read_back_keeps_its_ties_in_file_order() {
+        let marks: Vec<Object> = (0..3).map(|i| rect_at(5, f64::from(i) * 100.0)).collect();
+        let reversed: Vec<Object> = marks.iter().rev().cloned().collect();
+        let json = serde_json::to_string(&reversed).expect("serialises");
+        let mut s = scene();
+        s.load_objects_json(&json).expect("reads");
+        let ids: Vec<ObjectId> = s.objects().iter().map(|o| o.id).collect();
+        let expected: Vec<ObjectId> = reversed.iter().map(|o| o.id).collect();
+        assert_eq!(ids, expected);
     }
 
     #[test]

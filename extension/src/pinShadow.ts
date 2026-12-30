@@ -57,6 +57,16 @@ import {
 
 type PieceName = Exclude<ShadowPiece['name'], 'whole'>;
 
+/**
+ * Anything this listens to, by the signal's name: the window, its actor and the shadow's
+ * box, whose signals are not the same ones. `GObject.Object`'s own `connect` takes only the
+ * signals every object has (`@girs` 51).
+ */
+interface Emitter {
+    connect(signal: string, handler: () => void): number;
+    disconnect(id: number): void;
+}
+
 /** Premultiplied RGBA bytes as a texture the stage can draw. */
 function contentOf(piece: ShadowPiece): Clutter.Content {
     return imageContent(piece.pixels, piece.width, piece.height);
@@ -103,7 +113,7 @@ class WindowShadow {
     /** The size and scale the pieces were last laid out for. */
     #laidOut = '';
     #relayout = 0;
-    #handlers: [GObject.Object, number][] = [];
+    #handlers: [Emitter, number][] = [];
     #bindings: GObject.Binding[] = [];
     readonly #onGone: () => void;
 
@@ -211,7 +221,7 @@ class WindowShadow {
         this.#onGone();
     }
 
-    #connect(object: GObject.Object, signal: string, handler: () => void): void {
+    #connect(object: Emitter, signal: string, handler: () => void): void {
         this.#handlers.push([object, object.connect(signal, handler)]);
     }
 

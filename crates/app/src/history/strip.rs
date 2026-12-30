@@ -1227,15 +1227,31 @@ impl Strip {
     /// `spec/07` §4.2's Restore: the entry leaves the history and becomes a card again.
     fn restore(self: &Rc<Self>, ids: &[String]) {
         let Some(overlay) = crate::overlay() else { return };
+        // No more than the stack shows at once, the newest of the selection: any more would
+        // be shown only to be evicted and filed again on the same turn. The rest stay here.
+        let (chosen, left) = octosnap_core::history::to_restore(
+            &self.history.entries.borrow(),
+            ids,
+            overlay.capacity(),
+        );
         let mut restored = 0;
-        for id in ids {
+        for id in &chosen {
             if let Some((capture, saved_to)) = self.history.take(id)
                 && overlay.show(&capture, saved_to.as_deref())
             {
                 restored += 1;
             }
         }
-        info!(restored, "restored from the history strip");
+        info!(restored, left, "restored from the history strip");
+        if left > 0 {
+            crate::notify::tell(
+                &self.app,
+                "history-restore",
+                &format!("Restored the newest {restored}"),
+                &format!("{left} more stay in the history: the screen holds no more cards."),
+                false,
+            );
+        }
         self.close();
     }
 

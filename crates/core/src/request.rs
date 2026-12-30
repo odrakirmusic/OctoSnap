@@ -16,6 +16,7 @@
 
 use crate::capture::{CaptureMode, RequestedAction};
 use crate::geometry::Rect;
+use crate::scroll::ScrollDirection;
 
 /// A parsed capture request, ready to be encoded as `BeginCapture`'s arguments.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +38,10 @@ pub struct CaptureRequest {
     /// `spec/03` §4's scrolling URL parameter: begin without waiting for the Start button.
     /// Its twin, `autoscroll`, went with auto-scroll (D153).
     pub start: Option<bool>,
+    /// A scrolling capture's direction, for the one that has no rect yet: the selection is
+    /// the extension's to ask for, and what was asked of the capture has to come back with
+    /// it. `None` leaves it to the user's setting, as every option here does.
+    pub direction: Option<ScrollDirection>,
     /// `spec/07` §2.1's two text shortcuts, and appendix A.8's `capture-text?linebreaks=`:
     /// keep the page's line breaks for *this* read rather than joining the paragraphs.
     ///
@@ -58,6 +63,7 @@ impl CaptureRequest {
             timer: None,
             action: None,
             start: None,
+            direction: None,
             linebreaks: None,
         }
     }
@@ -100,6 +106,86 @@ impl CaptureRequest {
     pub fn with_timer(mut self, timer: Option<i32>) -> Self {
         self.timer = timer;
         self
+    }
+
+    /// Whether the options make sense for the mode, the one rule the CLI and the URL
+    /// scheme share so that they cannot drift apart.
+    ///
+    /// An option the mode would ignore is refused rather than dropped: the extension's
+    /// window picker and All-In-One overlay never read `rect`, and only a self-timer
+    /// reads `timer`, so either one silently ignored looks like OctoSnap getting it wrong.
+    /// All-In-One takes a timer too: it is the countdown of the self-timer chosen from its
+    /// toolbar (`flow.ts`).
+    pub fn validate(&self) -> Result<(), RequestError> {
+        if let Some(seconds) = self.timer {
+            validate_timer(seconds)?;
+            if !matches!(self.mode, CaptureMode::SelfTimer | CaptureMode::AllInOne) {
+                return Err(RequestError::TimerWithoutSelfTimer);
+            }
+        }
+        if self.rect.is_some() && !takes_rect(self.mode) {
+            return Err(RequestError::RectIgnored { mode: self.mode.as_wire() });
+        }
+        Ok(())
+    }
+}
+
+/// The self-timer's countdown, in seconds, as a caller may ask for it.
+///
+/// Zero is a capture with no countdown, which the extension's `Countdown` already treats
+/// as such. The top is well past `shot-timer`'s 10 s, because the CLI's and a link's own
+/// timer win over the setting, but bounded: a link with `timer=2000000000` would otherwise
+/// put up a countdown of decades.
+pub const TIMER_SECONDS: std::ops::RangeInclusive<i32> = 0..=600;
+
+/// Checks a requested countdown against [`TIMER_SECONDS`].
+pub fn validate_timer(seconds: i32) -> Result<i32, RequestError> {
+    if TIMER_SECONDS.contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(RequestError::TimerOutOfRange {
+            seconds,
+            min: *TIMER_SECONDS.start(),
+            max: *TIMER_SECONDS.end(),
+        })
+    }
+}
+
+/// The modes whose selection an explicit rect replaces (`flow.ts`): the rest choose their
+/// own region, a window or the toolbar's, and would ignore it.
+const fn takes_rect(mode: CaptureMode) -> bool {
+    matches!(
+        mode,
+        CaptureMode::Area
+            | CaptureMode::SelfTimer
+            | CaptureMode::PreviousArea
+            | CaptureMode::Fullscreen
+            | CaptureMode::Ocr
+            | CaptureMode::Scrolling
+            | CaptureMode::Record
+    )
+}
+
+/// What [`CaptureRequest::validate`] refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RequestError {
+    #[error("{seconds} is not between {min} and {max} seconds")]
+    TimerOutOfRange { seconds: i32, min: i32, max: i32 },
+    #[error("only applies to the self-timer")]
+    TimerWithoutSelfTimer,
+    #[error("the {mode} mode chooses its own region and would ignore it")]
+    RectIgnored { mode: &'static str },
+}
+
+impl RequestError {
+    /// The option the error is about, for a caller that names it in its own spelling
+    /// (`--timer` on the command line, `timer=` in a link).
+    #[must_use]
+    pub const fn option(&self) -> &'static str {
+        match self {
+            Self::TimerOutOfRange { .. } | Self::TimerWithoutSelfTimer => "timer",
+            Self::RectIgnored { .. } => "rect",
+        }
     }
 }
 
@@ -205,6 +291,46 @@ mod tests {
     fn an_empty_display_is_treated_as_unset() {
         let request = CaptureRequest::new(CaptureMode::Fullscreen).with_display("");
         assert_eq!(request.display, None);
+    }
+
+    #[test]
+    fn a_timer_is_a_self_timer_option_within_its_range() {
+        assert_eq!(validate_timer(0), Ok(0));
+        assert_eq!(validate_timer(600), Ok(600));
+        assert!(validate_timer(-1).is_err());
+        assert!(validate_timer(601).is_err());
+        assert!(validate_timer(i32::MAX).is_err());
+
+        let timed = |mode, seconds| CaptureRequest::new(mode).with_timer(Some(seconds)).validate();
+        assert_eq!(timed(CaptureMode::SelfTimer, 3), Ok(()));
+        // The countdown of the self-timer picked from the All-In-One toolbar.
+        assert_eq!(timed(CaptureMode::AllInOne, 3), Ok(()));
+        assert_eq!(timed(CaptureMode::Window, 3), Err(RequestError::TimerWithoutSelfTimer));
+        assert_eq!(timed(CaptureMode::Area, 3), Err(RequestError::TimerWithoutSelfTimer));
+        assert!(matches!(
+            timed(CaptureMode::SelfTimer, -5),
+            Err(RequestError::TimerOutOfRange { seconds: -5, .. })
+        ));
+    }
+
+    #[test]
+    fn a_rect_is_refused_by_a_mode_that_chooses_its_own_region() {
+        let rect = Some(Rect::new(0, 0, 10, 10));
+        for mode in [CaptureMode::Window, CaptureMode::AllInOne] {
+            let Err(error) = CaptureRequest::new(mode).with_rect(rect).validate() else {
+                panic!("{mode:?} took a rect");
+            };
+            assert_eq!(error.option(), "rect");
+        }
+        for mode in [
+            CaptureMode::Area,
+            CaptureMode::SelfTimer,
+            CaptureMode::PreviousArea,
+            CaptureMode::Fullscreen,
+            CaptureMode::Ocr,
+        ] {
+            assert_eq!(CaptureRequest::new(mode).with_rect(rect).validate(), Ok(()));
+        }
     }
 
     #[test]

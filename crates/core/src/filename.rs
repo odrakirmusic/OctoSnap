@@ -104,7 +104,28 @@ fn shorten(value: &str, bytes: usize) -> String {
         return value.to_owned();
     }
     let ellipsis = '\u{2026}';
+    if bytes < ellipsis.len_utf8() {
+        return cut_to_bytes(value, bytes);
+    }
     format!("{}{ellipsis}", cut_to_bytes(value, bytes - ellipsis.len_utf8()))
+}
+
+/// The most bytes each `{app}` or `{window}` may take so that, together, they fit in
+/// `room`: whatever is short enough keeps all of itself, and the long ones share what is
+/// left equally. `usize::MAX` when everything fits.
+fn token_cap(room: usize, lengths: &[usize]) -> usize {
+    let mut lengths = lengths.to_vec();
+    lengths.sort_unstable();
+    let (mut room, mut left) = (room, lengths.len());
+    for length in lengths {
+        let share = room / left;
+        if length > share {
+            return share;
+        }
+        room -= length;
+        left -= 1;
+    }
+    usize::MAX
 }
 
 /// The longest start of `value` that fits in `bytes`, cut between characters.
@@ -155,8 +176,35 @@ pub fn sanitize(value: &str) -> String {
 ///
 /// An unrecognised token is left in place rather than dropped, so a typo is visible in
 /// the settings preview instead of silently producing a shorter name.
+///
+/// `{app}` and `{window}` are budgeted against what the rest of the template renders to,
+/// because the whole name is cut at [`NAME_BYTES`] from the end: two long titles that each
+/// kept their own [`NAME_TOKEN_BYTES`] used to push the date, the counter and `@2x` off it.
 #[must_use]
 pub fn render(template: &str, context: &Context) -> String {
+    // Once with the two titles empty, to learn how much the rest of the name takes and
+    // how long each title is, then once with them cut to the room that leaves.
+    let mut lengths = Vec::new();
+    let rest = fill(template, context, 0, &mut lengths).len();
+    let cap = if lengths.is_empty() {
+        NAME_TOKEN_BYTES
+    } else {
+        token_cap(NAME_BYTES.saturating_sub(rest), &lengths).min(NAME_TOKEN_BYTES)
+    };
+    let out = fill(template, context, cap, &mut Vec::new());
+
+    let cleaned = cut_to_bytes(&sanitize(&out), NAME_BYTES);
+    if cleaned.is_empty() {
+        // A template that renders to nothing would produce a file called ".png".
+        context.capture_type.as_str().to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// The template with every token substituted and `{app}` and `{window}` cut to `cap`
+/// bytes, the full length of each of those pushed onto `lengths`.
+fn fill(template: &str, context: &Context, cap: usize, lengths: &mut Vec<usize>) -> String {
     let mut out = String::with_capacity(template.len() + 16);
     let mut rest = template;
 
@@ -167,7 +215,7 @@ pub fn render(template: &str, context: &Context) -> String {
         match after.find('}') {
             Some(end) => {
                 let token = &after[1..end];
-                match substitute(token, context) {
+                match substitute(token, context, cap, lengths) {
                     Some(value) => out.push_str(&value),
                     // Unknown token: keep it verbatim, braces included.
                     None => out.push_str(&after[..=end]),
@@ -186,17 +234,20 @@ pub fn render(template: &str, context: &Context) -> String {
     if context.retina_suffix {
         out.push_str("@2x");
     }
-
-    let cleaned = cut_to_bytes(&sanitize(&out), NAME_BYTES);
-    if cleaned.is_empty() {
-        // A template that renders to nothing would produce a file called ".png".
-        context.capture_type.as_str().to_owned()
-    } else {
-        cleaned
-    }
+    out
 }
 
-fn substitute(token: &str, context: &Context) -> Option<String> {
+fn substitute(
+    token: &str,
+    context: &Context,
+    cap: usize,
+    lengths: &mut Vec<usize>,
+) -> Option<String> {
+    let mut long = |value: &str| {
+        let value = sanitize(value);
+        lengths.push(value.len());
+        Some(shorten(&value, cap))
+    };
     // Rendering in local time is the default; `spec/08`'s UTC setting opts out.
     let local: DateTime<Local> = context.timestamp.into();
 
@@ -244,8 +295,8 @@ fn substitute(token: &str, context: &Context) -> Option<String> {
             let width = context.counter_width.clamp(1, 4) as usize;
             Some(format!("{:0width$}", context.counter, width = width))
         }
-        "app" => Some(shorten(&sanitize(&context.app), NAME_TOKEN_BYTES)),
-        "window" => Some(shorten(&sanitize(&context.window), NAME_TOKEN_BYTES)),
+        "app" => long(&context.app),
+        "window" => long(&context.window),
         "type" => Some(context.capture_type.as_str().to_owned()),
         "w" => Some(context.width.to_string()),
         "h" => Some(context.height.to_string()),
@@ -286,6 +337,31 @@ mod tests {
         assert!(name.len() <= NAME_BYTES, "{} bytes", name.len());
         assert!(name.ends_with("\u{2026} 2026-09-07"), "{name}");
         assert!(name.len() - " 2026-09-07".len() <= NAME_TOKEN_BYTES, "{name}");
+    }
+
+    /// Two long titles share the room between them, and what the template puts after
+    /// them -- the date, the counter, `@2x` -- stays on the name.
+    #[test]
+    fn two_long_titles_leave_the_date_counter_and_suffix_in_place() {
+        let long = Context {
+            app: "A".repeat(150),
+            window: "\u{65e5}".repeat(100),
+            counter: 42,
+            counter_width: 3,
+            retina_suffix: true,
+            ..ctx()
+        };
+        let name = render("{app} {window} {yyyy}-{MM}-{dd} {n}", &long);
+        assert!(name.len() <= NAME_BYTES, "{} bytes", name.len());
+        assert!(name.ends_with("\u{2026} 2026-09-07 042@2x"), "{name}");
+        assert!(name.starts_with("AAAA"), "{name}");
+
+        // A short app keeps all of itself and the window takes the rest.
+        let short_app = Context { app: "Firefox".to_owned(), ..long };
+        let name = render("{app} {window} {yyyy}-{MM}-{dd} {n}", &short_app);
+        assert!(name.starts_with("Firefox \u{65e5}"), "{name}");
+        assert!(name.ends_with(" 2026-09-07 042@2x"), "{name}");
+        assert!(name.len() <= NAME_BYTES, "{} bytes", name.len());
     }
 
     #[test]

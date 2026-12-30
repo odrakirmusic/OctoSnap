@@ -37,6 +37,72 @@ use super::window::{Closing, Editor};
 /// further arithmetic. `spec/05` §11 item 2's 2x export is the same call with 2.0.
 pub const EXPORT_SCALE: f64 = 1.0;
 
+/// The most pixels one export may be: a gigapixel, four gigabytes once rendered.
+///
+/// The longest scrolling capture the stitcher makes, on the widest display, is under half
+/// of it. Past it the renderer is asked for memory no machine has spare, and the
+/// allocation failing takes the whole app with it -- the cards, the pins and a recording
+/// under way -- so an export that large is refused instead.
+const MAX_EXPORT_PIXELS: f64 = 1_073_741_824.0;
+
+/// The most pixels a print renders above the document's own. A sheet of A3 at 600 dpi is
+/// about this many.
+const PRINT_PIXELS: f64 = 64_000_000.0;
+
+/// The size in pixels of a `width` x `height` canvas exported at `scale`, or `None` when
+/// that is not a picture: a scale that is not a positive number, or more pixels than
+/// [`MAX_EXPORT_PIXELS`].
+///
+/// A side is never less than one pixel. A strip a few pixels high is still a picture, and
+/// its thumbnail -- scaled to 256 on the long side -- rounded the short one to nothing,
+/// which is a size the renderer does not take.
+pub(super) fn export_extent(width: f64, height: f64, scale: f64) -> Option<(i32, i32)> {
+    if !(scale.is_finite() && scale > 0.0 && width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let (wide, high) = ((width * scale).round().max(1.0), (height * scale).round().max(1.0));
+    // Neither is NaN here: the scale is finite and the sides are positive.
+    if wide * high > MAX_EXPORT_PIXELS {
+        return None;
+    }
+    // Each is at least one, so neither is more than their product.
+    #[allow(clippy::cast_possible_truncation)]
+    Some((wide as i32, high as i32))
+}
+
+/// The scale a `width` x `height` document is rendered at for the printer.
+///
+/// The capture's own scale where that is affordable, so the marks on a HiDPI capture are
+/// drawn as finely as the screen showed them. The document is already one unit per pixel
+/// of the picture, so the picture gains nothing from it; a long capture at 200 % was three
+/// times its own considerable size in memory for the same page. Never under one: the
+/// printer gets every pixel the picture has.
+fn print_scale(capture_scale: f64, width: f64, height: f64) -> f64 {
+    let wanted = if capture_scale.is_finite() { capture_scale.max(1.0) } else { 1.0 };
+    let pixels = width * height;
+    if pixels.is_nan() || pixels <= 0.0 {
+        return 1.0;
+    }
+    wanted.min((PRINT_PIXELS / pixels).sqrt()).max(1.0)
+}
+
+/// Whether the window's harness actions are installed: `OCTOSNAP_HARNESS=1` in the app's
+/// environment, read once. Not a setting, for the reason `OCTOSNAP_KEEP_FRAMES` is not
+/// one: no user wants it, and the scripts under `docs/spikes/tools` that drive the editor
+/// over D-Bus start the app themselves and can say so (`flatpak run
+/// --env=OCTOSNAP_HARNESS=1 …` for a Flatpak). The application's own harness actions
+/// that write to a path they are given (`write-report`) ask the same switch.
+pub(crate) fn harness() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| harness_switch(std::env::var_os("OCTOSNAP_HARNESS").as_deref()))
+}
+
+/// `OCTOSNAP_HARNESS`'s value as on or off: `1` is on, and so is nothing else, so a stray
+/// `0`, `false` or empty value cannot open the actions by being present.
+fn harness_switch(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == "1")
+}
+
 impl Editor {
     /// The factor an export renders at: the document's own scale, or -- when `spec/08`
     /// §7's `ann-export-scale` says `1x` -- the one that brings a HiDPI capture down to
@@ -50,6 +116,9 @@ impl Editor {
         }
     }
 }
+
+/// What [`EditorActions::pins_showing`] is: whether any pin shows one of these files.
+pub type PinsShowing = Box<dyn Fn(&[PathBuf]) -> bool>;
 
 /// What the bottom bar needs from the capture flow.
 ///
@@ -82,6 +151,9 @@ pub struct EditorActions {
     /// so both the original spool path and the render's path have to be offered. Answers
     /// nothing, because the editor does not care how many pins there were.
     pub refresh_pins: Box<dyn Fn(Vec<PathBuf>, CaptureResult)>,
+    /// Whether any pin shows one of these files: asked before a crop renders the document
+    /// for [`Self::refresh_pins`], so that no pin means no render.
+    pub pins_showing: PinsShowing,
     /// `spec/07` §2.1's Copy Text, "from a card/pin/**editor** menu".
     ///
     /// The *rendered* document and not the capture file, because the editor is where the
@@ -182,6 +254,12 @@ impl std::fmt::Debug for EditorActions {
 }
 
 impl Editor {
+    /// Where [`Self::export_png`] writes: `<stem>-annotated.png` beside the capture.
+    pub(super) fn export_path(&self) -> Option<PathBuf> {
+        let stem = self.capture.path.file_stem()?.to_string_lossy().into_owned();
+        Some(self.capture.path.with_file_name(format!("{stem}-annotated.png")))
+    }
+
     /// Renders the document and writes it beside the capture in the spool.
     ///
     /// Beside the capture rather than in `/tmp`: the spool is the app's own cache, the
@@ -191,8 +269,7 @@ impl Editor {
     pub(super) fn export_png(&self, scale: f64) -> Option<PathBuf> {
         let started = std::time::Instant::now();
         let texture = self.canvas.render_texture(scale)?;
-        let stem = self.capture.path.file_stem()?.to_string_lossy().into_owned();
-        let path = self.capture.path.with_file_name(format!("{stem}-annotated.png"));
+        let path = self.export_path()?;
         if !Self::encode_png(&texture, &path) {
             return None;
         }
@@ -299,8 +376,8 @@ impl Editor {
 
     /// `spec/05` §7: "Print | Ctrl+P | GTK print dialog".
     ///
-    /// The document rendered at the capture's own scale -- every pixel it has -- painted
-    /// onto the page through Cairo. A screenshot is fitted inside the printable area with
+    /// The document rendered with every pixel it has, and at the capture's own scale where
+    /// that is affordable ([`print_scale`]), painted onto the page through Cairo. A screenshot is fitted inside the printable area with
     /// its proportions kept and centred; a capture much longer than the page is set to the
     /// page's width and cut over as many pages as it needs (`spec/07` §1 item 6), which
     /// `octosnap_core::print` lays out.
@@ -315,7 +392,10 @@ impl Editor {
     }
 
     fn print(self: &Rc<Self>, pdf: Option<&std::path::Path>) -> bool {
-        let scale = self.capture.scale.max(1.0);
+        self.commit_text_edit();
+        let (wide, high) =
+            self.canvas.scene().map_or((0.0, 0.0), |s| (s.canvas.width, s.canvas.height));
+        let scale = print_scale(self.capture.scale, wide, high);
         let Some(texture) = self.canvas.render_texture(scale) else {
             crate::notify::action_failed(&self.app, "Print", "the document could not be rendered");
             return false;
@@ -464,14 +544,24 @@ impl Editor {
             height: (scene.canvas.height / base_scale).round() as i32,
         };
         // Not the capture's project: the render is of the document as it is now, which
-        // only `keep_document` can match to one (D167).
+        // only `keep_document` can match to one (D167). Nor its twin: a render filed or
+        // trashed with the capture's own twin path took that twin with it, while the
+        // capture was still open here, and the history read the capture's rect for a
+        // picture that had been cropped since.
         Some(CaptureResult {
+            meta_path: path.with_extension("json"),
             path,
             rect,
             scale: base_scale * scale,
             project: None,
             ..self.capture.clone()
         })
+    }
+
+    /// [`Self::rendered_capture`] for something that keeps the picture and may open it
+    /// again: a pin.
+    pub(super) fn rendered_for_pin(&self, scale: f64) -> Option<CaptureResult> {
+        self.rendered_capture(scale).map(finished)
     }
 
     /// Renders the document to a path the caller names.
@@ -521,11 +611,16 @@ impl Editor {
     /// **persisting the document** in §7's Close sense — more so than an export, since it
     /// is the only form that keeps the objects.
     pub(super) fn save_project(self: &Rc<Self>, path: &std::path::Path) -> bool {
+        self.commit_text_edit();
         let Some(scene) = self.canvas.scene() else { return false };
         let started = std::time::Instant::now();
         let thumbnail = self.thumbnail_png();
         let created = glib::real_time().unsigned_abs() / 1_000_000;
-        match project::write(path, &scene, &self.capture.path, thumbnail.as_deref(), created) {
+        // The picture the document is drawn on now, which a Cut Out has replaced with a
+        // file of its own (`ANN-31`): the capture this editor opened on still has the band
+        // that was cut, and the manifest describes the picture without it.
+        let base = std::path::Path::new(&scene.base.file);
+        match project::write(path, &scene, base, thumbnail.as_deref(), created) {
             Ok(()) => {
                 info!(
                     path = %path.display(),
@@ -584,7 +679,27 @@ impl Editor {
     /// § 11 item 2 is "export at 2x matches the canvas at 100 %", which cannot be checked
     /// at all without a scale that comes from outside. `editor-test.sh` exports both and
     /// compares them.
+    ///
+    /// Everything but Copy Text is for a harness, and is installed only when the app was
+    /// started with `OCTOSNAP_HARNESS=1` ([`harness`]). A window's actions answer any peer
+    /// on the session bus, and these write and read whatever paths they are given, render
+    /// at whatever scale they are told, and close the window without asking -- none of
+    /// which a user's editor should offer to every process that can see it.
     pub(super) fn install_actions(self: &Rc<Self>) {
+        // `spec/07` §2.1's Copy Text, on the Copy button's menu.
+        let recognise = gio::SimpleAction::new("recognise", None);
+        {
+            let editor = Rc::downgrade(self);
+            recognise.connect_activate(move |_, _| {
+                let Some(editor) = editor.upgrade() else { return };
+                editor.copy_text();
+            });
+        }
+        self.window.add_action(&recognise);
+
+        if !harness() {
+            return;
+        }
         let Some(kind) = glib::VariantTy::new("(ds)").ok() else { return };
         let export = gio::SimpleAction::new("export", Some(kind));
         let editor = Rc::downgrade(self);
@@ -929,17 +1044,6 @@ impl Editor {
             });
         }
         self.window.add_action(&pick);
-
-        // `spec/07` §2.1's Copy Text, on the Copy button's menu.
-        let recognise = gio::SimpleAction::new("recognise", None);
-        {
-            let editor = Rc::downgrade(self);
-            recognise.connect_activate(move |_, _| {
-                let Some(editor) = editor.upgrade() else { return };
-                editor.copy_text();
-            });
-        }
-        self.window.add_action(&recognise);
     }
 
     /// `spec/07` §2.1's Copy Text from the editor.
@@ -1234,6 +1338,7 @@ impl Editor {
             let editor = Rc::downgrade(self);
             source.connect_prepare(move |_, _, _| {
                 let editor = editor.upgrade()?;
+                editor.commit_text_edit();
                 let path = editor.export_png(editor.export_scale())?;
                 let file = gio::File::for_path(&path);
                 // Order is the contract, as it is for a card: a file first, so a file
@@ -1257,6 +1362,7 @@ impl Editor {
     /// close it" (2026-09-23). Copying is often the middle of the work -- paste it, look,
     /// fix an arrow, copy again -- and the window is one click from gone either way.
     pub(super) fn copy_rendered(self: &Rc<Self>) {
+        self.commit_text_edit();
         let Some(capture) = self.rendered_capture(self.export_scale()) else {
             crate::notify::action_failed(&self.app, "Copy", "the document could not be rendered");
             return;
@@ -1284,6 +1390,7 @@ impl Editor {
     /// "Show in Files", which is the app's `reveal-last` -- the flow has just recorded
     /// this path as the last saved.
     pub(super) fn save_rendered(self: &Rc<Self>) {
+        self.commit_text_edit();
         let Some(capture) = self.rendered_capture(self.export_scale()) else {
             crate::notify::action_failed(&self.app, "Save", "the document could not be rendered");
             return;
@@ -1380,6 +1487,7 @@ impl Editor {
     /// a hint about what to show, and a user who types `notes.octosnap` under the PNG
     /// filter has said what they want more clearly than the dropdown has.
     pub(super) fn save_rendered_as(self: &Rc<Self>) {
+        self.commit_text_edit();
         let images = gtk::FileFilter::new();
         images.set_name(Some("Image"));
         images.add_mime_type("image/png");
@@ -1498,7 +1606,8 @@ impl Editor {
     /// precedent. The close is a final one (D108): the pin holds the render now, and a
     /// card with the same picture beside it would be the capture in two places.
     pub(super) fn pin_rendered(self: &Rc<Self>, keep: bool) {
-        let Some(capture) = self.rendered_capture(self.export_scale()) else {
+        self.commit_text_edit();
+        let Some(capture) = self.rendered_capture(self.export_scale()).map(finished) else {
             crate::notify::action_failed(&self.app, "Pin", "the document could not be rendered");
             return;
         };
@@ -1588,9 +1697,14 @@ impl Editor {
     /// untouched document goes back as the capture it was; an edited one as a render that
     /// is a capture of its own, carrying the document -- objects, undo stack and all --
     /// so the card's Annotate picks up exactly where this left off.
-    pub(super) fn hand_back(self: &Rc<Self>) {
-        if self.handed_back.replace(true) {
-            return;
+    ///
+    /// Answers whether the window may go. The one time it may not is an edited document
+    /// whose render could not be made -- a spool that will not take the file, a window with
+    /// no renderer: the first close is refused and says so, because going on would leave
+    /// the capture without the marks, and the same document closed again is let through.
+    pub(super) fn hand_back(self: &Rc<Self>) -> bool {
+        if self.handed_back.get() {
+            return true;
         }
         // Whatever is half-done lands or goes first: a text box being typed into is part
         // of the document, and a crop that was never applied is not.
@@ -1604,6 +1718,18 @@ impl Editor {
         } else if let Some(document) = self.keep_document() {
             Returned::Edited(Box::new(document))
         } else {
+            let scene = self.canvas.scene();
+            if *self.refused_on.borrow() != scene {
+                warn!("the annotations could not be rendered; the editor stays open");
+                *self.refused_on.borrow_mut() = scene;
+                // Back to what the title bar's own button means, whichever close this was.
+                self.closing.set(Closing::ToPreview);
+                self.toast(
+                    "The annotations could not be kept. Close again to go on without them.",
+                    None,
+                );
+                return false;
+            }
             crate::notify::action_failed(
                 &self.app,
                 "Close",
@@ -1611,11 +1737,13 @@ impl Editor {
             );
             Returned::Unchanged
         };
+        self.handed_back.set(true);
         info!(?closing, edited = matches!(returned, Returned::Edited(_)), "editor closing");
         (self.actions.closed)(match closing {
             Closing::ToPreview => Closed::Preview(returned),
             Closing::Final | Closing::Pinned => Closed::Final(returned),
         });
+        true
     }
 
     /// The document as a capture of its own, and the document itself (D108).
@@ -1640,19 +1768,7 @@ impl Editor {
         if !Self::encode_png(&texture, &path) {
             return None;
         }
-        let described = self.described(path, scale)?;
-        let render = CaptureResult {
-            meta_path: described.path.with_extension("json"),
-            mode: match described.mode {
-                octosnap_core::CaptureMode::Window => octosnap_core::CaptureMode::Area,
-                mode => mode,
-            },
-            confirmed_at: None,
-            animation_ms: 0,
-            requested_action: None,
-            modifiers: super::window::SHIFT_MASK,
-            ..described
-        };
+        let render = finished(self.described(path, scale)?);
         let depth = self.history.borrow().depth();
         let scene = self.canvas.scene()?;
         // The project only when it holds what this picture shows: Annotate on the card or
@@ -1679,6 +1795,25 @@ impl Editor {
             saved,
             project,
         })
+    }
+}
+
+/// A render described as a picture that is finished, for whatever keeps it and may open it
+/// again -- a card, the history, a pin. The four fields that would make it act like a fresh
+/// capture are cleared: no fly-in, no plan, no window to trim a shadow off; and Shift is
+/// set, which `spec/05` §4.13 reads as "skip the automatic background", because this
+/// picture already has whatever background the document had.
+fn finished(described: CaptureResult) -> CaptureResult {
+    CaptureResult {
+        mode: match described.mode {
+            octosnap_core::CaptureMode::Window => octosnap_core::CaptureMode::Area,
+            mode => mode,
+        },
+        confirmed_at: None,
+        animation_ms: 0,
+        requested_action: None,
+        modifiers: super::window::SHIFT_MASK,
+        ..described
     }
 }
 
@@ -1743,4 +1878,66 @@ pub(crate) fn bar_button(icon: &str, name: &str, tip: &str) -> gtk::Button {
     button.set_tooltip_text(Some(tip));
     button.update_property(&[gtk::accessible::Property::Label(name)]);
     button
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_one_turns_the_harness_on() {
+        use std::ffi::OsStr;
+        assert!(harness_switch(Some(OsStr::new("1"))));
+        for off in ["", "0", "true", "yes", " 1"] {
+            assert!(!harness_switch(Some(OsStr::new(off))), "{off:?}");
+        }
+        assert!(!harness_switch(None));
+    }
+
+    #[test]
+    fn an_export_is_the_canvas_at_its_scale() {
+        assert_eq!(export_extent(1920.0, 1080.0, 1.0), Some((1920, 1080)));
+        assert_eq!(export_extent(1920.0, 1080.0, 0.5), Some((960, 540)));
+        // The app's one rounding rule: 562.5 is 563 in the file.
+        assert_eq!(export_extent(450.0, 562.5, 1.0), Some((450, 563)));
+    }
+
+    #[test]
+    fn a_strip_keeps_a_pixel_on_its_short_side() {
+        // A thumbnail of a 3840 x 5 strip: 256 on the long side is a third of a pixel on
+        // the short one.
+        assert_eq!(export_extent(3840.0, 5.0, 256.0 / 3840.0), Some((256, 1)));
+        assert_eq!(export_extent(1.0, 900.0, 1.0 / 3.0), Some((1, 300)));
+    }
+
+    #[test]
+    fn a_size_that_is_not_a_picture_is_refused() {
+        for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(export_extent(800.0, 600.0, scale), None, "scale {scale}");
+        }
+        assert_eq!(export_extent(0.0, 600.0, 1.0), None);
+        assert_eq!(export_extent(800.0, -600.0, 1.0), None);
+        assert_eq!(export_extent(f64::NAN, 600.0, 1.0), None);
+        // A project's manifest may claim a canvas no memory holds, and a caller of the
+        // window's `export` action any scale at all.
+        assert_eq!(export_extent(100_000.0, 100_000.0, 1.0), None);
+        assert_eq!(export_extent(1920.0, 1080.0, 1e9), None);
+        // The longest scrolling capture there is, on an 8K display, is a picture.
+        assert_eq!(export_extent(7680.0, 64_000.0, 1.0), Some((7680, 64_000)));
+    }
+
+    #[test]
+    fn a_print_is_at_the_captures_scale_while_that_is_affordable() {
+        // A small HiDPI capture: the marks are drawn as finely as the screen showed them.
+        assert!((print_scale(2.0, 800.0, 600.0) - 2.0).abs() < f64::EPSILON);
+        // A long one is not rendered at four times its own size...
+        let long = print_scale(2.0, 2400.0, 20_000.0);
+        assert!((1.0..2.0).contains(&long), "{long}");
+        assert!(2400.0 * 20_000.0 * long * long <= PRINT_PIXELS * 1.000_001);
+        // ...and never at less than it has.
+        assert!((print_scale(2.0, 3840.0, 64_000.0) - 1.0).abs() < f64::EPSILON);
+        assert!((print_scale(0.5, 800.0, 600.0) - 1.0).abs() < f64::EPSILON);
+        assert!((print_scale(f64::NAN, 800.0, 600.0) - 1.0).abs() < f64::EPSILON);
+        assert!((print_scale(2.0, 0.0, 600.0) - 1.0).abs() < f64::EPSILON);
+    }
 }

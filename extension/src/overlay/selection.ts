@@ -256,7 +256,8 @@ export function resizeByHandle(
 /**
  * Clamps a selection inside one monitor. `spec/01` §1: a selection spanning two
  * differently-scaled monitors is refused, so clamping is always to a single monitor.
- * Position moves before size shrinks, so dragging off the edge slides the selection.
+ * Position moves before size shrinks, so dragging off the edge slides the selection. For
+ * a move or a nudge; a drag that draws or resizes goes through [`clipToMonitor`].
  */
 export function clampToMonitor(r: Rect, monitor: Rect): Rect {
     const width = Math.min(r.width, monitor.width);
@@ -264,6 +265,97 @@ export function clampToMonitor(r: Rect, monitor: Rect): Rect {
     const x = clamp(r.x, monitor.x, monitor.x + monitor.width - width);
     const y = clamp(r.y, monitor.y, monitor.y + monitor.height - height);
     return rect(x, y, width, height);
+}
+
+/**
+ * Keeps a selection that is being drawn or resized inside one monitor by cutting off what
+ * lies outside it, never by moving it. [`clampToMonitor`]'s slide is right for a move but
+ * not here: the edge opposite the pointer is the one the user is holding still, and a
+ * slide moved it. `fixed` is the point held still: the press of a new drag, or
+ * [`fixedPoint`] of a resize. With `lockedRatio` the cut rect is shrunk back to that
+ * ratio, towards that point.
+ */
+export function clipToMonitor(
+    r: Rect,
+    monitor: Rect,
+    fixed: Point,
+    lockedRatio: number | null = null,
+): Rect {
+    const cut = intersect(r, monitor);
+    if (cut === null) return clampToMonitor(r, monitor);
+    if (lockedRatio === null || lockedRatio <= 0) return cut;
+
+    let width = cut.width;
+    let height = cut.height;
+    if (width / height > lockedRatio) width = Math.max(Math.round(height * lockedRatio), 1);
+    else height = Math.max(Math.round(width / lockedRatio), 1);
+
+    const keepLeft = fixed[0] <= cut.x + cut.width / 2;
+    const keepTop = fixed[1] <= cut.y + cut.height / 2;
+    return rect(
+        keepLeft ? cut.x : cut.x + cut.width - width,
+        keepTop ? cut.y : cut.y + cut.height - height,
+        width,
+        height,
+    );
+}
+
+/**
+ * The point a handle drag holds still on `r`, the selection as the drag found it: the
+ * opposite corner, or for an edge handle the opposite edge's top or left end, which is
+ * where [`resizeByHandle`] grows a locked ratio from.
+ */
+export function fixedPoint(r: Rect, handle: Handle): Point {
+    return [movesLeft(handle) ? r.x + r.width : r.x, movesTop(handle) ? r.y + r.height : r.y];
+}
+
+/**
+ * The selection a remembered rect restores to, or `null` when it is on no monitor any
+ * more (the one it was drawn on has gone). A rect partly on screen is clamped to the
+ * monitor holding most of it, as a drawn one would be.
+ */
+export function restoredRect(remembered: Rect | null | undefined, monitors: readonly Rect[]): Rect | null {
+    if (remembered == null) return null;
+    const index = dominantMonitor(remembered, monitors);
+    return index === null ? null : clampToMonitor(remembered, monitors[index]!);
+}
+
+/**
+ * What All-In-One opens with selected. In Fullscreen that is the whole of `monitor`, the
+ * pointer's, as it is when Fullscreen is chosen from the toolbar: the remembered area was
+ * restored there too, so the overlay opened with Fullscreen lit round an area's cutout, and
+ * Enter captured the cutout (D207). `replaced` is what another mode gets back: the
+ * remembered area, or the middle half when there is none, because a whole monitor left
+ * selected in Area could be neither moved nor drawn over.
+ */
+export function openingSelection(
+    fullscreen: boolean,
+    restored: Rect | null,
+    monitor: Rect,
+): { selected: Rect | null; replaced: Rect | null } {
+    if (!fullscreen) return { selected: restored, replaced: null };
+    return { selected: { ...monitor }, replaced: restored ?? middleHalf(monitor) };
+}
+
+/**
+ * Applies a value typed into the toolbar's W or H field, in **physical** pixels, to a
+ * logical selection anchored at its top-left. Under a lock only one field can be
+ * honoured, the other following it, so a caller passes the field that was edited and
+ * `null` for the other; width wins when both come.
+ */
+export function typedSize(
+    r: Rect,
+    physicalWidth: number | null,
+    physicalHeight: number | null,
+    scale: number,
+    lockedRatio: number | null = null,
+): Rect {
+    const logical = (value: number): number => Math.max(1, Math.round(value / scale));
+    let next = r;
+    if (physicalWidth !== null) next = setWidth(next, logical(physicalWidth), lockedRatio);
+    if (physicalHeight !== null && (physicalWidth === null || lockedRatio === null))
+        next = setHeight(next, logical(physicalHeight), lockedRatio);
+    return next;
 }
 
 function clamp(value: number, low: number, high: number): number {
@@ -586,4 +678,20 @@ export function toPhysical(r: Rect, scale: number): [number, number] {
         Math.max(Math.round(r.width * scale), 0),
         Math.max(Math.round(r.height * scale), 0),
     ];
+}
+
+/**
+ * Slides `box` until it lies inside the monitor holding `anchor`, without resizing it. A
+ * box larger than the monitor keeps its top-left corner on screen. An anchor on no
+ * monitor leaves the box where it is.
+ */
+export function keepOnMonitor(box: Rect, anchor: Point, monitors: readonly Rect[]): Rect {
+    const [ax, ay] = anchor;
+    const monitor = monitors.find(
+        m => ax >= m.x && ax < m.x + m.width && ay >= m.y && ay < m.y + m.height,
+    );
+    if (monitor === undefined) return box;
+    const x = Math.max(Math.min(box.x, monitor.x + monitor.width - box.width), monitor.x);
+    const y = Math.max(Math.min(box.y, monitor.y + monitor.height - box.height), monitor.y);
+    return rect(x, y, box.width, box.height);
 }

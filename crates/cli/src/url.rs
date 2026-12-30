@@ -219,6 +219,14 @@ fn file(params: &Params) -> Result<PathBuf, UrlError> {
             detail: "is empty".to_owned(),
         });
     }
+    // `-` is standard input on the command line, and a link is not someone at a terminal:
+    // whatever stdin the opener happened to leave would be read and imported.
+    if path.trim() == "-" {
+        return Err(UrlError::BadParameter {
+            key: "filepath".to_owned(),
+            detail: "standard input cannot be read from a link".to_owned(),
+        });
+    }
     params.done()?;
     Ok(PathBuf::from(path))
 }
@@ -273,6 +281,12 @@ fn capture(mode: CaptureMode, params: &Params) -> Result<Command, UrlError> {
         .with_timer(params.take_int("timer")?);
 
     params.done()?;
+    // The command line checks the same rule, so a link cannot ask for what `--timer` and
+    // `--rect` refuse.
+    request.validate().map_err(|e| UrlError::BadParameter {
+        key: if e.option() == "rect" { "x,y,width,height" } else { "timer" }.to_owned(),
+        detail: e.to_string(),
+    })?;
     Ok(Command::Capture(request))
 }
 
@@ -449,6 +463,34 @@ mod tests {
     fn an_unknown_parameter_is_reported() {
         let e = parse("octosnap://capture-area?actoin=copy").expect_err("rejected");
         assert_eq!(e, UrlError::UnknownParameter("actoin".to_owned()));
+    }
+
+    /// The command line's rule, from the same function: a timer is the self-timer's and
+    /// within its range, and a rect goes only to a mode that would use it.
+    #[test]
+    fn a_link_refuses_what_the_command_line_refuses() {
+        assert_eq!(request("octosnap://self-timer?timer=3").timer, Some(3));
+        for url in [
+            "octosnap://self-timer?timer=-1",
+            "octosnap://self-timer?timer=2000000000",
+            "octosnap://capture-window?timer=5",
+            "octosnap://capture-area?timer=5",
+            "octosnap://capture-window?x=0&y=0&width=10&height=10",
+            "octosnap://all-in-one?x=0&y=0&width=10&height=10",
+        ] {
+            let e = parse(url).expect_err(url);
+            assert!(matches!(e, UrlError::BadParameter { .. }), "{url}: {e:?}");
+        }
+    }
+
+    /// `-` is standard input on the command line, never in a link.
+    #[test]
+    fn a_link_cannot_name_standard_input() {
+        for command in ["pin", "open-annotate", "add-quick-access-overlay"] {
+            let url = format!("octosnap://{command}?filepath=-");
+            assert!(matches!(parse(&url), Err(UrlError::BadParameter { .. })), "{url}");
+        }
+        assert_eq!(parse("octosnap://pin?filepath=./-"), Ok(Command::Pin(PathBuf::from("./-"))));
     }
 
     #[test]

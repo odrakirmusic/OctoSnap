@@ -185,7 +185,14 @@ pub fn hits_within(object: &Object, point: Point, tolerance: f64) -> bool {
                 Segment::new(leg[0], leg[1]).distance_to(point) <= reach_at(i).max(reach_at(i + 1))
             }) || points.len() == 1 && points[0].distance_to(point) <= reach_at(0)
         }
-        Geometry::Path { points, .. } => {
+        Geometry::Path { points, highlighter, band, .. } => {
+            // A highlighter is hit as wide as its wash is drawn, the band it snapped to
+            // included, which is also the box its selection outline is drawn round.
+            let reach = if *highlighter {
+                crate::tool::highlighter_width(object.style.stroke_width(), *band) / 2.0 + tolerance
+            } else {
+                reach
+            };
             points
             .windows(2)
             .any(|leg| Segment::new(leg[0], leg[1]).distance_to(point) <= reach)
@@ -230,6 +237,18 @@ fn on_rect_edge(bounds: Bounds, point: Point, reach: f64) -> bool {
 /// objects are what they are looking at. Intersection is what a sweep means.
 #[must_use]
 pub fn within(scene: &Scene, marquee: Bounds) -> Vec<ObjectId> {
+    within_measured(scene, marquee, &|_| None)
+}
+
+/// [`within`], with the caller's own measurement of the objects it can measure, as
+/// [`topmost_measured`] takes it: a band is tested against the label the user sees, not
+/// against the 0.6-em estimate of it.
+#[must_use]
+pub fn within_measured(
+    scene: &Scene,
+    marquee: Bounds,
+    measure: &dyn Fn(&Object) -> Option<Bounds>,
+) -> Vec<ObjectId> {
     let region = marquee.normalised();
     scene
         .render_order()
@@ -238,7 +257,7 @@ pub fn within(scene: &Scene, marquee: Bounds) -> Vec<ObjectId> {
             scene.get(*id).is_some_and(|o| {
                 !o.locked
                     && !matches!(o.kind(), ObjectKind::Background | ObjectKind::Crop)
-                    && touches(region, extent(o))
+                    && touches(region, extent(o, measure(o)))
             })
         })
         .collect()
@@ -257,8 +276,8 @@ fn touches(region: Bounds, bounds: Bounds) -> bool {
 
 /// What a band has to touch to select an object: its bounds, out to its tail's tip
 /// (`ANN-29`), so a band swept over the pointer alone selects the callout.
-fn extent(object: &Object) -> Bounds {
-    let bounds = object.bounds().normalised();
+fn extent(object: &Object, measured: Option<Bounds>) -> Bounds {
+    let bounds = measured.unwrap_or_else(|| object.bounds()).normalised();
     object.tail().map_or(bounds, |tip| bounds.union(Bounds::new(tip.x, tip.y, 0.0, 0.0)))
 }
 
@@ -429,6 +448,30 @@ mod tests {
         assert!(hits(&path, Point::new(50.0, 1.0)), "the first leg");
         assert!(hits(&path, Point::new(99.0, 50.0)), "the second");
         assert!(!hits(&path, Point::new(50.0, 50.0)), "the space the corner encloses");
+    }
+
+    /// A highlighter is hit across the whole wash it draws, unsnapped at three times its
+    /// stroke and snapped as tall as its band.
+    #[test]
+    fn a_highlighter_is_hit_across_its_whole_wash() {
+        let wash = |band: Option<f64>| {
+            object(
+                0,
+                Geometry::Path {
+                    points: vec![Point::new(0.0, 100.0), Point::new(200.0, 100.0)],
+                    smoothing: false,
+                    highlighter: true,
+                    band,
+                    pressure: None,
+                },
+            )
+        };
+        let snapped = wash(Some(40.0));
+        assert!(hits(&snapped, Point::new(100.0, 118.0)), "inside the band");
+        assert!(!hits(&snapped, Point::new(100.0, 130.0)), "past the band and the tolerance");
+        let free = wash(None);
+        let half = crate::tool::highlighter_width(free.style.stroke_width(), None) / 2.0;
+        assert!(hits(&free, Point::new(100.0, 100.0 + half)), "the wash's own edge");
     }
 
     /// A click without a drag: the pencil put down one point and it must still be
@@ -728,5 +771,35 @@ mod tests {
                 .then(|| Bounds::new(100.0, 100.0, 120.0, 24.0))
         });
         assert_eq!(measured, Some(id));
+    }
+
+    /// A band is tested against the label as measured: one swept over the right of a wide
+    /// label selects it, though the estimate stops short of the band.
+    #[test]
+    fn a_band_selects_a_label_by_its_measured_box() {
+        let mut scene = scene();
+        let label = object(
+            0,
+            Geometry::Text {
+                pos: Point::new(100.0, 100.0),
+                text: "ok".to_owned(),
+                style: crate::style::TextStyle::Standard,
+                font_size: 20.0,
+                align: crate::object::TextAlign::Start,
+                width: None,
+                tail: None,
+                ink: None,
+                background: None,
+            },
+        );
+        let id = label.id;
+        scene.add(label);
+        let band = Bounds::new(180.0, 90.0, 60.0, 40.0);
+        assert!(within(&scene, band).is_empty(), "the estimate is 24 wide");
+        let picked = within_measured(&scene, band, &|o| {
+            matches!(o.geometry, Geometry::Text { .. })
+                .then(|| Bounds::new(100.0, 100.0, 120.0, 24.0))
+        });
+        assert_eq!(picked, vec![id]);
     }
 }

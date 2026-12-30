@@ -267,7 +267,11 @@ fn collect(
         }
     }
     if let Some(e) = failed {
-        return Err(e);
+        // A trashed recording's frames go whatever happened (`abort` removes them).
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(e);
+        }
+        return keep_written(dir, recorded, taken, e);
     }
     if taken == 0 || cancelled.load(Ordering::Relaxed) {
         remove(dir);
@@ -277,6 +281,65 @@ fn collect(
     recorded.end_ms = Some(end_ms);
     write_recorded(dir, &recorded)?;
     Ok(Kept { dir: dir.to_path_buf(), taken, kept, duration: Duration::from_millis(end_ms), bytes })
+}
+
+/// What is left of a recording a frame could not be written for (a full disk, an I/O
+/// error): the frames up to the first one missing, as a recording that ends there.
+///
+/// The frames are written in turn by several workers, so the ones after the failed frame
+/// may be on disk from another worker; they are removed, since a gap would show as the
+/// frame before it held. With no frame to keep, the directory goes and `failed` is the
+/// error, rather than a reel nobody can open waiting a day for the janitor.
+fn keep_written(
+    dir: &Path,
+    mut recorded: Recorded,
+    taken: u64,
+    failed: ReelError,
+) -> Result<Kept, ReelError> {
+    let Ok(reel) = Reel::open(dir) else {
+        remove(dir);
+        return Err(failed);
+    };
+    let whole = reel
+        .files
+        .iter()
+        .enumerate()
+        .take_while(|&(i, file)| {
+            let index = file.file_name().and_then(|n| n.to_str()).and_then(parse);
+            index.is_some_and(|(index, _)| index == i as u64)
+        })
+        .count();
+    let Some(last) = whole.checked_sub(1) else {
+        remove(dir);
+        return Err(failed);
+    };
+    for file in &reel.files[whole..] {
+        let _ = std::fs::remove_file(file);
+    }
+    let bytes = reel.files[..whole]
+        .iter()
+        .filter_map(|file| std::fs::metadata(file).ok())
+        .map(|meta| meta.len())
+        .sum();
+    let end_ms = reel.timeline.frames[last].start_ms + recorded.frame_ms();
+    tracing::warn!(
+        kept = whole,
+        end_ms,
+        "a frame could not be written; the recording ends at the last one that was: {failed}"
+    );
+    recorded.end_ms = Some(end_ms);
+    // On a full disk this can fail too. The reel still reads without it: with no end
+    // said, it ends one frame after its last, which is the same `end_ms`.
+    if let Err(e) = write_recorded(dir, &recorded) {
+        tracing::warn!("could not say where the cut-short recording ends: {e}");
+    }
+    Ok(Kept {
+        dir: dir.to_path_buf(),
+        taken,
+        kept: whole as u64,
+        duration: Duration::from_millis(end_ms),
+        bytes,
+    })
 }
 
 /// A worker: writes each frame it is handed as a PNG, and says how many bytes that took.
@@ -313,8 +376,15 @@ fn write_png(path: &Path, image: &ImgVec<RGBA8>) -> Result<u64, ReelError> {
         writer.write_image_data(image.buf().as_bytes()).map_err(encode)?;
         writer.finish().map_err(encode)?;
     }
-    std::fs::write(path, &bytes)
-        .map_err(|source| ReelError::Write { path: path.to_path_buf(), source })?;
+    // Written beside its name and renamed into it: a crash or a full disk part way leaves
+    // a `.png.part` the reader does not list, never a short file under a frame's name,
+    // which every later read of the reel would fail on.
+    let part = path.with_extension("png.part");
+    let placed = std::fs::write(&part, &bytes).and_then(|()| std::fs::rename(&part, path));
+    if let Err(source) = placed {
+        let _ = std::fs::remove_file(&part);
+        return Err(ReelError::Write { path: path.to_path_buf(), source });
+    }
     Ok(bytes.len() as u64)
 }
 
@@ -322,7 +392,16 @@ fn write_recorded(dir: &Path, recorded: &Recorded) -> Result<(), ReelError> {
     let path = dir.join(RECORDED);
     let text = serde_json::to_vec_pretty(recorded)
         .map_err(|source| ReelError::Recorded { path: path.clone(), source })?;
-    std::fs::write(&path, text).map_err(|source| ReelError::Write { path, source })
+    // Through a temporary name, as a frame is: a short `recording.json` would make the
+    // whole reel unreadable, and one is rewritten at the end of a recording, when a disk
+    // is most likely to be full.
+    let part = path.with_extension("json.part");
+    let placed = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &path));
+    if let Err(source) = placed {
+        let _ = std::fs::remove_file(&part);
+        return Err(ReelError::Write { path, source });
+    }
+    Ok(())
 }
 
 /// A frame's file: its place among the frames kept, and when it shows.
@@ -391,20 +470,29 @@ pub fn cut(
     };
     let first = frames[0].start_ms;
     let end = frames.last().map_or(first, |f| f.start_ms + f.delay_ms) - first;
+    let made = !to.exists();
     std::fs::create_dir_all(to)
         .map_err(|source| ReelError::Write { path: to.to_path_buf(), source })?;
-    for (index, (time, file)) in frames.iter().zip(&from.files[range]).enumerate() {
-        let link = to.join(name(index as u64, time.start_ms - first));
-        if let Err(e) = std::fs::hard_link(file, &link) {
-            // Another file system, or one without hard links: the frame is copied instead.
-            tracing::debug!(from = %file.display(), "a cut frame is copied, not linked: {e}");
-            std::fs::copy(file, &link)
-                .map_err(|source| ReelError::Write { path: link.clone(), source })?;
+    let cut = (|| {
+        for (index, (time, file)) in frames.iter().zip(&from.files[range]).enumerate() {
+            let link = to.join(name(index as u64, time.start_ms - first));
+            if let Err(e) = std::fs::hard_link(file, &link) {
+                // Another file system, or one without hard links: the frame is copied.
+                tracing::debug!(from = %file.display(), "a cut frame is copied, not linked: {e}");
+                std::fs::copy(file, &link)
+                    .map_err(|source| ReelError::Write { path: link.clone(), source })?;
+            }
         }
+        let recorded = Recorded { gif, end_ms: Some(end), ..from.recorded };
+        write_recorded(to, &recorded)?;
+        Reel::open(to)
+    })();
+    // A cut that failed half way is no reel. Left, it would wait a day for the janitor,
+    // and a retry makes another one beside it.
+    if cut.is_err() && made {
+        remove(to);
     }
-    let recorded = Recorded { gif, end_ms: Some(end), ..from.recorded };
-    write_recorded(to, &recorded)?;
-    Reel::open(to)
+    cut
 }
 
 /// A reel, read back: how its frames were taken, when each shows, and each one's pixels.
@@ -662,6 +750,81 @@ mod tests {
         assert!(matches!(empty, Err(ReelError::Range { .. })));
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&to).unwrap();
+    }
+
+    /// A cut that cannot be finished leaves nothing behind: a frame gone from the source
+    /// fails it part way, and the directory it had begun is removed.
+    #[test]
+    fn a_cut_that_fails_half_way_leaves_no_directory() {
+        let dir = scratch("uncut-broken");
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let writer = Writer::start(&dir, recorded(10), rx).unwrap();
+        for i in 0..6 {
+            tx.send(frame(i, 10, (i * 40) as u8)).unwrap();
+        }
+        drop(tx);
+        writer.finish().unwrap();
+        let reel = Reel::open(&dir).unwrap();
+        std::fs::remove_file(&reel.files[3]).unwrap();
+        let to = scratch("cut-broken");
+        let cut = cut(&reel, 1..5, TrimOptions::default(), &to);
+        assert!(matches!(cut, Err(ReelError::Write { .. })), "{cut:?}");
+        assert!(!to.exists(), "the half-made cut is removed");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A frame that cannot be written ends the recording there: the frames before it are
+    /// kept, with the length they make, and none after it is left to show as a gap.
+    #[test]
+    fn a_frame_that_cannot_be_written_ends_the_recording_there() {
+        let dir = scratch("cut-short");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A directory where frame 3 is written first: that write fails, as a full disk's
+        // would.
+        std::fs::create_dir_all(dir.join(name(3, 300)).with_extension("png.part")).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let writer = Writer::start(&dir, recorded(10), rx).unwrap();
+        for i in 0..10 {
+            // The collector stops taking frames once a worker has failed.
+            let _ = tx.send(frame(i, 10, (i * 20) as u8));
+        }
+        drop(tx);
+        let kept = writer.finish().unwrap();
+        assert_eq!((kept.kept, kept.duration), (3, Duration::from_millis(300)));
+        let reel = Reel::open(&dir).unwrap();
+        assert_eq!(reel.len(), 3, "nothing after the frame that failed");
+        assert_eq!(reel.recorded().end_ms, Some(300));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A recording whose first frame cannot be written has nothing to keep, and leaves no
+    /// directory behind.
+    #[test]
+    fn a_recording_with_no_frame_written_leaves_nothing() {
+        let dir = scratch("never-written");
+        std::fs::create_dir_all(dir.join(name(0, 0)).with_extension("png.part")).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let writer = Writer::start(&dir, recorded(10), rx).unwrap();
+        for i in 0..4 {
+            let _ = tx.send(frame(i, 10, (i * 20) as u8));
+        }
+        drop(tx);
+        assert!(matches!(writer.finish(), Err(ReelError::Write { .. })));
+        assert!(!dir.exists());
+    }
+
+    /// A frame is written under a temporary name and renamed: no `.part` is left once it
+    /// is in place.
+    #[test]
+    fn a_frame_is_put_in_place_whole() {
+        let dir = scratch("whole");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name(0, 0));
+        let image = frame(0, 10, 7).image;
+        let bytes = write_png(&path, &image).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes);
+        assert!(!path.with_extension("png.part").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

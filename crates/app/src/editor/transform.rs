@@ -29,7 +29,29 @@ use super::window::Editor;
 /// Not a limit the spec states. A guard rather than a policy: the field accepts typed
 /// digits, and a document a million units wide is a canvas nothing can render and an
 /// export nothing can open. Twice the widest display anyone is shipping is room enough.
+///
+/// A document that is already past it -- a scrolling capture may be 64 000 px long -- sets
+/// its own limit instead ([`limit_for`]): a field that could not show the size the picture
+/// has would open on a smaller one, and Resize pressed on an untouched dialog would squash
+/// the picture.
 const MAX_SIZE: f64 = 32_768.0;
+
+/// The largest either side of a `width` x `height` document may be asked to become.
+fn limit_for(width: f64, height: f64) -> f64 {
+    MAX_SIZE.max(width).max(height)
+}
+
+/// Both sides at `ratio` of what they `was`, for the lock and the percentage.
+///
+/// The ratio is held to what the fields can show before either side is rounded, so a side
+/// that would pass the limit takes the other with it. Clamping each side on its own
+/// changed the proportions the lock is there to keep.
+fn in_proportion(was: (f64, f64), ratio: f64, limit: f64) -> (f64, f64) {
+    let most = (limit / was.0).min(limit / was.1);
+    let least = (1.0 / was.0).max(1.0 / was.1).min(most);
+    let ratio = if ratio.is_finite() { ratio.clamp(least, most) } else { 1.0 };
+    ((was.0 * ratio).round().clamp(1.0, limit), (was.1 * ratio).round().clamp(1.0, limit))
+}
 
 impl Editor {
     /// §4.11's readout, as the button §4.11 says it is.
@@ -96,7 +118,13 @@ impl Editor {
             self.toast("That size is not a picture", None);
             return;
         };
-        let Some(command) = octosnap_scene::transform::plan(&scene, transform) else {
+        let canvas = self.canvas.clone();
+        let measure = |object: &octosnap_scene::Object| {
+            matches!(object.geometry, octosnap_scene::Geometry::Text { .. })
+                .then(|| canvas.measured_bounds(object))
+        };
+        let Some(command) = octosnap_scene::transform::plan_measured(&scene, transform, &measure)
+        else {
             // A resize to the size it already is. Not a failure and not worth a toast.
             return;
         };
@@ -142,8 +170,9 @@ impl Editor {
         let dialog = adw::AlertDialog::new(Some("Resize image"), None);
         let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
 
-        let width = spin(was_w);
-        let height = spin(was_h);
+        let limit = limit_for(was_w, was_h);
+        let width = spin(was_w, limit);
+        let height = spin(was_h, limit);
         let lock = gtk::ToggleButton::builder()
             .icon_name("changes-prevent-symbolic")
             .tooltip_text("Keep the proportions")
@@ -194,9 +223,13 @@ impl Editor {
                     return;
                 }
                 syncing.set(true);
-                let ratio = width.value() / was_w;
+                let mut ratio = width.value() / was_w;
                 if lock.is_active() {
-                    height.set_value((was_h * ratio).round().clamp(1.0, MAX_SIZE));
+                    // Both, so a width whose height would not fit comes back with it.
+                    let (w, h) = in_proportion((was_w, was_h), ratio, limit);
+                    width.set_value(w);
+                    height.set_value(h);
+                    ratio = w / was_w;
                 }
                 percent.set_value((ratio * 100.0).clamp(1.0, 1000.0));
                 syncing.set(false);
@@ -215,9 +248,12 @@ impl Editor {
                     return;
                 }
                 syncing.set(true);
-                let ratio = height.value() / was_h;
+                let mut ratio = height.value() / was_h;
                 if lock.is_active() {
-                    width.set_value((was_w * ratio).round().clamp(1.0, MAX_SIZE));
+                    let (w, h) = in_proportion((was_w, was_h), ratio, limit);
+                    width.set_value(w);
+                    height.set_value(h);
+                    ratio = h / was_h;
                 }
                 percent.set_value((ratio * 100.0).clamp(1.0, 1000.0));
                 syncing.set(false);
@@ -234,9 +270,9 @@ impl Editor {
                     return;
                 }
                 syncing.set(true);
-                let ratio = percent.value() / 100.0;
-                width.set_value((was_w * ratio).round().clamp(1.0, MAX_SIZE));
-                height.set_value((was_h * ratio).round().clamp(1.0, MAX_SIZE));
+                let (w, h) = in_proportion((was_w, was_h), percent.value() / 100.0, limit);
+                width.set_value(w);
+                height.set_value(h);
                 syncing.set(false);
             });
         }
@@ -266,12 +302,52 @@ impl Editor {
 }
 
 /// One of the dialog's two pixel fields.
-fn spin(value: f64) -> gtk::SpinButton {
-    let spin = gtk::SpinButton::with_range(1.0, MAX_SIZE, 1.0);
+fn spin(value: f64, limit: f64) -> gtk::SpinButton {
+    let spin = gtk::SpinButton::with_range(1.0, limit, 1.0);
     spin.set_value(value.round());
     spin.set_width_chars(6);
     // §4.11's own value field does the same: a size typed and then committed with Return
     // rather than with the mouse is the faster way through this dialog.
     spin.set_activates_default(true);
     spin
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_document_past_the_guard_keeps_the_size_it_has() {
+        // A scrolling capture: the stitcher stops at 64 000 px.
+        let limit = limit_for(1200.0, 50_000.0);
+        assert!((limit - 50_000.0).abs() < f64::EPSILON);
+        assert_eq!(in_proportion((1200.0, 50_000.0), 1.0, limit), (1200.0, 50_000.0));
+        // And an ordinary one has the guard's room.
+        assert!((limit_for(1920.0, 1080.0) - MAX_SIZE).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_side_at_the_limit_takes_the_other_with_it() {
+        let was = (1200.0, 50_000.0);
+        let limit = limit_for(was.0, was.1);
+        // Twice the size does not fit; what does fit is still the same shape.
+        let (w, h) = in_proportion(was, 2.0, limit);
+        assert_eq!((w, h), (1200.0, 50_000.0));
+        // Four fifths does.
+        assert_eq!(in_proportion(was, 0.8, limit), (960.0, 40_000.0));
+        // The guard's own case: a wide picture asked for more than its width may be.
+        let (w, h) = in_proportion((20_000.0, 10_000.0), 3.0, MAX_SIZE);
+        assert!((w - MAX_SIZE).abs() < f64::EPSILON);
+        assert!((h - MAX_SIZE / 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn neither_side_goes_under_a_pixel_or_follows_a_number_that_is_not_one() {
+        let was = (1200.0, 50_000.0);
+        let limit = limit_for(was.0, was.1);
+        let (w, h) = in_proportion(was, 0.0, limit);
+        assert!(w >= 1.0 && h >= 1.0);
+        assert!((h / w - was.1 / was.0).abs() < 1.0, "{w} x {h}");
+        assert_eq!(in_proportion(was, f64::NAN, limit), was);
+    }
 }

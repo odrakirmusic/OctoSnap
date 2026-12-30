@@ -790,6 +790,13 @@ fn set_autostart(on: bool) {
     }
     let result = if on {
         std::env::current_exe().and_then(|exe| {
+            // Linux names a binary replaced since it started "<path> (deleted)", and the
+            // entry wants the one now at that path. A file that really has that name exists.
+            let exe = if exe.exists() {
+                exe
+            } else {
+                octosnap_core::autostart::undeleted(&exe).unwrap_or(exe)
+            };
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
@@ -942,7 +949,7 @@ fn screenshots_page(
 
     let freeze = adw::SwitchRow::builder()
         .title("Freeze the screen while selecting")
-        .subtitle("Stops animations and video moving under the selection")
+        .subtitle("Menus and hover messages stay in the picture, and video holds still")
         .build();
     bind_boolean(ext_settings, "shot-freeze", &freeze);
     capture.add(&freeze);
@@ -1821,7 +1828,14 @@ fn shortcut_row(settings: &gio::Settings, key: &'static str, label: &str) -> adw
         let settings = settings.clone();
         let refresh = refresh.clone();
         let row = row.downgrade();
+        // Whether this button already listens. A second click while it does would add a
+        // second recorder, and the one left after the first chord would bind whatever the
+        // user typed next on a button that looks idle.
+        let listening = std::rc::Rc::new(std::cell::Cell::new(false));
         button.connect_clicked(move |button| {
+            if listening.replace(true) {
+                return;
+            }
             button.set_label("Press a shortcut\u{2026}");
             // Not flat while it listens: a flat suggested-action button keeps the white
             // label and loses the fill, and "Press a shortcut…" was white on white (D136).
@@ -1833,8 +1847,9 @@ fn shortcut_row(settings: &gio::Settings, key: &'static str, label: &str) -> adw
             // it. Without this, Escape closes the dialog instead of cancelling.
             controller.set_propagation_phase(gtk::PropagationPhase::Capture);
 
-            let (settings, refresh, row) = (settings.clone(), refresh.clone(), row.clone());
-            controller.connect_key_pressed(move |controller, keyval, _keycode, state| {
+            let (settings, refresh, row, listening) =
+                (settings.clone(), refresh.clone(), row.clone(), listening.clone());
+            controller.connect_key_pressed(move |controller, keyval, keycode, state| {
                 let Some(button) = controller.widget() else { return glib::Propagation::Proceed };
                 let row_inner = row.upgrade();
                 let say = |text: &str| {
@@ -1846,6 +1861,7 @@ fn shortcut_row(settings: &gio::Settings, key: &'static str, label: &str) -> adw
                     button.remove_css_class("suggested-action");
                     button.add_css_class("flat");
                     button.remove_controller(controller);
+                    listening.set(false);
                     refresh(&settings);
                 };
 
@@ -1876,6 +1892,20 @@ fn shortcut_row(settings: &gio::Settings, key: &'static str, label: &str) -> adw
                         | gtk::gdk::ModifierType::SHIFT_MASK.bits()
                         | gtk::gdk::ModifierType::ALT_MASK.bits()
                         | gtk::gdk::ModifierType::SUPER_MASK.bits(),
+                );
+                // The key as typed, kept only to find a binding stored in that spelling,
+                // as this recorder stored them before it recorded the unshifted key.
+                let typed = gtk::accelerator_name(keyval, mods);
+                let display = button.display();
+                // Lock stays: it decides the keypad's and some layouts' level 0.
+                let unheld = state
+                    - (gtk::accelerator_get_default_mod_mask() | gtk::gdk::ModifierType::SHIFT_MASK);
+                let group = controller.group();
+                let keyval = recorded_key(
+                    keyval,
+                    translated(&display, keycode, unheld, group),
+                    translated(&display, keycode, unheld | gtk::gdk::ModifierType::SHIFT_MASK, group),
+                    mods,
                 );
 
                 if !gtk::accelerator_valid(keyval, mods) {
@@ -1910,6 +1940,16 @@ fn shortcut_row(settings: &gio::Settings, key: &'static str, label: &str) -> adw
                     key,
                     &known,
                 );
+                let taken = if taken.is_empty() && typed != accel {
+                    octosnap_core::shortcuts::conflicts(
+                        &typed,
+                        settings::EXTENSION_SCHEMA_ID,
+                        key,
+                        &known,
+                    )
+                } else {
+                    taken
+                };
                 if let Some(other) = taken.first() {
                     say(&format!(
                         "{} is already used by {}: {}",
@@ -1984,6 +2024,42 @@ fn usable_as_global(keyval: gtk::gdk::Key, mods: gtk::gdk::ModifierType) -> bool
     !types && !moves
 }
 
+/// The key a chord is stored under: the key's own name with Shift kept as a modifier, as
+/// GNOME Settings records it (`octosnap_core::shortcuts::recorded_key`). `base` and
+/// `shifted` are the pressed key translated with no modifier and with Shift alone.
+fn recorded_key(
+    keyval: gtk::gdk::Key,
+    base: Option<gtk::gdk::Key>,
+    shifted: Option<gtk::gdk::Key>,
+    mods: gtk::gdk::ModifierType,
+) -> gtk::gdk::Key {
+    let name = |key: gtk::gdk::Key| key.name().map(|name| name.to_string());
+    let (typed, base, shifted) = (name(keyval), base.and_then(name), shifted.and_then(name));
+    let Some(typed) = typed else { return keyval };
+    let chosen = octosnap_core::shortcuts::recorded_key(
+        &typed,
+        base.as_deref(),
+        shifted.as_deref(),
+        mods.contains(gtk::gdk::ModifierType::ALT_MASK),
+    );
+    gtk::gdk::Key::from_name(chosen).unwrap_or(keyval)
+}
+
+/// The keyval `keycode` gives in layout `group` with `state` held, or `None` where the
+/// layout has nothing there.
+fn translated(
+    display: &gtk::gdk::Display,
+    keycode: u32,
+    state: gtk::gdk::ModifierType,
+    group: u32,
+) -> Option<gtk::gdk::Key> {
+    let group = i32::try_from(group).ok()?;
+    display
+        .translate_key(keycode, state, group)
+        .map(|(key, ..)| key)
+        .filter(|key| *key != gtk::gdk::Key::VoidSymbol)
+}
+
 /// True for keys that only ever appear as part of a chord.
 fn is_modifier(keyval: gtk::gdk::Key) -> bool {
     use gtk::gdk::Key;
@@ -2032,7 +2108,8 @@ fn pretty_accelerator(accel: &str) -> String {
 fn with_key<'a>(settings: Option<&'a gio::Settings>, key: &str) -> Option<&'a gio::Settings> {
     let settings = settings?;
     let schema = settings.settings_schema()?;
-    if schema.has_key(key) {
+    // In a sandbox the schema is the app's own copy, so the extension is asked too.
+    if schema.has_key(key) && crate::remote_settings::reports(settings, key) {
         return Some(settings);
     }
     warn!(
@@ -2974,8 +3051,8 @@ fn bind_string_list_member(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        PET_ACTIVITY_WIRE, PET_SIZES_WIRE, SHUTTER_SOUNDS_WIRE, pets_with, shutter_kind,
-        usable_as_global,
+        PET_ACTIVITY_WIRE, PET_SIZES_WIRE, SHUTTER_SOUNDS_WIRE, pets_with, recorded_key,
+        shutter_kind, usable_as_global,
     };
 
     fn strings(list: &[&str]) -> Vec<String> {
@@ -3063,6 +3140,28 @@ mod tests {
         for key in [Key::F5, Key::Print, Key::AudioPlay] {
             assert!(usable_as_global(key, none), "{key:?} alone");
         }
+    }
+
+    #[test]
+    fn alt_print_is_recorded_as_print() {
+        use gtk::gdk::{Key, ModifierType};
+        let recorded = |key, mods| recorded_key(key, None, None, mods);
+        assert_eq!(recorded(Key::Sys_Req, ModifierType::ALT_MASK), Key::Print);
+        assert_eq!(
+            recorded(Key::Sys_Req, ModifierType::ALT_MASK | ModifierType::CONTROL_MASK),
+            Key::Print
+        );
+        assert_eq!(recorded(Key::Sys_Req, ModifierType::CONTROL_MASK), Key::Sys_Req);
+        assert_eq!(recorded(Key::Print, ModifierType::SHIFT_MASK), Key::Print);
+    }
+
+    #[test]
+    fn a_shifted_chord_is_recorded_under_its_unshifted_key() {
+        use gtk::gdk::{Key, ModifierType};
+        let mods = ModifierType::SUPER_MASK | ModifierType::SHIFT_MASK;
+        let key = recorded_key(Key::dollar, Some(Key::_4), Some(Key::dollar), mods);
+        assert_eq!(key, Key::_4);
+        assert_eq!(recorded_key(Key::A, Some(Key::a), Some(Key::A), mods), Key::a);
     }
 
     #[test]

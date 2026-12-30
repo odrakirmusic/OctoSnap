@@ -35,8 +35,9 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import { createOverlayHost } from './host.js';
-import { type Rect, dimPieces } from './selection.js';
+import { type Rect, dimPieces, keepOnMonitor } from './selection.js';
 import { COUNTDOWN_FROM_SCALE, COUNTDOWN_TICK, easing } from './motion.js';
+import { currentMonitor } from '../capture.js';
 import { error, info } from '../log.js';
 import { tellPets } from '../pets/events.js';
 import { playTick } from '../sound.js';
@@ -341,15 +342,22 @@ export class Countdown {
         if (rect !== null && rect.width > 0 && rect.height > 0) {
             centre = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
         } else {
-            const index = global.display.get_current_monitor();
-            const monitor = Main.layoutManager.monitors[index];
+            // The pointer's, as a capture finds it: `get_current_monitor()` answers the
+            // same monitor wherever the pointer is (`capture.ts`).
+            const monitor = Main.layoutManager.monitors[currentMonitor().index];
             if (monitor === undefined) return;
             centre = { x: monitor.x + monitor.width / 2, y: monitor.y + monitor.height / 2 };
         }
-        this.#column.set_position(
-            Math.round(centre.x - COLUMN / 2),
-            Math.round(centre.y - RING / 2),
+        // Slid back onto the centre's monitor whole: over a strip at a screen's edge the
+        // centred ring was cut off and the hint below it fell off the screen, and in a
+        // corner the ring spilled onto the neighbouring monitor.
+        const [, height] = this.#column.get_preferred_height(COLUMN);
+        const box = keepOnMonitor(
+            { x: centre.x - COLUMN / 2, y: centre.y - RING / 2, width: COLUMN, height },
+            [centre.x, centre.y],
+            Main.layoutManager.monitors.map(m => ({ x: m.x, y: m.y, width: m.width, height: m.height })),
         );
+        this.#column.set_position(Math.round(box.x), Math.round(box.y));
     }
 
     /**

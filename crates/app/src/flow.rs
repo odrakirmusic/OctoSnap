@@ -93,9 +93,23 @@ pub struct Outcome {
     pub recognised: Option<Recognised>,
     /// A recording's GIF rather than a screenshot, which is what a notification calls it.
     pub recording: bool,
+    /// Why the plan's copy did not happen, when it was asked for and failed. A failure
+    /// always speaks (`notify::action_failed`), card or no card, because the card says
+    /// nothing about a clipboard that refused.
+    pub copy_failed: Option<String>,
+    /// Why the plan's save did not happen, when it was asked for and failed.
+    pub save_failed: Option<String>,
 }
 
 impl Outcome {
+    /// Records how the plan's copy went.
+    fn copy_result(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.copied = true,
+            Err(why) => self.copy_failed = Some(why),
+        }
+    }
+
     /// Whether this was a read that found no language pack, and now waits for one (D171).
     #[must_use]
     pub fn waits_for_pack(&self) -> bool {
@@ -329,9 +343,41 @@ impl<B: ShellBridge> CaptureFlow<B> {
     /// the handle and nothing else, and the two halves of one capture are connected only
     /// by the extension's own bookkeeping. That is the contract, not a shortcut.
     pub async fn begin(&self, request: &CaptureRequest) -> Result<String, BridgeError> {
-        let handle = self.bridge.begin_capture(request).await?;
+        let request = self.on_its_display(request).await?;
+        let handle = self.bridge.begin_capture(&request).await?;
         info!(mode = request.mode.as_wire(), handle, "capture started");
         Ok(handle)
+    }
+
+    /// `request` with its `display` resolved to that monitor's rect (`spec/10` §3.1).
+    ///
+    /// Here because here is the only place it can happen: the extension cannot see a
+    /// connector's name (`docs/spikes/15`) and reads no `display` option at all, so a
+    /// request sent on as it came was captured on the monitor under the pointer, whatever
+    /// `--display` said. A whole monitor is what a fullscreen capture takes, so that is the
+    /// mode a display names one for; the modes that open a selection span every monitor,
+    /// and an explicit rect already says where.
+    async fn on_its_display(
+        &self,
+        request: &CaptureRequest,
+    ) -> Result<CaptureRequest, BridgeError> {
+        let Some(connector) = request.display.as_deref() else { return Ok(request.clone()) };
+        if request.rect.is_some() {
+            return Ok(request.clone());
+        }
+        if request.mode != octosnap_core::CaptureMode::Fullscreen {
+            warn!(
+                mode = request.mode.as_wire(),
+                connector, "a display only places a fullscreen capture; ignored for this mode"
+            );
+            return Ok(request.clone());
+        }
+        let monitors = self.bridge.monitors().await?;
+        let monitor = monitors
+            .iter()
+            .find(|monitor| monitor.connector == connector)
+            .ok_or_else(|| BridgeError::NoSuchDisplay { connector: connector.to_owned() })?;
+        Ok(request.clone().with_rect(Some(monitor.geometry)))
     }
 
     /// The shell bridge, for callers that need the extension directly.
@@ -583,15 +629,19 @@ impl<B: ShellBridge> CaptureFlow<B> {
         let copy_now = outputs.copy && !holds;
         let copy_first = copy_now && render::pending(&capture.path);
         if copy_first {
-            outcome.copied = self.copy_for_plan(capture).await;
+            outcome.copy_result(self.copy_for_plan(capture).await);
         }
-        let copy_beside = async { copy_now && !copy_first && self.copy_for_plan(capture).await };
+        let copy_beside = async {
+            if copy_now && !copy_first { Some(self.copy_for_plan(capture).await) } else { None }
+        };
         let (copied_beside, ()) = futures_util::future::join(
             copy_beside,
             self.save_and_show(capture, &plan, holds, outputs, &mut outcome),
         )
         .await;
-        outcome.copied |= copied_beside;
+        if let Some(result) = copied_beside {
+            outcome.copy_result(result);
+        }
 
         for action in &plan.actions {
             if matches!(
@@ -613,16 +663,17 @@ impl<B: ShellBridge> CaptureFlow<B> {
         outcome
     }
 
-    /// The plan's copy, said in the log either way: true when the clipboard took it.
-    async fn copy_for_plan(&self, capture: &CaptureResult) -> bool {
+    /// The plan's copy, said in the log either way, and the reason when the clipboard
+    /// did not take it.
+    async fn copy_for_plan(&self, capture: &CaptureResult) -> Result<(), String> {
         match self.to_clipboard(capture).await {
             Ok(()) => {
                 info!(path = %capture.path.display(), "copied to the clipboard");
-                true
+                Ok(())
             }
             Err(e) => {
                 warn!("could not copy to the clipboard: {e}");
-                false
+                Err(e.to_string())
             }
         }
     }
@@ -643,7 +694,10 @@ impl<B: ShellBridge> CaptureFlow<B> {
                     info!(path = %path.display(), "saved");
                     outcome.saved_to = Some(path);
                 }
-                Err(e) => warn!("could not save the capture: {e}"),
+                Err(e) => {
+                    warn!("could not save the capture: {e}");
+                    outcome.save_failed = Some(e.to_string());
+                }
             }
         }
 
@@ -695,6 +749,8 @@ impl<B: ShellBridge> CaptureFlow<B> {
                 let done = self.run_held(capture, outputs).await;
                 outcome.copied = done.copied;
                 outcome.saved_to = done.saved_to;
+                outcome.copy_failed = done.copy_failed;
+                outcome.save_failed = done.save_failed;
             }
         }
 
@@ -719,15 +775,24 @@ impl<B: ShellBridge> CaptureFlow<B> {
         self.held.borrow_mut().remove(path)
     }
 
+    /// Holds again what [`Self::release`] handed back, for a card that came back: Trash
+    /// undone within its window is the card as it was, plan and all (D113).
+    pub fn hold_again(&self, path: &Path, held: Held) {
+        self.held.borrow_mut().insert(path.to_path_buf(), held);
+    }
+
     /// Runs the outputs a plan held for a card: the GIF written from its frames first, then
-    /// copied and saved. Failures are logged and left out of the outcome, as the plan's own
+    /// copied and saved. Failures are logged and carried in the outcome, as the plan's own
     /// are.
     pub async fn run_held(&self, capture: &CaptureResult, held: Held) -> Outcome {
         let mut outcome = Outcome::default();
         if held.copy {
             match self.copy(capture).await {
                 Ok(()) => outcome.copied = true,
-                Err(e) => warn!("could not copy the recording: {e}"),
+                Err(e) => {
+                    warn!("could not copy the recording: {e}");
+                    outcome.copy_failed = Some(e.to_string());
+                }
             }
         }
         if held.save {
@@ -737,7 +802,10 @@ impl<B: ShellBridge> CaptureFlow<B> {
                     *self.last_saved.borrow_mut() = Some(path.clone());
                     outcome.saved_to = Some(path);
                 }
-                Err(e) => warn!("could not save the recording: {e}"),
+                Err(e) => {
+                    warn!("could not save the recording: {e}");
+                    outcome.save_failed = Some(e.to_string());
+                }
             }
         }
         outcome
@@ -1002,8 +1070,6 @@ impl<B: ShellBridge> CaptureFlow<B> {
                 Some(format),
             )
         };
-        let destination = unique_path(&dir, &stem, &extension, |p| p.exists());
-
         // Creating the directory is one syscall chain and has no async variant, so it
         // stays sync. The write below is the part that matters: spec/10 §6 caps UI-thread
         // work at 4 ms and a 4K PNG is megabytes, so that one is a future -- and an encode
@@ -1015,15 +1081,48 @@ impl<B: ShellBridge> CaptureFlow<B> {
             return Err(SaveError::Directory(dir, e));
         }
 
-        match format {
+        // The name is claimed before the write's first await, and the write then replaces
+        // the empty file it claimed. Two saves of captures from the same second render the
+        // same stem, and `save_all` runs them side by side: a name picked by looking would
+        // be picked twice, and the second write would fail on the first one's file.
+        let destination =
+            reserve(&dir, &stem, &extension).map_err(|e| SaveError::Reserve(dir.clone(), e))?;
+        let written = match format {
             Some(format) => {
-                write_still(&capture.path, &destination, format, config.jpeg_quality, false)
-                    .await?;
+                write_still(&capture.path, &destination, format, config.jpeg_quality, true).await
             }
-            None => copy_file(&capture.path, &destination, false).await?,
+            None => copy_file(&capture.path, &destination, true).await,
+        };
+        if let Err(e) = written {
+            // Best effort: the write's own error is the one worth reporting, and an empty
+            // file under the capture's name would read as a capture that was saved.
+            let _ = std::fs::remove_file(&destination);
+            return Err(e);
         }
         Ok(destination)
     }
+}
+
+/// How many names [`reserve`] tries before giving up. Each try looks again, so this only
+/// runs out when something keeps taking the name it has just picked.
+const RESERVE_ATTEMPTS: usize = 16;
+
+/// Claims a name in `dir` that no file has, by creating it empty with `O_EXCL`.
+///
+/// `unique_path` picks a name that looks free; only the create can say it was, because
+/// another save can take the same name between the look and the write.
+fn reserve(dir: &Path, stem: &str, extension: &str) -> std::io::Result<PathBuf> {
+    for _ in 0..RESERVE_ATTEMPTS {
+        // `symlink_metadata`, not `exists`: a dangling link is a name the create refuses,
+        // and `exists` would pick it again every time.
+        let candidate = unique_path(dir, stem, extension, |p| p.symlink_metadata().is_ok());
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 /// The format a screenshot is saved in: `configured`, or PNG when that cannot hold the
@@ -1085,6 +1184,8 @@ pub enum SaveError {
     Render(String),
     #[error("could not create {0}: {1}")]
     Directory(PathBuf, glib::Error),
+    #[error("could not name a file in {0}: {1}")]
+    Reserve(PathBuf, std::io::Error),
     #[error("could not write {0}: {1}")]
     Copy(PathBuf, glib::Error),
     #[error("could not write {0}: {1}")]
@@ -1169,7 +1270,7 @@ mod tests {
 
     use chrono::TimeZone;
     use octosnap_core::actions::{AfterAction, CopyUploadBehavior};
-    use octosnap_core::{CaptureMode, Rect, SourceWindow};
+    use octosnap_core::{CaptureMode, Monitor, Rect, SourceWindow};
     use octosnap_shell::NullBridge;
 
     use super::*;
@@ -1265,6 +1366,125 @@ mod tests {
         capture
     }
 
+    fn monitor(index: i32, connector: &str, geometry: Rect, current: bool) -> Monitor {
+        Monitor {
+            index,
+            connector: connector.to_owned(),
+            geometry,
+            work_area: geometry,
+            scale: 1.0,
+            geometry_scale: 1,
+            primary: index == 0,
+            current,
+            refresh: None,
+        }
+    }
+
+    /// `spec/10` §3.1: the app turns a `display` into that monitor's rect, because the
+    /// extension reads no such option. Sent on unresolved, `--display DP-2` captured the
+    /// monitor under the pointer.
+    #[test]
+    fn a_fullscreen_capture_on_a_named_display_is_asked_for_as_that_monitors_rect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let second = Rect::new(1920, 0, 2560, 1440);
+        let bridge = NullBridge::default().with_monitors(vec![
+            monitor(0, "eDP-1", Rect::new(0, 0, 1920, 1080), true),
+            monitor(1, "DP-2", second, false),
+        ]);
+        let flow = CaptureFlow::new(bridge.clone(), Policy::default(), save_config_in(dir.path()));
+
+        let named = CaptureRequest::new(CaptureMode::Fullscreen).with_display("DP-2");
+        run(flow.begin(&named)).expect("the capture starts");
+        // A rect the caller gave is where the capture goes, whatever display it names.
+        let rect = Rect::new(10, 20, 300, 200);
+        run(flow.begin(&named.clone().with_rect(Some(rect)))).expect("the capture starts");
+        // A selection spans every monitor: there is nothing for a display to place.
+        let area = CaptureRequest::new(CaptureMode::Area).with_display("DP-2");
+        run(flow.begin(&area)).expect("the capture starts");
+
+        let asked: Vec<_> = bridge.capture_calls().iter().map(|request| request.rect).collect();
+        assert_eq!(asked, vec![Some(second), Some(rect), None]);
+    }
+
+    /// A connector no monitor has is an error that names it, not a capture of some other
+    /// screen.
+    #[test]
+    fn a_display_no_monitor_has_starts_no_capture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bridge = NullBridge::default();
+        let flow = CaptureFlow::new(bridge.clone(), Policy::default(), save_config_in(dir.path()));
+
+        let request = CaptureRequest::new(CaptureMode::Fullscreen).with_display("HDMI-9");
+        match run(flow.begin(&request)) {
+            Err(BridgeError::NoSuchDisplay { connector }) => assert_eq!(connector, "HDMI-9"),
+            other => panic!("expected NoSuchDisplay, got {other:?}"),
+        }
+        assert!(bridge.capture_calls().is_empty());
+    }
+
+    /// Two saves that render the same stem each get a file of their own, because the
+    /// first one's name is taken the moment it is picked, not when its write lands.
+    #[test]
+    fn a_reserved_name_is_taken_before_anything_is_written_to_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = reserve(dir.path(), "Shot", "png").expect("first name");
+        let second = reserve(dir.path(), "Shot", "png").expect("second name");
+        assert_eq!(first, dir.path().join("Shot.png"));
+        assert_eq!(second, dir.path().join("Shot (2).png"));
+        assert!(first.exists() && second.exists(), "both names are held on disk");
+
+        // A dangling link is a name too: the create would refuse it every time.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("Link.png"))
+                .expect("symlink");
+            let past = reserve(dir.path(), "Link", "png").expect("a name past the link");
+            assert_eq!(past, dir.path().join("Link (2).png"));
+        }
+    }
+
+    /// Two captures from the same second, saved side by side as `save_all` does, land in
+    /// two files rather than one save failing on the other's name.
+    #[test]
+    fn saves_run_side_by_side_do_not_take_the_same_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = save_config_in(dir.path());
+        config.template = "Shot {yyyy}-{MM}-{dd}".to_owned();
+        let flow = CaptureFlow::new(NullBridge::default(), Policy::default(), config);
+        let first = capture_in(dir.path(), 0);
+        let second = capture_in(dir.path(), 0);
+
+        let (a, b) = run(futures_util::future::join(flow.save(&first), flow.save(&second)));
+
+        let (a, b) = (a.expect("first save"), b.expect("second save"));
+        assert_ne!(a, b);
+        assert!(std::fs::metadata(&a).expect("first file").len() > 0);
+        assert!(std::fs::metadata(&b).expect("second file").len() > 0);
+    }
+
+    /// A failed save says so in the outcome, so the notification can.
+    #[test]
+    fn a_save_that_cannot_write_is_carried_in_the_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A file where the screenshot folder should be: the folder cannot be made.
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"").expect("write");
+        let mut config = save_config_in(&blocked);
+        config.folder = Some(blocked.join("Screenshots"));
+        let flow = CaptureFlow::new(
+            NullBridge::default(),
+            Policy { configured: vec![AfterAction::Save], ..Policy::default() },
+            config,
+        );
+        let capture = capture_in(dir.path(), 0);
+
+        let outcome = run(flow.handle(&capture));
+
+        assert!(outcome.saved_to.is_none(), "{outcome:?}");
+        assert!(outcome.save_failed.is_some(), "{outcome:?}");
+        assert!(outcome.copy_failed.is_none(), "{outcome:?}");
+    }
+
     /// D113: a plan that puts a card up for a recording still in frames holds its Copy and
     /// Save for that card, which takes them back when it closes -- rather than writing a
     /// full-size GIF the user may be about to trim.
@@ -1288,6 +1508,11 @@ mod tests {
         assert!(!capture.path.exists(), "no GIF was written for a card to trim");
         assert_eq!(flow.release(&capture.path), Some(Held { copy: true, save: true }));
         assert_eq!(flow.release(&capture.path), None, "released once");
+
+        // Trash undone: the card that comes back holds what it held, until its own close.
+        flow.hold_again(&capture.path, Held { copy: true, save: true });
+        assert_eq!(flow.release(&capture.path), Some(Held { copy: true, save: true }));
+        assert_eq!(flow.release(&capture.path), None);
     }
 
     /// With no card to wait for, the plan runs at once: the GIF is written from its frames

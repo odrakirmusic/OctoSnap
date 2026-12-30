@@ -271,7 +271,16 @@ impl Mapping {
 
     /// Moves one object. Answers whether anything about it changed.
     pub fn apply(self, object: &mut Object) -> bool {
+        self.apply_measured(object, None)
+    }
+
+    /// [`Self::apply`], with the caller's measurement of a label's box as drawn, plate
+    /// included: a label is placed by its top-left corner, which a turn or a flip moves to
+    /// the far side of the box, so the box has to be the one the user sees. Without one the
+    /// estimate [`Object::bounds`] makes is used.
+    pub fn apply_measured(self, object: &mut Object, measured: Option<Bounds>) -> bool {
         let before = object.clone();
+        let estimate = object.bounds();
         let move_point = |p: &mut Point| *p = self.point(*p);
         let move_bounds = |b: &mut Bounds| *b = self.bounds(*b);
         let length = self.length();
@@ -298,15 +307,16 @@ impl Mapping {
             | Geometry::Crop { canvas_rect: bounds } => move_bounds(bounds),
             // The position moves and the *box* follows it: a text run's origin is its
             // top-left corner, which is a different corner after a turn.
-            Geometry::Text { pos, font_size, width, text, tail, .. } => {
+            Geometry::Text { pos, font_size, width, tail, .. } => {
                 if let Some(tip) = tail {
                     move_point(tip);
                 }
-                let lines = text.lines().count().max(1) as f64;
-                let w = width.unwrap_or(*font_size * 0.6 * 20.0);
-                let box_before = Bounds::new(pos.x, pos.y, w, lines * *font_size * 1.2);
+                let box_before = measured.unwrap_or(estimate).normalised();
+                // A plate stands the box off the glyphs by the same amount on every side,
+                // and that margin grows with the font.
+                let (dx, dy) = (pos.x - box_before.x, pos.y - box_before.y);
                 let moved = self.bounds(box_before);
-                *pos = Point::new(moved.x, moved.y);
+                *pos = Point::new(moved.x + dx * length, moved.y + dy * length);
                 *font_size *= length;
                 if let Some(width) = width {
                     *width = (*width * length).max(f64::EPSILON);
@@ -395,13 +405,37 @@ impl Mapping {
     /// coordinates, which are the canvas's then. A plain colour the panel laid out is a
     /// background like any other: over a crop its canvas is at the origin, and moved as if it
     /// were the picture's it left the picture (D191).
+    ///
+    /// A crop made after the background narrows the export, not the layout, so the canvas
+    /// is then no longer the one the layout derives. It is taken back into the picture's
+    /// coordinates through the placement it had, moved with the picture, and put out again
+    /// through the placement the moved background gives, so the crop survives the turn.
     #[must_use]
     pub fn canvas(self, scene: &Scene) -> Bounds {
         if let Some((source, params)) = scene.frame() {
             let moved = self.params(params);
-            return crate::background::layout(self.bounds(source), &moved).canvas;
+            if crate::background::layout(source, params).canvas == scene.canvas {
+                return crate::background::layout(self.bounds(source), &moved).canvas;
+            }
+            let inside = self.bounds(scene.canvas_in_picture());
+            return self.placement(scene).apply_bounds(inside);
         }
         self.bounds(scene.canvas)
+    }
+
+    /// Where the picture sits in the canvas once the transform has moved the background
+    /// that places it: [`Scene::placement`], read from the moved source and parameters.
+    fn placement(self, scene: &Scene) -> crate::scene::Placement {
+        let Some((source, params)) = scene.background_source() else {
+            return crate::scene::Placement::NONE;
+        };
+        let source = self.bounds(source);
+        let out = crate::background::layout(source, &self.params(params));
+        crate::scene::Placement {
+            x: out.image.x - source.x * out.scale,
+            y: out.image.y - source.y * out.scale,
+            scale: out.scale,
+        }
     }
 }
 
@@ -415,6 +449,18 @@ impl Mapping {
 /// document already is asks for.
 #[must_use]
 pub fn plan(scene: &Scene, transform: Transform) -> Option<Command> {
+    plan_measured(scene, transform, &|_| None)
+}
+
+/// [`plan`], with the caller's measurement of the objects it can measure, as
+/// [`crate::hit::topmost_measured`] takes it: a label's box is a Pango layout, and a turn or
+/// a flip places the label by the far side of that box.
+#[must_use]
+pub fn plan_measured(
+    scene: &Scene,
+    transform: Transform,
+    measure: &dyn Fn(&Object) -> Option<Bounds>,
+) -> Option<Command> {
     let mapping = Mapping::of(scene, transform)?;
     let mut commands = Vec::new();
 
@@ -424,7 +470,7 @@ pub fn plan(scene: &Scene, transform: Transform) -> Option<Command> {
     }
     for object in scene.objects() {
         let mut moved = object.clone();
-        if mapping.apply(&mut moved) {
+        if mapping.apply_measured(&mut moved, measure(object)) {
             commands.push(Command::Change {
                 id: object.id,
                 before: Box::new(object.clone()),
@@ -700,6 +746,113 @@ mod tests {
             Transform::percent(&base, 50.0),
             Transform::Resize { width: 400.0, height: 300.0 }
         );
+    }
+
+    /// A crop made after a background narrows the export, and a turn keeps it narrowed:
+    /// the same part of the picture, turned, rather than the whole padded layout again.
+    #[test]
+    fn a_turn_keeps_a_crop_made_after_the_background() {
+        let mut scene = scene();
+        let params = BackgroundParams { padding: 100.0, ..BackgroundParams::default() };
+        let geometry =
+            Geometry::Background { params, source: Some(scene.base.bounds()), fill: None };
+        scene.add(Object::new(-1, 0, Style::default(), geometry));
+        // The layout is 1000 × 800 with the picture at (100, 100); the crop keeps the
+        // picture's (200, 100) to (600, 400).
+        scene.canvas = Bounds::new(300.0, 200.0, 400.0, 300.0);
+        apply(&mut scene, Transform::RotateRight);
+        // Turned clockwise in the 600 × 800 picture that rect is (200, 200) to (500, 600),
+        // and the new layout puts the picture at (100, 100) again.
+        assert_eq!(scene.canvas, Bounds::new(300.0, 300.0, 300.0, 400.0));
+
+        // And back: four turns are where the crop started.
+        for _ in 0..3 {
+            apply(&mut scene, Transform::RotateRight);
+        }
+        assert_eq!(scene.canvas, Bounds::new(300.0, 200.0, 400.0, 300.0));
+    }
+
+    fn label(pos: Point, style: crate::style::TextStyle) -> Object {
+        Object::new(
+            0,
+            0,
+            Style::default(),
+            Geometry::Text {
+                pos,
+                text: "Hi".to_owned(),
+                style,
+                font_size: 24.0,
+                align: crate::object::TextAlign::Start,
+                width: None,
+                tail: None,
+                ink: None,
+                background: None,
+            },
+        )
+    }
+
+    fn pos_of(scene: &Scene, id: crate::object::ObjectId) -> Point {
+        let Geometry::Text { pos, .. } = scene.get(id).expect("gone").geometry else {
+            panic!("not a label")
+        };
+        pos
+    }
+
+    /// A flip mirrors an auto-width label by the box the user sees, so its right edge lands
+    /// where its left edge was, mirrored; a turn does the same on the other axis.
+    #[test]
+    fn a_flip_mirrors_a_label_by_its_measured_box() {
+        let mut scene = scene();
+        let object = label(Point::new(10.0, 50.0), crate::style::TextStyle::Standard);
+        let id = object.id;
+        scene.add(object);
+        // The glyphs as drawn: 30 wide, 29 high.
+        let measure = |o: &Object| {
+            let Geometry::Text { pos, .. } = o.geometry else { return None };
+            Some(Bounds::new(pos.x, pos.y, 30.0, 29.0))
+        };
+        let command = plan_measured(&scene, Transform::FlipHorizontal, &measure).expect("a flip");
+        let mut history = crate::command::History::new();
+        assert!(history.apply(&mut scene, command));
+        assert_eq!(pos_of(&scene, id), Point::new(800.0 - 10.0 - 30.0, 50.0));
+
+        let command = plan_measured(&scene, Transform::RotateLeft, &measure).expect("a turn");
+        assert!(history.apply(&mut scene, command));
+        // Counter-clockwise, the label's box (760, 50) 30 × 29 goes to y = 800 - 790.
+        assert_eq!(pos_of(&scene, id), Point::new(50.0, 10.0));
+    }
+
+    /// A plate stands the box off the glyphs, and the label is placed by the glyphs, so the
+    /// mirrored box is the plate's and the glyphs keep their margin inside it.
+    #[test]
+    fn a_flip_mirrors_a_boxed_label_by_its_plate() {
+        let mut scene = scene();
+        let object = label(Point::new(110.0, 50.0), crate::style::TextStyle::Box);
+        let id = object.id;
+        scene.add(object);
+        // A plate 8 units round glyphs 30 wide.
+        let measure = |o: &Object| {
+            let Geometry::Text { pos, .. } = o.geometry else { return None };
+            Some(Bounds::new(pos.x - 8.0, pos.y - 8.0, 46.0, 45.0))
+        };
+        let command = plan_measured(&scene, Transform::FlipHorizontal, &measure).expect("a flip");
+        assert!(crate::command::History::new().apply(&mut scene, command));
+        // The plate (102 .. 148) mirrors to (652 .. 698), and the glyphs start 8 in.
+        assert_eq!(pos_of(&scene, id), Point::new(660.0, 50.0));
+    }
+
+    /// Unmeasured, the label is mirrored by the same estimate its bounds make, not by a box
+    /// twenty characters wide.
+    #[test]
+    fn an_unmeasured_label_is_mirrored_by_its_estimate() {
+        let mut scene = scene();
+        let object = label(Point::new(10.0, 50.0), crate::style::TextStyle::Standard);
+        let id = object.id;
+        scene.add(object);
+        apply(&mut scene, Transform::FlipHorizontal);
+        let width = 2.0 * 24.0 * 0.6;
+        let pos = pos_of(&scene, id);
+        assert!((pos.x - (800.0 - 10.0 - width)).abs() < 1e-9, "{pos:?}");
     }
 
     /// D192: a turn keeps the crop's fill a background the panel laid out over it keeps, over

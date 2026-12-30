@@ -13,10 +13,12 @@ import { describe, expect, it } from 'vitest';
 
 import {
     clampToMonitor,
+    clipToMonitor,
     cycle,
     dimPieces,
     dominantMonitor,
     dragRatio,
+    fixedPoint,
     handleCentre,
     HANDLES,
     hitTest,
@@ -25,17 +27,20 @@ import {
     isEmpty,
     middleHalf,
     nudge,
+    openingSelection,
     rect,
     rectFromDrag,
     resizeByHandle,
     resizeByKey,
     resolveRectScale,
+    restoredRect,
     scaleLabel,
     setHeight,
     setWidth,
     STEP,
     STEP_FAST,
     toPhysical,
+    typedSize,
     bufferScale,
     imageScale,
     scalesUnder,
@@ -208,6 +213,96 @@ describe('clamping and monitor choice', () => {
 
     it('has no dominant monitor when the selection is on none', () => {
         expect(dominantMonitor(rect(9000, 9000, 10, 10), [rect(0, 0, 1536, 960)])).toBe(null);
+    });
+});
+
+// TypeScript only: the Rust twin has `clamp_to_monitor` but nothing there draws or resizes.
+describe('clipping a drawn or resized selection', () => {
+    it('keeps the edge opposite a handle dragged onto the next monitor', () => {
+        // Right handle of x=1000 w=500 dragged to 2400; monitor A is 0..1920.
+        const before = rect(1000, 100, 500, 300);
+        const raw = resizeByHandle(before, 'right', [2400, 250]);
+        expect(fixedPoint(before, 'right')).toEqual([1000, 100]);
+        expect(clipToMonitor(raw, rect(0, 0, 1920, 1080), fixedPoint(before, 'right'))).toEqual(
+            rect(1000, 100, 920, 300),
+        );
+    });
+
+    it('holds the opposite corner of a corner handle', () => {
+        expect(fixedPoint(rect(10, 20, 300, 200), 'top-left')).toEqual([310, 220]);
+        expect(fixedPoint(rect(10, 20, 300, 200), 'bottom')).toEqual([10, 20]);
+    });
+
+    it('keeps the press point of a square drag past the bottom edge', () => {
+        const raw = rectFromDrag([100, 900], [500, 910], { aspectLock: true, fromCentre: false }, 1);
+        expect(raw).toEqual(rect(100, 900, 400, 400));
+        expect(clipToMonitor(raw, rect(0, 0, 1920, 1080), [100, 900], 1)).toEqual(
+            rect(100, 900, 180, 180),
+        );
+    });
+
+    it('shrinks a locked ratio towards a bottom-right fixed corner', () => {
+        expect(clipToMonitor(rect(-200, 100, 400, 200), rect(0, 0, 1920, 1080), [200, 300], 2)).toEqual(
+            rect(0, 200, 200, 100),
+        );
+    });
+
+    it('leaves a selection inside the monitor alone', () => {
+        const r = rect(10, 20, 300, 200);
+        expect(clipToMonitor(r, rect(0, 0, 1920, 1080), [10, 20], 1.5)).toEqual(r);
+    });
+});
+
+describe('restoring a remembered selection', () => {
+    const monitors = [rect(0, 0, 1920, 1080)];
+
+    it('drops one that is on no monitor any more', () => {
+        expect(restoredRect(rect(2200, 100, 400, 300), monitors)).toBe(null);
+        expect(restoredRect(null, monitors)).toBe(null);
+        expect(restoredRect(undefined, monitors)).toBe(null);
+    });
+
+    it('clamps one that is partly on screen', () => {
+        expect(restoredRect(rect(1800, 100, 400, 300), monitors)).toEqual(rect(1520, 100, 400, 300));
+    });
+});
+
+describe('what All-In-One opens with', () => {
+    const monitor = rect(1920, 0, 1920, 1200);
+    const area = rect(2000, 100, 400, 300);
+
+    it('is the remembered area in every mode but Fullscreen', () => {
+        expect(openingSelection(false, area, monitor)).toEqual({ selected: area, replaced: null });
+        expect(openingSelection(false, null, monitor)).toEqual({ selected: null, replaced: null });
+    });
+
+    it('is the whole monitor in Fullscreen, with the area kept for another mode', () => {
+        expect(openingSelection(true, area, monitor)).toEqual({ selected: monitor, replaced: area });
+    });
+
+    it('leaves Fullscreen something to give back when no area is remembered', () => {
+        expect(openingSelection(true, null, monitor)).toEqual({
+            selected: monitor,
+            replaced: middleHalf(monitor),
+        });
+    });
+});
+
+describe('typed sizes', () => {
+    const r = rect(10, 20, 400, 300);
+
+    it('honours a typed width under a lock', () => {
+        expect(typedSize(r, 800, null, 1, 4 / 3)).toEqual(rect(10, 20, 800, 600));
+        // Both fields sent, as the toolbar once did: the stale height must not undo it.
+        expect(typedSize(r, 800, 300, 1, 4 / 3)).toEqual(rect(10, 20, 800, 600));
+    });
+
+    it('honours a typed height under a lock', () => {
+        expect(typedSize(r, null, 600, 1, 4 / 3)).toEqual(rect(10, 20, 800, 600));
+    });
+
+    it('takes both fields when free, converting from physical pixels', () => {
+        expect(typedSize(r, 1000, 500, 2)).toEqual(rect(10, 20, 500, 250));
     });
 });
 
