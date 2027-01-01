@@ -658,7 +658,10 @@ export function startFrozenArea(
     path: string,
     includeCursor: boolean,
 ): StartedCapture {
-    if (Math.abs(rectScale - frozen.scale) > 1e-6) {
+    // A monitor at a larger scale than the frozen screen is one at 200 % where GNOME lays the
+    // stage out in the monitors' own pixels, as 46 to 49 do with fractional scaling off. The
+    // frozen screen has every pixel of it at 1, and this was refused (D228).
+    if (rectScale < frozen.scale - 1e-6) {
         const layer = frozen.layers.find(
             l => Math.abs(l.scale - rectScale) < 1e-6 && inside(rect, l.rect),
         );
@@ -889,6 +892,16 @@ export function allMonitors(): MonitorInfo[] {
         rect: { x: monitor.x, y: monitor.y, width: monitor.width, height: monitor.height },
         scale: global.display.get_monitor_scale(index),
     }));
+}
+
+/**
+ * How many pixels a picture or a stream of a monitor has for each of the stage's. That is the
+ * monitor's scale, but not where GNOME 46 to 49 lay the stage out in the monitors' own pixels,
+ * with fractional scaling off: it is 1 there, at 200 % too (D228).
+ */
+export function pictureScale(index: number, monitor: Rect): number {
+    const [onScreen, , , scale] = global.stage.get_capture_final_size(mtkRect(monitor));
+    return onScreen && scale > 0 ? scale : global.display.get_monitor_scale(index);
 }
 
 /**

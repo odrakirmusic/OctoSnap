@@ -21,7 +21,8 @@ import St from 'gi://St';
 import type { Rect } from './selection.js';
 import { HANDLES, type Handle, dimPieces, handleCentre, intersect, toPhysical } from './selection.js';
 import { HANDLES_APPEAR, HANDLES_FROM_SCALE, easing } from './motion.js';
-import { type Cursor, setCursor } from '../shellCompat.js';
+import type { Cursor } from '../cursors.js';
+import { setCursor } from '../shellCompat.js';
 
 /** `spec/03` §4: uniform translucent black outside the selection. [M] 0.3-0.45. */
 const DIM_COLOR = 'rgba(0,0,0,0.35)';

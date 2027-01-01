@@ -59,7 +59,8 @@ import type { GifOverrides } from '../recordChoices.js';
 import type { CrosshairMode } from '../settings.js';
 import { error, info } from '../log.js';
 import { tellPets } from '../pets/events.js';
-import { type Cursor, setCursor } from '../shellCompat.js';
+import type { Cursor } from '../cursors.js';
+import { setCursor } from '../shellCompat.js';
 
 /**
  * `spec/10` §7's first row, "hotkey → overlay visible < 100 ms", said at the end of the

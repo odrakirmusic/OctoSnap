@@ -64,7 +64,7 @@ Or open that link in a software centre that installs Flatpaks. The runtime, GNOM
 A release's `.flatpak` file installs the same way, and updates from the same repository:
 
 ```bash
-flatpak install --user --bundle OctoSnap-0.1.17.flatpak
+flatpak install --user --bundle OctoSnap-0.1.18.flatpak
 ```
 
 **From 0.1.8 or older.** Those files name no repository, so an install made from one updates from nowhere. Installing a newer file over it keeps that install's settings, signature checks off among them. Uninstall it first, which keeps your settings, history and extension, then install from the repository as above:

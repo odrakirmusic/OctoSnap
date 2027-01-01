@@ -7,13 +7,14 @@ import Meta from 'gi://Meta';
 import GLib from 'gi://GLib';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
+import { PACKAGE_VERSION } from 'resource:///org/gnome/shell/misc/config.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { PickPixel } from 'resource:///org/gnome/shell/ui/screenshot.js';
 
 import { CardFocus, isAlive, isAppWindow } from './cards.js';
 import type { DesktopIcons } from './desktop.js';
 import type { RecordingCoordinator } from './recording.js';
-import { currentMonitor } from './capture.js';
+import { currentMonitor, pictureScale } from './capture.js';
 import {
     type CaptureModeName,
     type CaptureOptions,
@@ -355,6 +356,16 @@ function slideActor(window: Meta.Window, from: Mtk.Rectangle, durationMs: number
  */
 const drawableWaits = new Set<() => void>();
 
+/** The windows that have been placed. One of them that is hidden has only been minimized. */
+const placedOnce = new WeakSet<Meta.Window>();
+
+/**
+ * GNOME 46 to 48 have nowhere to put a window that they have not shown yet, whether it has a
+ * size or not: it is in no stack, so it is not raised and not kept above, and it is placed
+ * again as it is shown (D228).
+ */
+const PLACES_SHOWN_ONLY = Number.parseInt(PACKAGE_VERSION, 10) < 49;
+
 /**
  * Ends `ends` once the window is one the compositor can place, and **never from inside a
  * frame**: `firstFrame.ts`'s wait, answered with Mutter.
@@ -393,19 +404,35 @@ function whenDrawable(window: Meta.Window, ends: FirstFrameEnds): void {
     // `isAlive` says the window still has it, never once Mutter has let it go (D49).
     const actor = window.get_compositor_private<Meta.WindowActor>();
     let abandon: (() => void) | null = null;
+    const sized = (): boolean => {
+        const frame = window.get_frame_rect();
+        return frame.width > 0 && frame.height > 0;
+    };
+    // A pin that is shown again has its old size before its first picture, so it is waited for
+    // until it is shown. On a workspace that the user has left it would not be, and is placed at
+    // once: that puts it on every workspace. One that is left during the wait does so then.
+    const workspaces = global.workspace_manager;
+    const again =
+        PLACES_SHOWN_ONLY && actor !== null && sized() && window.is_hidden() && !placedOnce.has(window) &&
+        window.located_on_workspace(workspaces.get_active_workspace());
+    const leaving = !again ? 0 : workspaces.connect('active-workspace-changed', () => {
+        if (isAlive(window)) window.stick();
+    });
     // Each end takes the wait out of the set before it answers.
     const settle = (end: () => void) => (): void => {
         if (abandon !== null) drawableWaits.delete(abandon);
+        if (leaving !== 0) workspaces.disconnect(leaving);
         end();
     };
     abandon = waitForFirstFrame(
         {
-            drawn: () => {
-                const frame = window.get_frame_rect();
-                return frame.width > 0 && frame.height > 0;
-            },
+            drawn: () => !again && sized(),
             alive: () => actor !== null && isAlive(window),
             onFirstFrame: then => {
+                if (again) {
+                    const id = window.connect('shown', then);
+                    return () => window.disconnect(id);
+                }
                 const id = actor?.connect('first-frame', then) ?? 0;
                 return () => {
                     if (id !== 0) actor?.disconnect(id);
@@ -430,7 +457,10 @@ function whenDrawable(window: Meta.Window, ends: FirstFrameEnds): void {
             },
         },
         {
-            drawn: settle(ends.drawn),
+            drawn: settle(() => {
+                placedOnce.add(window);
+                ends.drawn();
+            }),
             gone: settle(ends.gone),
             late: settle(ends.late),
             stopped: settle(ends.stopped),
@@ -1915,7 +1945,6 @@ export class ShellService {
      */
     GetMonitors(): MonitorDict[] {
         const layout = Main.layoutManager;
-        const display = global.display;
         // No monitors (all outputs off, or mid-hotplug) is an empty list, not an error:
         // `currentMonitor()` has no monitor to answer with then.
         if (layout.monitors.length === 0) return [];
@@ -1944,7 +1973,9 @@ export class ShellService {
                 'y': GLib.Variant.new_int32(monitor.y),
                 'width': GLib.Variant.new_int32(monitor.width),
                 'height': GLib.Variant.new_int32(monitor.height),
-                'scale': GLib.Variant.new_double(display.get_monitor_scale(index)),
+                // A recording is cut out of its stream by this, and none started at 200 % where
+                // it said 2 of a stream that has one pixel for each of these (D228).
+                'scale': GLib.Variant.new_double(pictureScale(index, monitor)),
                 'geometry-scale': GLib.Variant.new_int32(geometryScale),
                 'primary': GLib.Variant.new_boolean(index === primaryIndex),
                 'current': GLib.Variant.new_boolean(index === currentIndex),

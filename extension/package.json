@@ -1,6 +1,6 @@
 {
   "name": "octosnap-shell",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "description": "GNOME Shell extension half of OctoSnap: capture overlay, hotkeys, window placement",
   "license": "GPL-3.0-or-later",
   "private": true,

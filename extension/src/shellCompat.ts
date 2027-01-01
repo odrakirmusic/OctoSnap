@@ -11,7 +11,7 @@
  *
  * | What | 46 | 47 | 48, 49 | 50 |
  * | --- | --- | --- | --- | --- |
- * | a cursor | the display's, `Meta.Cursor` | same | same | the actor's, `Clutter.CursorType` |
+ * | a cursor | the display's, `Meta.Cursor` | same | the display's, by other names (`cursors.ts`) | the actor's, `Clutter.CursorType` |
  * | an actor's colour | `Clutter.Color` | `Cogl.Color` | same | same |
  * | `St.ImageContent.set_bytes` | no Cogl context | same | context first | same |
  * | `Clutter.Stage.paint_to_content` | rect, scale, flags | same | same | a colour state before the flags |
@@ -25,33 +25,10 @@ import Meta from 'gi://Meta';
 import St from 'gi://St';
 import { PACKAGE_VERSION } from 'resource:///org/gnome/shell/misc/config.js';
 
+import { type Cursor, cursorIn } from './cursors.js';
+
 /** The running shell's major release: 46 for "46.0". */
 const SHELL_MAJOR = Number.parseInt(PACKAGE_VERSION, 10);
-
-/** The cursors the extension shows, by the name of what they are for. */
-export type Cursor = 'default' | 'crosshair' | 'move' | 'ns-resize' | 'ew-resize' | 'nwse-resize' | 'nesw-resize';
-
-/** GNOME 50's per-actor cursors, by name: 46 to 49 have no `Clutter.CursorType` to read at import. */
-const CURSOR_TYPES: Record<Cursor, string> = {
-    'default': 'DEFAULT',
-    'crosshair': 'CROSSHAIR',
-    'move': 'MOVE',
-    'ns-resize': 'NS_RESIZE',
-    'ew-resize': 'EW_RESIZE',
-    'nwse-resize': 'NWSE_RESIZE',
-    'nesw-resize': 'NESW_RESIZE',
-};
-
-/** The display's cursors before 50, named as 46's own screenshot UI uses them. */
-const META_CURSORS: Record<Cursor, string> = {
-    'default': 'DEFAULT',
-    'crosshair': 'CROSSHAIR',
-    'move': 'MOVE_OR_RESIZE_WINDOW',
-    'ns-resize': 'NORTH_RESIZE',
-    'ew-resize': 'EAST_RESIZE',
-    'nwse-resize': 'NW_RESIZE',
-    'nesw-resize': 'NE_RESIZE',
-};
 
 /** The shapes of the two cursor APIs, which only one release at a time has. */
 interface PerActor {
@@ -80,7 +57,8 @@ let shown: Clutter.Actor | null = null;
 export function setCursor(actor: Clutter.Actor, cursor: Cursor): void {
     if (perActor) {
         const types = Clutter as unknown as { CursorType: Record<string, number> };
-        (actor as unknown as PerActor).set_cursor_type(types.CursorType[CURSOR_TYPES[cursor]]!);
+        const type = cursorIn(types.CursorType, cursor);
+        if (type !== null) (actor as unknown as PerActor).set_cursor_type(type);
         return;
     }
     const fresh = !cursors.has(actor);
@@ -117,7 +95,8 @@ function showCursorOf(actor: Clutter.Actor | null): void {
     shown = actor;
     const cursor = (actor !== null ? cursors.get(actor) : undefined) ?? 'default';
     const legacy = Meta as unknown as { Cursor: Record<string, number> };
-    (global.display as unknown as LegacyDisplay).set_cursor(legacy.Cursor[META_CURSORS[cursor]]!);
+    const named = cursorIn(legacy.Cursor, cursor);
+    if (named !== null) (global.display as unknown as LegacyDisplay).set_cursor(named);
 }
 
 /**

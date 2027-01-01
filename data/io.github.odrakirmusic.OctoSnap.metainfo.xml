@@ -114,6 +114,18 @@
   </categories>
 
   <releases>
+    <release version="0.1.18" date="2027-01-01" urgency="high">
+      <description>
+        <p>On GNOME 48 and 49, selecting an area could end your whole desktop session. Please update.</p>
+        <ul>
+          <li>On GNOME 48 and 49, moving the pointer into a finished selection in All-In-One or Record GIF, or holding Space while drawing any selection, ended the session with everything open in it. It no longer does</li>
+          <li>On GNOME 46 to 49 at 200 % with fractional scaling off, Capture Area, Capture Text and All-In-One take a picture again</li>
+          <li>In the same setting, recording a GIF works. It did not start</li>
+          <li>On GNOME 46 to 48, a pin that was hidden and shown again is back at its place, with its shadow, and a locked one can be unlocked</li>
+          <li>The update is complete once you have logged out and in again. Until then, on GNOME 48 and 49, do not use All-In-One or Record GIF, and do not hold Space while drawing a selection</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.17" date="2026-12-30">
       <description>
         <p>The picture is of what you saw: hover messages and open menus stay in it.</p>
