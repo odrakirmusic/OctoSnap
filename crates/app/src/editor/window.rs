@@ -5,11 +5,11 @@
 //! > Resizable window; tools at top; actions at bottom; draggable from the bottom bar;
 //! > optional always-on-top; opens in ~instantly; dark/light.
 //!
-//! "Opens in ~instantly" is the constraint that shapes this file. The window is built and
-//! shown before anything is decoded: `Canvas::set_scene` uploads the texture, and a 5K
-//! PNG takes long enough that doing it first would show the user nothing for a beat. So
-//! the order is window, then document -- the same order the capture overlay uses, and the
-//! same reason.
+//! "Opens in ~instantly" is the constraint that shapes this file. A 5K PNG takes long
+//! enough to read that reading it and then building the window showed the user nothing for
+//! a beat, so the pictures the document opens on are read on threads of their own from the
+//! moment the editor is asked for (`decode.rs`), and the window is built meanwhile. The
+//! document still waits for them: the first frame the window paints has the capture in it.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -23,6 +23,7 @@ use tracing::info;
 
 use super::Canvas;
 use super::actions::EditorActions;
+use super::pending::Work;
 use super::tools::ToolState;
 use crate::shortcuts_dialog::Rows;
 
@@ -69,7 +70,13 @@ fn bindings() -> Vec<Binding> {
         ("<Control>minus", "Zoom Out", |e| e.zoom_by(1.0 / ZOOM_STEP)),
         // `spec/05` §7: "Close | Ctrl+W". Back to the stack as a card; with Shift,
         // Final Close, which leaves none (D108).
-        ("<Control>w", "Close, Leaving a Card", Editor::close_to_preview),
+        // Over a dialog, the dialog: it is what the user is looking at (D224).
+        ("<Control>w", "Close, Leaving a Card", |e| match e.window.visible_dialog() {
+            Some(dialog) => {
+                dialog.close();
+            }
+            None => e.close_to_preview(),
+        }),
         ("<Control><Shift>w", "Close Without a Card", Editor::final_close),
         // §7's bottom-bar keys. Copy keeps the editor open (D108).
         ("<Control>c", "Copy", Editor::copy_shortcut),
@@ -120,7 +127,8 @@ fn bindings() -> Vec<Binding> {
                 e.window.fullscreen();
             }
         }),
-        // §4.1: "arrow keys nudge 1 unit, Shift+arrows 10".
+        // §4.1: "arrow keys nudge 1 unit, Shift+arrows 10". The plain ones reach a selection
+        // through `wire_arrows`: the window's own keys have them before a global shortcut.
         ("Left", "Nudge the Selection", |e| e.nudge_selection(-1.0, 0.0)),
         ("Right", "Nudge the Selection", |e| e.nudge_selection(1.0, 0.0)),
         ("Up", "Nudge the Selection", |e| e.nudge_selection(0.0, -1.0)),
@@ -191,6 +199,53 @@ const TEXT_FIELD_KEYS: [&str; 16] = [
     "<Control>bracketright",
 ];
 
+/// The keys that do not wait for a paste still being written: those that only move the
+/// view or show a panel, and the closes, which wait for it themselves and keep the window
+/// if it failed. Every other key waits, so that it acts on what the paste leaves selected:
+/// Ctrl+V then Delete removes the pasted picture, not what was selected before it.
+const UNWAITING_KEYS: [&str; 10] = [
+    "<Control>0",
+    "<Control>1",
+    "<Control>plus",
+    "<Control>equal",
+    "<Control>minus",
+    "<Control>w",
+    "<Control><Shift>w",
+    "g",
+    "F9",
+    "F11",
+];
+
+/// Which way a plain arrow moves the selection, and by how much (`spec/05` §4.1).
+const fn arrow_step(key: gtk::gdk::Key) -> Option<(f64, f64)> {
+    match key {
+        gtk::gdk::Key::Left => Some((-1.0, 0.0)),
+        gtk::gdk::Key::Right => Some((1.0, 0.0)),
+        gtk::gdk::Key::Up => Some((0.0, -1.0)),
+        gtk::gdk::Key::Down => Some((0.0, 1.0)),
+        _ => None,
+    }
+}
+
+/// Whether the arrows mean something to `focused` or to what it is in: a slider's value, a
+/// number, a row of a list, an entry of a menu.
+fn uses_arrows(focused: &gtk::Widget) -> bool {
+    let mut at = Some(focused.clone());
+    while let Some(widget) = at {
+        if widget.is::<gtk::Range>()
+            || widget.is::<gtk::SpinButton>()
+            || widget.is::<gtk::ListBox>()
+            || widget.is::<gtk::ListBase>()
+            || widget.is::<gtk::FlowBox>()
+            || widget.is::<gtk::Popover>()
+        {
+            return true;
+        }
+        at = widget.parent();
+    }
+    false
+}
+
 /// Shift held at the capture's confirm, in `CaptureResult::modifiers`: `CAP-15`, and
 /// `spec/05` §4.13's "skippable by holding Shift at capture".
 pub(super) const SHIFT_MASK: u32 = 1 << 0;
@@ -245,6 +300,10 @@ pub struct Editor {
     /// carries it to its card and the history (D167). The document and not the undo depth,
     /// which an undo and a new mark bring back to the same number with different marks.
     pub(super) project: RefCell<Option<(Scene, std::path::PathBuf)>>,
+    /// The export file beside the capture, and the encode under way for it.
+    pub(super) exports: super::export::Exports,
+    /// What a worker has not finished for this editor (`pending.rs`).
+    pub(super) pending: super::pending::Pending,
     /// How the window is closing, set by whichever way out was taken (D108).
     pub(super) closing: Cell<Closing>,
     /// Whether [`Editor::hand_back`] has run: a close-request can be emitted twice.
@@ -310,7 +369,7 @@ type Chrome = Box<dyn Fn(i32) -> i32>;
 /// of the window's height at a width, and the size the window was last given.
 #[derive(Default)]
 pub struct Sizing {
-    screen: Cell<Option<gtk::gdk::Rectangle>>,
+    screen: Cell<Option<octosnap_core::Rect>>,
     chrome: RefCell<Option<Chrome>>,
     /// The narrowest the window goes, with its bars on one line each (D198).
     min_width: Cell<i32>,
@@ -337,9 +396,9 @@ impl std::fmt::Debug for Editor {
 }
 
 /// `spec/10` §7's "Editor open with a 5K capture < 400 ms", said at the end of the first
-/// frame the window paints. The document is set before that frame can run -- decoding the
-/// base holds the main loop, window or no window -- so this is the frame with the capture
-/// in it, counted from the moment the editor was asked for.
+/// frame the window paints. The document is set before that frame can run, waiting for the
+/// base to be read if it has to, so this is the frame with the capture in it, counted from
+/// the moment the editor was asked for.
 fn report_first_frame(window: &gtk::Widget, requested: std::time::Instant, size: (f64, f64)) {
     let window = window.clone();
     // After the present, from the idle loop: the window has its frame clock by then, and
@@ -395,7 +454,28 @@ impl Editor {
         document: Option<Scene>,
     ) -> Rc<Self> {
         let requested = std::time::Instant::now();
+        // `CAP-15`'s Shift at confirm, which `spec/05` §4.13 gives a second meaning:
+        // "skippable by holding Shift at capture".
+        let shift_held = capture.modifiers & SHIFT_MASK != 0;
         let canvas = Canvas::new();
+        // The pictures the document opens on, read while the window below is built.
+        let fill = (document.is_none() && capture.mode == octosnap_core::CaptureMode::Window)
+            .then(|| super::background::window_fill(shift_held))
+            .flatten();
+        let background = document
+            .is_none()
+            .then(|| super::background::opening_background(fill.as_ref(), shift_held))
+            .flatten();
+        canvas.expect(
+            super::decode::opening_pictures(
+                &capture.path.to_string_lossy(),
+                document.as_ref(),
+                background.as_ref(),
+            )
+            .into_iter()
+            .map(super::decode::Decoding::start)
+            .collect(),
+        );
 
         // No `ScrolledWindow` around the canvas, and that is a correction rather than a
         // simplification. It was there first, and it hands its child the child's *natural*
@@ -539,6 +619,8 @@ impl Editor {
             actions,
             saved: RefCell::new(super::saved::Saved::default()),
             project: RefCell::new(None),
+            pending: super::pending::Pending::default(),
+            exports: super::export::Exports::default(),
             closing: Cell::new(Closing::ToPreview),
             handed_back: Cell::new(false),
             refused_on: RefCell::new(None),
@@ -587,12 +669,14 @@ impl Editor {
         bar.append(&controls_end);
         // The room the bar keeps beside the tools for the options (D199), measured now
         // that the row is in the title bar and has its styling.
+        let measuring = std::time::Instant::now();
         let widest = editor.widest_options();
+        let measured_ms = measuring.elapsed().as_secs_f64() * 1000.0;
         editor.refresh_options();
         if let Some(layout) = editor.options.layout.borrow().as_ref() {
             layout.set_reserve(widest);
         }
-        info!(widest, "options row's widest");
+        info!(widest, ms = format!("{measured_ms:.1}"), "options row's widest");
         // Last, and after the `Rc` exists: every button on it needs a weak reference back.
         let bottom = editor.build_bottom_bar();
         view.add_bottom_bar(&bottom);
@@ -616,7 +700,7 @@ impl Editor {
         // wider than the screen, where it would not fit at all.
         let min_width = one_line_width(&title_bar, &bottom, editor.options.row.borrow().as_ref())
             .max(MIN_CANVAS)
-            .min(screen.map_or(i32::MAX, |s| s.width()));
+            .min(screen.map_or(i32::MAX, |s| s.width));
         window.set_size_request(min_width, MIN_HEIGHT);
         editor.sizing.min_width.set(min_width);
         info!(min_width, "editor's narrowest");
@@ -676,6 +760,7 @@ impl Editor {
         editor.sync_background_panel();
         editor.wire_zoom();
         editor.wire_shortcuts();
+        editor.wire_arrows();
         editor.wire_tools();
         editor.wire_text_layer();
         editor.wire_context_menu();
@@ -691,12 +776,10 @@ impl Editor {
             });
         }
 
-        // Shown first, then filled -- see the note at the top of this file.
+        // Shown, then filled in the same turn of the loop, so the first frame painted has
+        // the document in it.
         window.present();
 
-        // `CAP-15`'s Shift at confirm, which `spec/05` §4.13 gives a second meaning:
-        // "skippable by holding Shift at capture".
-        let shift_held = capture.modifiers & SHIFT_MASK != 0;
         let had_document = document.is_some();
         let scene = document.unwrap_or_else(|| Scene::new(base_of(capture)));
         // `set_scene` asks to be fitted on the first real allocation. An idle callback
@@ -720,7 +803,7 @@ impl Editor {
                 // §2's shadow switch first: the background is laid out over the canvas,
                 // and the trim is what the canvas is.
                 editor.trim_window_shadow();
-                editor.apply_window_background(shift_held);
+                editor.apply_window_background(fill);
             }
             editor.auto_apply_background(shift_held);
         }
@@ -740,6 +823,8 @@ impl Editor {
         );
         let size = canvas.scene().map_or((0.0, 0.0), |scene| (scene.base.width, scene.base.height));
         report_first_frame(editor.window.upcast_ref(), requested, size);
+        super::pending::opened(&editor);
+        crate::session::watch_the_end(app);
         editor
     }
 
@@ -1025,6 +1110,8 @@ impl Editor {
             let editor = Rc::downgrade(self);
             let action = gtk::CallbackAction::new(move |_, _| {
                 if let Some(editor) = editor.upgrade() {
+                    // A tool or a size key: see `UNWAITING_KEYS`.
+                    editor.settle(Work::Picture);
                     run(&editor);
                 }
                 glib::Propagation::Stop
@@ -1060,6 +1147,7 @@ impl Editor {
             // (`spec/13` #3, Jakob's law). The window's own keys -- Ctrl+W, Ctrl+S,
             // Ctrl+P, the zoom -- have no text meaning and stay.
             let yields_to_text = TEXT_FIELD_KEYS.contains(&accel);
+            let waits = !UNWAITING_KEYS.contains(&accel);
             let action = gtk::CallbackAction::new(move |_, _| {
                 let Some(editor) = editor.upgrade() else {
                     return glib::Propagation::Proceed;
@@ -1067,12 +1155,115 @@ impl Editor {
                 if yields_to_text && editor.typing() {
                     return glib::Propagation::Proceed;
                 }
+                if waits {
+                    editor.settle(Work::Picture);
+                }
                 run(&editor);
                 glib::Propagation::Stop
             });
             controller.add_shortcut(gtk::Shortcut::new(Some(trigger), Some(action)));
         }
         self.window.add_controller(controller);
+    }
+
+    /// The plain arrows, which move the selection by one (`spec/05` §4.1, D224).
+    ///
+    /// Taken on their way down to the focused widget. A global shortcut with a modifier is
+    /// asked there too, but one without is asked last, after the window's own keys: and a
+    /// `GtkWindow` moves the keyboard's focus with the four arrows, so they never moved a
+    /// mark, whatever the shortcuts dialog said, while Shift with an arrow did.
+    ///
+    /// With nothing selected, and wherever [`Self::arrows_are_free`] says no, they go on to
+    /// whoever has them otherwise.
+    fn wire_arrows(self: &Rc<Self>) {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let editor = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(editor) = editor.upgrade() else { return glib::Propagation::Proceed };
+            let Some((dx, dy)) = arrow_step(key) else { return glib::Propagation::Proceed };
+            if state.intersects(gtk::accelerator_get_default_mod_mask())
+                || !editor.arrows_are_free()
+            {
+                return glib::Propagation::Proceed;
+            }
+            // Before the selection is read: a paste under way ends by selecting what it
+            // pasted. See `UNWAITING_KEYS`.
+            editor.settle(Work::Picture);
+            if editor.canvas.selection().is_empty() {
+                return glib::Propagation::Proceed;
+            }
+            editor.nudge_selection(dx, dy);
+            glib::Propagation::Stop
+        });
+        self.window.add_controller(keys);
+    }
+
+    /// Whether a plain arrow is nobody else's: not a text field's, the crop's, a dialog's,
+    /// a slider's, a list's or a menu's, and not the focus's while the user walks through
+    /// the window's controls with the keyboard, which is when the window shows where it is.
+    fn arrows_are_free(&self) -> bool {
+        if self.typing() || self.cropping() || self.window.visible_dialog().is_some() {
+            return false;
+        }
+        match gtk::prelude::RootExt::focus(&self.window) {
+            // The canvas is what the selection is on, however the focus came to it.
+            Some(focused) if focused != *self.canvas.upcast_ref::<gtk::Widget>() => {
+                !self.window.gets_focus_visible() && !uses_arrows(&focused)
+            }
+            _ => true,
+        }
+    }
+
+    /// Gives the canvas the keyboard once a menu has closed, unless what was chosen in it
+    /// took it somewhere: a label's text, a badge's number, a dialog.
+    ///
+    /// After the canvas's own menu GTK gives it to the first control after the canvas, and
+    /// shows it there. The next arrow then went from that control to its neighbour instead
+    /// of moving the mark the menu was about.
+    pub(super) fn take_the_keyboard_back(&self) {
+        let taken = self.typing()
+            || self.window.visible_dialog().is_some()
+            || gtk::prelude::RootExt::focus(&self.window).is_some_and(|f| uses_arrows(&f));
+        if !taken {
+            self.canvas.grab_focus();
+        }
+    }
+
+    /// Gives `button` its popover, and the canvas the keyboard once that has closed, if it
+    /// was the pointer that opened it.
+    ///
+    /// GTK gives the keyboard back to the button and, after Escape, shows it there: the
+    /// arrows then walked along the options row instead of moving the mark whose colour had
+    /// just been looked at. Someone who came to the button with the keyboard goes on from
+    /// it, so for them it stays.
+    ///
+    /// Which of the two it was is read from the press itself. The window's `focus-visible`
+    /// cannot say: any key pressed a moment before sets it, an arrow that moved the mark
+    /// too, and a click leaves it as it was.
+    pub(super) fn hang_popover(self: &Rc<Self>, button: &gtk::MenuButton, popover: &gtk::Popover) {
+        let pressed = Rc::new(Cell::new(false));
+        let press = gtk::GestureClick::new();
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let pressed = Rc::clone(&pressed);
+            press.connect_pressed(move |_, _, _, _| pressed.set(true));
+        }
+        button.add_controller(press);
+        let editor = Rc::downgrade(self);
+        popover.connect_closed(move |_| {
+            // On the next turn, once GTK has put the keyboard where it puts it, and after
+            // the press that closed it when that was one on the button.
+            let (editor, pressed) = (editor.clone(), Rc::clone(&pressed));
+            glib::idle_add_local_once(move || {
+                if pressed.replace(false)
+                    && let Some(editor) = editor.upgrade()
+                {
+                    editor.take_the_keyboard_back();
+                }
+            });
+        });
+        button.set_popover(Some(popover));
     }
 
     /// Called after every edit that reached the history.
@@ -1230,23 +1421,18 @@ fn base_of(capture: &CaptureResult) -> Base {
 /// The monitor the capture came from, by overlap, which is the rule D50 settled for the
 /// pin: on one display any monitor is that one, and on two the largest is the wrong one
 /// exactly when the capture was on the smaller.
-fn capture_monitor(capture: &CaptureResult) -> Option<gtk::gdk::Rectangle> {
+fn capture_monitor(capture: &CaptureResult) -> Option<octosnap_core::Rect> {
     let display = gtk::gdk::Display::default()?;
     let monitors = display.monitors();
-    let mut best: Option<(gtk::gdk::Rectangle, i64)> = None;
+    let mut best: Option<(octosnap_core::Rect, i64)> = None;
     for index in 0..monitors.n_items() {
         let Some(monitor) = monitors.item(index).and_downcast::<gtk::gdk::Monitor>() else {
             continue;
         };
-        let g = monitor.geometry();
-        let held = capture.rect.overlap_area(octosnap_core::Rect::new(
-            g.x(),
-            g.y(),
-            g.width(),
-            g.height(),
-        ));
+        let screen = crate::monitor::rect_of(&monitor);
+        let held = capture.rect.overlap_area(screen);
         if best.is_none_or(|(_, most)| held > most) {
-            best = Some((g, held));
+            best = Some((screen, held));
         }
     }
     best.map(|(screen, _)| screen)
@@ -1308,14 +1494,14 @@ const MIN_HEIGHT: i32 = 440;
 /// screen is too narrow to hold beside a canvas is laid over it whatever the window
 /// does, and is left out.
 fn opening_size(
-    screen: Option<gtk::gdk::Rectangle>,
+    screen: Option<octosnap_core::Rect>,
     document: (f64, f64),
     chrome: &dyn Fn(i32) -> i32,
     panels: (i32, i32),
     min_width: i32,
 ) -> (i32, i32) {
     let margin = super::canvas::FIT_MARGIN;
-    let (screen_w, screen_h) = screen.map_or((1366, 768), |s| (s.width(), s.height()));
+    let (screen_w, screen_h) = screen.map_or((1366, 768), |s| (s.width, s.height));
     let (max_w, max_h) = (f64::from(screen_w) * SCREEN_SHARE, f64::from(screen_h) * SCREEN_SHARE);
     let (doc_w, doc_h) = (document.0.max(1.0), document.1.max(1.0));
     // A pixel past a panel's breakpoint, which is `max-width` and so holds at its own
@@ -1459,4 +1645,39 @@ fn install_editor_css() {
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dialog's rows and the keys that move are two lists, since the plain arrows are
+    /// taken apart from the rest.
+    #[test]
+    fn the_plain_arrows_listed_are_the_ones_that_move_the_selection() {
+        let listed: Vec<&str> = bindings()
+            .into_iter()
+            .filter(|(_, title, _)| *title == "Nudge the Selection")
+            .map(|(accel, ..)| accel)
+            .collect();
+        assert_eq!(listed, ["Left", "Right", "Up", "Down"]);
+        let steps: Vec<_> = listed
+            .iter()
+            .map(|name| gtk::gdk::Key::from_name(*name).and_then(arrow_step))
+            .collect();
+        assert_eq!(
+            steps,
+            [Some((-1.0, 0.0)), Some((1.0, 0.0)), Some((0.0, -1.0)), Some((0.0, 1.0))]
+        );
+        assert_eq!(arrow_step(gtk::gdk::Key::a), None);
+    }
+
+    /// A key misspelt in either list would be matched by nothing, and nothing would say so.
+    #[test]
+    fn the_listed_keys_are_keys_the_window_binds() {
+        let bound: Vec<&str> = bindings().into_iter().map(|(accel, ..)| accel).collect();
+        for accel in UNWAITING_KEYS.iter().chain(&TEXT_FIELD_KEYS) {
+            assert!(bound.contains(accel), "{accel}");
+        }
+    }
 }

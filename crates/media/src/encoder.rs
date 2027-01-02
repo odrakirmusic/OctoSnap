@@ -4,6 +4,7 @@
 //! quantises, dithers and writes the file as frames are ready. Neither holds more than a
 //! few frames, so a long recording costs no more memory than a short one.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -183,11 +184,18 @@ impl Encoder {
         let kept = progress.clone();
         let writer = std::thread::Builder::new().name("gif-write".into()).spawn(move || {
             let mut reporter = Reporter(progress);
-            writer.write(std::io::BufWriter::new(file), &mut reporter).map_err(|e| match e {
+            // Lent to gifski and flushed here. Given away, the buffer is dropped when
+            // gifski returns and writes what it still holds then, where a failure is
+            // ignored: a GIF that did not fit on the disk was reported as written, and a
+            // recording's frames could be cleared on the strength of it (D223).
+            let mut file = std::io::BufWriter::new(file);
+            let failed = |source| EncodeError::Write { path: out.clone(), source };
+            writer.write(&mut file, &mut reporter).map_err(|e| match e {
                 gifski::Error::NoFrames => EncodeError::NoFrames(e),
-                gifski::Error::Io(source) => EncodeError::Write { path: out, source },
+                gifski::Error::Io(source) => failed(source),
                 other => EncodeError::Encode(other),
-            })
+            })?;
+            file.flush().map_err(failed)
         })?;
         let collector =
             std::thread::Builder::new().name("gif-collect".into()).spawn(move || {
@@ -347,6 +355,21 @@ mod tests {
         let size = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
         assert_eq!((size(6), size(8)), (1363, 836));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A GIF this small is still wholly in the writer's buffer when gifski is done, so a
+    /// full disk shows only when the buffer is flushed.
+    #[test]
+    fn a_full_disk_is_a_failed_encode() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let full = Path::new("/dev/full");
+        let encoder = Encoder::start_with(80, 10, full, rx, Progress::new()).unwrap();
+        for i in 0..3 {
+            tx.send(frame(i, 10, (i * 100) as u8)).unwrap();
+        }
+        drop(tx);
+        let ended = encoder.finish();
+        assert!(matches!(ended, Err(EncodeError::Write { .. })), "{ended:?}");
     }
 
     /// Trash: the threads end and the file is gone.

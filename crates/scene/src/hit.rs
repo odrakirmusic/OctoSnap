@@ -376,6 +376,7 @@ mod tests {
             Geometry::Image {
                 bounds: Bounds::new(100.0, 100.0, 400.0, 300.0),
                 file: "assets/a.png".to_owned(),
+                orientation: Default::default(),
             },
         );
         assert!(!hits(&picture, Point::new(300.0, 250.0)), "the middle is the picture's content");
@@ -390,6 +391,7 @@ mod tests {
             Geometry::Image {
                 bounds: Bounds::new(500.0, 400.0, -400.0, -300.0),
                 file: "assets/a.png".to_owned(),
+                orientation: Default::default(),
             },
         );
         assert!(hits(&backwards, Point::new(100.0, 250.0)));
@@ -411,6 +413,7 @@ mod tests {
             Geometry::Image {
                 bounds: Bounds::new(100.0, 100.0, 400.0, 300.0),
                 file: "assets/a.png".to_owned(),
+                orientation: Default::default(),
             },
         );
         let picture_id = picture.id;

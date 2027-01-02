@@ -8,7 +8,9 @@
 //! `spec/05` §6 is unusually prescriptive about this and says why at the end: the previous
 //! attempt at this application was unusable because it did per-frame pixel work. So there
 //! is one rule here and everything else follows from it -- **nothing in this file touches
-//! a pixel.** It builds a tree, applies a transform, and hands it to GSK.
+//! a pixel.** It builds a tree, applies a transform, and hands it to GSK. The one exception
+//! is [`imp::Canvas::draw_halo`]'s outline, whose copies GSK would otherwise draw pixel by
+//! pixel itself, fifty times over (D224).
 //!
 //! The zoom and pan live on the widget rather than in the scene, and that is not an
 //! accident of where they were convenient to put. A `Scene` is what gets saved
@@ -18,6 +20,7 @@
 //! the same tree with a different transform.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -27,6 +30,7 @@ use gtk::pango;
 use gtk::subclass::prelude::*;
 use octosnap_scene::{Bounds, Geometry, Handle, Object, ObjectId, Point, Rgba, Scene};
 
+use super::decode::{Decoding, picture_of};
 use super::nodes;
 
 /// `spec/05` §3's checkerboard, which shows where the capture is transparent -- a window
@@ -119,6 +123,52 @@ const fn cacheable(geometry: &Geometry) -> bool {
     )
 }
 
+/// The pictures kept besides those the document names: the last wallpaper tried and the one
+/// before it, so that going back to either reads nothing.
+const SPARE_PICTURES: usize = 2;
+
+/// Drops from `held`, whose last is the one used last, every picture that is not `named`,
+/// but for the `spare` used last of those. A remembered failure is not a picture: it holds
+/// nothing, and forgetting it would try the file again.
+fn trim_pictures<T>(held: &mut Vec<(String, Option<T>)>, named: &[&str], mut spare: usize) {
+    for at in (0..held.len()).rev() {
+        let (file, picture) = &held[at];
+        if picture.is_none() || named.contains(&file.as_str()) {
+            continue;
+        }
+        if spare > 0 {
+            spare -= 1;
+        } else {
+            held.remove(at);
+        }
+    }
+}
+
+/// A download's rows without their padding: a tight `width * 4` stride, since a
+/// downloader's rows are padded and `Pixels` indexes by `y * width + x`.
+fn repacked(bytes: &[u8], stride: usize, width: usize, height: usize) -> Option<Vec<u8>> {
+    let row = width.checked_mul(4)?;
+    let mut rgba = Vec::with_capacity(row.checked_mul(height)?);
+    for y in 0..height {
+        let from = y.checked_mul(stride)?;
+        rgba.extend_from_slice(bytes.get(from..from.checked_add(row)?)?);
+    }
+    Some(rgba)
+}
+
+/// The pixel at `(x, y)` of straight RGBA rows `stride` bytes apart.
+fn rgba_at(bytes: &[u8], stride: usize, x: i32, y: i32) -> Option<Rgba> {
+    let offset =
+        usize::try_from(y).ok()?.checked_mul(stride)? + usize::try_from(x).ok()?.checked_mul(4)?;
+    let pixel = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(Rgba::new(
+        f64::from(pixel[0]) / 255.0,
+        f64::from(pixel[1]) / 255.0,
+        f64::from(pixel[2]) / 255.0,
+        f64::from(pixel[3]) / 255.0,
+    ))
+}
+
 /// A scene colour as a GDK one.
 /// `ANN-29`'s tail on a label (`octosnap_scene::callout`): a wedge in the plate's colour
 /// when there is a plate, drawn before it so the plate hides the base, and otherwise a line
@@ -178,12 +228,69 @@ fn base_texel(
 }
 
 #[cfg(test)]
+mod picture_tests {
+    use super::trim_pictures;
+
+    /// The pictures held, least recently used first; a `false` is one that would not load.
+    fn held(of: &[(&str, bool)]) -> Vec<(String, Option<()>)> {
+        of.iter().map(|&(file, loaded)| (file.to_owned(), loaded.then_some(()))).collect()
+    }
+
+    fn files(held: &[(String, Option<()>)]) -> Vec<&str> {
+        held.iter().map(|(file, _)| file.as_str()).collect()
+    }
+
+    #[test]
+    fn what_the_document_names_stays_with_the_two_used_last() {
+        // Eight wallpapers tried in turn, the last of them the background now, and an
+        // inserted picture read before any of them.
+        let tried: Vec<(String, bool)> = std::iter::once("inserted".to_owned())
+            .chain((1..=8).map(|n| format!("wall{n}")))
+            .map(|file| (file, true))
+            .collect();
+        let tried: Vec<(&str, bool)> = tried.iter().map(|(f, ok)| (f.as_str(), *ok)).collect();
+        let mut kept = held(&tried);
+        trim_pictures(&mut kept, &["wall8", "inserted"], 2);
+        assert_eq!(files(&kept), ["inserted", "wall6", "wall7", "wall8"]);
+    }
+
+    #[test]
+    fn a_failure_is_remembered_and_takes_no_place_of_a_picture() {
+        let mut kept = held(&[("a", true), ("gone", false), ("b", true), ("c", true), ("d", true)]);
+        trim_pictures(&mut kept, &[], 2);
+        assert_eq!(files(&kept), ["gone", "c", "d"]);
+    }
+
+    #[test]
+    fn nothing_goes_while_there_is_room() {
+        let mut kept = held(&[("a", true), ("b", true), ("c", true)]);
+        trim_pictures(&mut kept, &["a"], 2);
+        assert_eq!(files(&kept), ["a", "b", "c"]);
+    }
+}
+
+#[cfg(test)]
 mod texel_tests {
-    use super::base_texel;
+    use super::{base_texel, repacked, rgba_at};
     use octosnap_scene::{Base, Orientation, Point};
 
     fn base(width: f64, height: f64, orientation: Orientation) -> Base {
         Base { orientation, ..Base::new("base.png", width, height, 1.0) }
+    }
+
+    /// The pipette reads the download until the picture has been repacked, and the
+    /// repacked rows from then on.
+    #[test]
+    fn the_repacked_picture_reads_as_the_download_did() {
+        // Three pixels a row in rows of sixteen bytes, so four of them are padding.
+        let download: Vec<u8> = (0..32).collect();
+        let tight = repacked(&download, 16, 3, 2).unwrap_or_default();
+        assert_eq!(tight.len(), 24);
+        for (x, y) in [(0, 0), (2, 0), (0, 1), (2, 1)] {
+            let read = rgba_at(&tight, 12, x, y);
+            assert!(read.is_some());
+            assert_eq!(read, rgba_at(&download, 16, x, y), "({x}, {y})");
+        }
     }
 
     #[test]
@@ -229,6 +336,122 @@ mod texel_tests {
             Some((1919, 1079))
         );
         assert_eq!(base_texel(Point::new(960.0, 0.0), &half, 2.0, (1920, 1080)), None);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod outline_tests {
+    use super::*;
+
+    const VIEW: Bounds = Bounds::new(100.0, 50.0, 240.0, 150.0);
+
+    /// The part of `drawn` whose pixels are wanted for `view` at `scale` once it is panned.
+    fn area(drawn: Bounds, view: Bounds, scale: f64) -> Bounds {
+        flat_area(drawn, drawn.intersection(view).unwrap(), view, scale, FLAT_SPARE)
+    }
+
+    #[test]
+    fn a_mark_in_the_view_has_all_its_pixels() {
+        let mark = Bounds::new(120.0, 60.0, 80.0, 40.0);
+        assert_eq!(area(mark, VIEW, 1.0), mark);
+    }
+
+    /// A frame round a 3840x2160 capture at 800 % on a 1920x1200 view: the whole would be
+    /// 30720x17280 pixels.
+    #[test]
+    fn a_mark_past_the_view_has_no_more_pixels_than_the_view_and_its_spare() {
+        let mark = Bounds::new(0.0, 0.0, 3840.0, 2160.0);
+        let area = area(mark, VIEW, 8.0);
+        let pixels = area.width * area.height * 64.0;
+        assert!(pixels <= (1920.0 * 1.5 + 2.0) * (1200.0 * 1.5 + 2.0), "{pixels}");
+        assert!(area.holds(VIEW));
+        // And none to spare while it is dragged or zoomed.
+        assert_eq!(flat_area(mark, VIEW, VIEW, 8.0, 0.0), VIEW);
+    }
+
+    /// One frame as large as the view, and thirty of them.
+    #[test]
+    fn a_large_selection_has_no_spare() {
+        let full = 1920 * 1200;
+        assert!((flat_spare(full, VIEW, 8.0) - FLAT_SPARE).abs() < f64::EPSILON);
+        assert!(flat_spare(30 * full, VIEW, 8.0).abs() < f64::EPSILON);
+    }
+
+    /// The counts alone say nothing: here there are more objects left than outlines.
+    #[test]
+    fn a_mark_that_is_deleted_or_hidden_leaves_no_outline_behind() {
+        let mark = |z| {
+            let bounds = Bounds::new(10.0, 10.0, 40.0, 30.0);
+            let geometry = Geometry::Ellipse { bounds };
+            Object::new(z, 0, octosnap_scene::Style::default(), geometry)
+        };
+        let mut scene = Scene::new(octosnap_scene::Base::new("base.png", 800.0, 600.0, 1.0));
+        let marks: Vec<Object> = (0..6).map(mark).collect();
+        for object in &marks {
+            scene.add(object.clone());
+        }
+        let mut halos: std::collections::HashMap<_, _> = marks[..3]
+            .iter()
+            .map(|object| (object.id, Halo { object: object.clone(), node: None, flat: None }))
+            .collect();
+        forget_halos(&mut halos, &scene);
+        assert_eq!(halos.len(), 3);
+        scene.remove(marks[0].id);
+        scene.get_mut(marks[1].id).unwrap().hidden = true;
+        forget_halos(&mut halos, &scene);
+        assert_eq!(halos.keys().copied().collect::<Vec<_>>(), [marks[2].id]);
+    }
+
+    #[test]
+    fn a_pan_within_the_spare_needs_no_new_pixels() {
+        let mark = Bounds::new(0.0, 0.0, 3840.0, 2160.0);
+        let had = area(mark, VIEW, 8.0);
+        let panned = |by: f64| Bounds::new(VIEW.x + by, VIEW.y, VIEW.width, VIEW.height);
+        assert!(had.holds(mark.intersection(panned(59.0)).unwrap()));
+        assert!(!had.holds(mark.intersection(panned(61.0)).unwrap()));
+    }
+
+    /// Laid between the screen's pixels, the picture of a stroke would be blurred by them.
+    #[test]
+    fn the_pixels_are_counted_from_the_views_corner() {
+        let view = Bounds::new(10.3, 20.7, 200.0, 100.0);
+        let area = area(Bounds::new(31.27, 44.91, 50.0, 30.0), view, 1.5);
+        for edge in [area.x - view.x, area.x + area.width - view.x, area.y - view.y] {
+            let pixel = edge * 1.5;
+            assert!((pixel - pixel.round()).abs() < 1e-9, "{pixel}");
+        }
+    }
+
+    #[test]
+    fn a_picture_with_twice_the_screens_pixels_has_no_more_than_the_view() {
+        assert!((flat_detail(Bounds::new(0.0, 0.0, 120.0, 75.0), VIEW) - 2.0).abs() < 1e-9);
+        assert!((flat_detail(Bounds::new(0.0, 0.0, 120.0, 76.0), VIEW) - 1.0).abs() < 1e-9);
+    }
+
+    /// The picture is where the drawing was, as large, and as strong: a mark of half an
+    /// alpha has an outline of half.
+    #[gtk::test]
+    #[ignore = "draws through GTK, which needs a display"]
+    fn the_pixels_are_the_drawings_own() {
+        let snapshot = gtk::Snapshot::new();
+        snapshot.append_color(
+            &gtk::gdk::RGBA::new(1.0, 0.0, 0.0, 0.5),
+            &graphene::Rect::new(12.0, 10.0, 4.0, 2.0),
+        );
+        let node = snapshot.to_node().unwrap();
+        let flat = Flat::of(&node, Bounds::new(10.0, 10.0, 8.0, 4.0), 1.0, 2.0).unwrap();
+        let bounds = flat.node.bounds();
+        assert_eq!((bounds.x(), bounds.y()), (10.0, 10.0));
+        assert_eq!((bounds.width(), bounds.height()), (8.0, 4.0));
+        let texture =
+            flat.node.downcast_ref::<gtk::gsk::TextureNode>().map(|node| node.texture()).unwrap();
+        assert_eq!((texture.width(), texture.height()), (16, 8));
+        let mut pixels = vec![0; 16 * 8 * 4];
+        texture.download(&mut pixels, 16 * 4);
+        let alpha = |x: usize, y: usize| pixels[(y * 16 + x) * 4 + 3];
+        assert_eq!((alpha(3, 0), alpha(4, 0), alpha(11, 3), alpha(12, 3)), (0, 128, 128, 0));
+        assert_eq!(alpha(4, 4), 0);
     }
 }
 
@@ -300,6 +523,154 @@ fn grown(
         snapshot.restore();
     }
     snapshot.pop();
+}
+
+/// The kinds whose outline is grown from a picture of their drawing (D224): those that are
+/// paths, which GSK draws with cairo on the main thread, once for every copy. A redaction
+/// and an inserted picture are textures already, and laying one of those fifty times costs
+/// next to nothing.
+const fn drawn_in_paths(geometry: &Geometry) -> bool {
+    matches!(
+        geometry,
+        Geometry::Line { .. }
+            | Geometry::Arrow { .. }
+            | Geometry::Rect { .. }
+            | Geometry::Ellipse { .. }
+            | Geometry::Path { .. }
+            | Geometry::Counter { .. }
+    )
+}
+
+/// What the outline of one object is grown from (D197).
+#[derive(Debug)]
+pub struct Halo {
+    /// The object as it was when this was made: a changed one is drawn again.
+    object: Object,
+    /// Its drawing without the shadow. `None` when it draws nothing.
+    node: Option<gtk::gsk::RenderNode>,
+    /// The same as pixels, while the outline shows.
+    flat: Option<Flat>,
+}
+
+/// A drawing's alpha as pixels, for the zoom it was made at (D224).
+#[derive(Debug, Clone)]
+struct Flat {
+    /// Device pixels to a unit of the picture.
+    scale: f64,
+    /// The part of the picture it covers.
+    covers: Bounds,
+    /// What its pixels take in memory.
+    bytes: usize,
+    node: gtk::gsk::RenderNode,
+}
+
+impl Flat {
+    /// Draws the part of `node` inside `covers`, for a screen of `scale` device pixels to a
+    /// unit, with `detail` pixels to each of the screen's along both axes.
+    ///
+    /// Alpha alone, a byte a pixel: [`grown`] gives every pixel its own colour anyway.
+    fn of(node: &gtk::gsk::RenderNode, covers: Bounds, scale: f64, detail: f64) -> Option<Self> {
+        let per_unit = scale * detail;
+        #[allow(clippy::cast_possible_truncation)]
+        let (width, height) = (
+            (covers.width * per_unit).round().max(1.0) as i32,
+            (covers.height * per_unit).round().max(1.0) as i32,
+        );
+        let surface =
+            gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, width, height).ok()?;
+        {
+            let cr = gtk::cairo::Context::new(&surface).ok()?;
+            cr.scale(per_unit, per_unit);
+            cr.translate(-covers.x, -covers.y);
+            node.draw(&cr);
+        }
+        let stride = usize::try_from(surface.stride()).ok()?;
+        let pixels = surface.take_data().ok()?;
+        let bytes = pixels.len();
+        let texture = gtk::gdk::MemoryTexture::new(
+            width,
+            height,
+            gtk::gdk::MemoryFormat::A8,
+            &glib::Bytes::from_owned(pixels),
+            stride,
+        );
+        let snapshot = gtk::Snapshot::new();
+        // As wide as its pixels are, whatever `covers` was rounded from.
+        #[allow(clippy::cast_possible_truncation)]
+        let rect = graphene::Rect::new(
+            covers.x as f32,
+            covers.y as f32,
+            (f64::from(width) / per_unit) as f32,
+            (f64::from(height) / per_unit) as f32,
+        );
+        snapshot.append_texture(&texture, &rect);
+        Some(Self { scale, covers, bytes, node: snapshot.to_node()? })
+    }
+}
+
+/// How far past the view a picture of a drawing reaches once the view is panned, as a
+/// fraction of the view on each side: the next quarter of a view needs no new one. Only
+/// then, since a mark being dragged and a zoom have a new one on every frame, and the spare
+/// is more than half of its pixels.
+const FLAT_SPARE: f64 = 0.25;
+
+/// How many views of pixels the outlines may hold together before a pan gives none of them
+/// a spare. One mark that fills the view holds one view, or two and a quarter with its
+/// spare, and nothing else limits a selection: with thirty frames one inside the other on a
+/// 3840x2160 screen the app was at 280 MB after a pan, and is at 200 without the spare. A
+/// few large marks stay under it, and so do many small ones, since what is out of the view
+/// holds nothing.
+const FLAT_VIEWS: f64 = 4.0;
+
+/// The spare for one more picture of a drawing after a pan, when the outlines hold `kept`
+/// bytes together and the canvas shows `view` of the picture at `scale`.
+fn flat_spare(kept: usize, view: Bounds, scale: f64) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let kept = kept as f64;
+    if kept < FLAT_VIEWS * view.width * view.height * scale * scale { FLAT_SPARE } else { 0.0 }
+}
+
+/// Lets go of what the outlines of objects no longer drawn were grown from: those that have
+/// left `scene`, and those hidden in it.
+///
+/// Asked of every one of them and at every edit, whatever the number of objects. A mark that
+/// is not drawn is not asked about its outline again, so nothing else would let go of its
+/// pixels, which are up to a view of them: ten large ellipses deleted from a document with
+/// other marks in it left 60 MB behind on a 3840x2160 screen until the editor closed.
+fn forget_halos(halos: &mut std::collections::HashMap<ObjectId, Halo>, scene: &Scene) {
+    halos.retain(|id, _| scene.get(*id).is_some_and(Object::shown));
+}
+
+/// The part of `drawn` to have pixels of, when `needed` of it must be there and `view` is
+/// what the canvas shows: `needed`, and `spare` views more on each side of the view.
+///
+/// Never the whole of a drawing larger than the view, whose pixels grow with the square of
+/// the zoom: a frame round a 4K capture at 800 % would be half a gigabyte. The edges are on
+/// whole device pixels counted from the view's corner, so that the pixels are laid where
+/// they were drawn and a stroke stays as sharp as GSK's own.
+fn flat_area(drawn: Bounds, needed: Bounds, view: Bounds, scale: f64, spare: f64) -> Bounds {
+    let wider = Bounds::new(
+        view.x - view.width * spare,
+        view.y - view.height * spare,
+        view.width * (1.0 + 2.0 * spare),
+        view.height * (1.0 + 2.0 * spare),
+    );
+    let area = drawn.intersection(wider).map_or(needed, |area| area.union(needed));
+    let left = view.x + ((area.x - view.x) * scale).floor() / scale;
+    let top = view.y + ((area.y - view.y) * scale).floor() / scale;
+    let right = view.x + ((area.x + area.width - view.x) * scale).ceil() / scale;
+    let bottom = view.y + ((area.y + area.height - view.y) * scale).ceil() / scale;
+    Bounds::new(left, top, right - left, bottom - top)
+}
+
+/// How many pixels a picture of `area` has to each of the screen's, along both axes.
+///
+/// Two while that is no more than the view has. The copies are laid at fractions of a pixel,
+/// where a picture with the screen's own pixels is smeared over two of them: the white line
+/// inside a rectangle's outline took half a pixel from the orange one. At twice as many the
+/// smear is a quarter of a pixel, and none at the halves an upright edge falls on.
+fn flat_detail(area: Bounds, view: Bounds) -> f64 {
+    if area.width * area.height * 4.0 <= view.width * view.height { 2.0 } else { 1.0 }
 }
 
 /// The kinds the outline follows the shape of. Text is shown by a dashed box instead,
@@ -435,13 +806,25 @@ mod imp {
         pub scene: RefCell<Option<Scene>>,
         /// The capture, uploaded **once** (`spec/05` §6) and reused every frame.
         pub base: RefCell<Option<gtk::gdk::Texture>>,
-        /// `spec/05` §4.13's Wallpapers, uploaded once each and kept by path.
+        /// `spec/05` §4.13's Wallpapers and §4.14's inserted images, uploaded once each and
+        /// found by path, the one used last at the end.
         ///
         /// The `Option` inside is the point: a file that will not decode is remembered as
         /// a failure, so a background pointing at a deleted image costs one failed load
-        /// rather than one per frame. Small -- the panel offers the user's own folder and
-        /// a session touches a handful -- and cleared with the editor.
-        pub wallpapers: RefCell<std::collections::HashMap<String, Option<gtk::gdk::Texture>>>,
+        /// rather than one per frame.
+        ///
+        /// A picture is here at its full size, 25 to 33 MB at 4K, and the panel's swatches
+        /// put one here for every wallpaper tried. So after an edit only the ones the
+        /// document names are kept, and the [`SPARE_PICTURES`] used last of the others
+        /// ([`trim_pictures`]).
+        pub wallpapers: RefCell<Vec<(String, Option<gtk::gdk::Texture>)>>,
+        /// The inserted images among those, by the same path. They stay for as long as the
+        /// editor is open: an undo can bring one back that the document no longer names,
+        /// when the file it came from is gone.
+        pub inserted: RefCell<HashSet<String>>,
+        /// Pictures being read for the document about to be shown (`decode.rs`), each
+        /// taken by whoever first needs it.
+        pub decoding: RefCell<Vec<Decoding>>,
         pub zoom: Cell<f64>,
         /// Canvas-space coordinate drawn at the widget's top-left.
         pub origin: Cell<(f64, f64)>,
@@ -555,6 +938,11 @@ mod imp {
         /// export walk the same tree as the preview.
         pub cache:
             RefCell<std::collections::HashMap<ObjectId, (Object, Option<gtk::gsk::RenderNode>)>>,
+        /// The drawing the selection's outline is grown from (D197), for each object it
+        /// has been round: the object without its shadow. Kept as `cache` is, keyed by
+        /// the object and for the same kinds, so a large selection is not built again on
+        /// every frame.
+        pub halos: RefCell<std::collections::HashMap<ObjectId, super::Halo>>,
         /// Cache hits and misses over the frames since the last reset.
         ///
         /// Reported beside the timing, because the timing alone cannot say *why*. A p95
@@ -946,6 +1334,11 @@ mod imp {
         /// a threshold: copies keep the drawing's own edges, so the band is as sharp as
         /// the stroke it follows. The drawing is the object's without its shadow, which
         /// grown would be a coloured cloud.
+        ///
+        /// The copies are of a picture of the drawing and not of the drawing (D224). GSK
+        /// has no shader for a path: it draws each one with cairo, on the main thread, and
+        /// again for each of the fifty copies, so a selected pencil stroke was dragged at
+        /// five frames a second.
         fn draw_halo(&self, snapshot: &gtk::Snapshot, object: &Object, scene: &Scene) {
             if !self.on_screen.get() || !haloed(&object.geometry) {
                 return;
@@ -956,25 +1349,118 @@ mod imp {
             } else if self.hovered.get() == Some(object.id) {
                 HALO_HOVERED
             } else {
+                self.drop_flat(object.id);
                 return;
             };
-            let mut bare = object.clone();
-            bare.style.shadow = false;
-            let built = gtk::Snapshot::new();
-            self.build_object(&built, &bare, scene);
-            let Some(node) = built.to_node() else { return };
             // Screen pixels into the units this runs in, which are the picture's: inside
             // the zoom and the background's placement both.
             let per_unit = self.zoom.get() * scene.placement().scale;
             if per_unit <= 0.0 {
                 return;
             }
+            let reach = (HALO_KEYLINE + HALO) / per_unit;
+            let node = if drawn_in_paths(&object.geometry) {
+                self.flat_node(object, scene, reach)
+            } else {
+                self.bare_node(object, scene)
+            };
+            let Some(node) = node else { return };
             let white = gtk::gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
             // One group, so the band and the keyline over it fade as one.
             snapshot.push_opacity(strength.clamp(0.0, 1.0));
-            grown(snapshot, &node, (HALO_KEYLINE + HALO) / per_unit, &selection_colour());
+            grown(snapshot, &node, reach, &selection_colour());
             grown(snapshot, &node, HALO_KEYLINE / per_unit, &white);
             snapshot.pop();
+        }
+
+        /// `object` drawn without its shadow, from `halos` while the object is as it was.
+        fn bare_node(&self, object: &Object, scene: &Scene) -> Option<gtk::gsk::RenderNode> {
+            if let Some(halo) = self.halos.borrow().get(&object.id)
+                && halo.object == *object
+            {
+                return halo.node.clone();
+            }
+            let mut bare = object.clone();
+            bare.style.shadow = false;
+            let built = gtk::Snapshot::new();
+            self.build_object(&built, &bare, scene);
+            let node = built.to_node();
+            // Not a redaction, whose raster changes under an object that does not.
+            if cacheable(&object.geometry) {
+                let halo = Halo { object: object.clone(), node: node.clone(), flat: None };
+                self.halos.borrow_mut().insert(object.id, halo);
+            }
+            node
+        }
+
+        /// [`Self::bare_node`] as pixels, as far as the outline of `reach` round it can be
+        /// seen, or `None` when none of it can.
+        ///
+        /// Kept while the object, the zoom and the scale of the screen are what they were,
+        /// so a hover, a fade and a scroll of the options draw nothing.
+        fn flat_node(
+            &self,
+            object: &Object,
+            scene: &Scene,
+            reach: f64,
+        ) -> Option<gtk::gsk::RenderNode> {
+            let node = self.bare_node(object, scene)?;
+            let bounds = node.bounds();
+            let drawn = Bounds::new(
+                f64::from(bounds.x()),
+                f64::from(bounds.y()),
+                f64::from(bounds.width()),
+                f64::from(bounds.height()),
+            );
+            // What the canvas shows, in the picture's own units.
+            let widget = self.obj();
+            let place = scene.placement();
+            let per_unit = self.zoom.get() * place.scale;
+            let (ox, oy) = self.origin.get();
+            let corner = place.invert(Point::new(ox, oy));
+            let view = Bounds::new(
+                corner.x,
+                corner.y,
+                f64::from(widget.width()) / per_unit,
+                f64::from(widget.height()) / per_unit,
+            );
+            let Some(needed) = drawn.intersection(view.inflated(reach)) else {
+                self.drop_flat(object.id);
+                return None;
+            };
+            let scale = per_unit
+                * widget
+                    .native()
+                    .map_or(1.0, |native| native.surface().map_or(1.0, |surface| surface.scale()));
+            let mut halos = self.halos.borrow_mut();
+            let mut spare = 0.0;
+            if let Some(flat) = &halos.get(&object.id)?.flat
+                && (flat.scale - scale).abs() < f64::EPSILON
+            {
+                // Half a pixel's grace, since an edge put on a whole pixel is no longer the
+                // number it was.
+                if flat.covers.inflated(0.5 / scale).holds(needed) {
+                    return Some(flat.node.clone());
+                }
+                // The same mark at the same zoom, so it is the view that moved.
+                let kept = halos.values().filter_map(|halo| halo.flat.as_ref());
+                spare = flat_spare(kept.map(|flat| flat.bytes).sum(), view, scale);
+            }
+            let halo = halos.get_mut(&object.id)?;
+            let started = std::time::Instant::now();
+            let area = flat_area(drawn, needed, view, scale, spare);
+            halo.flat = Flat::of(&node, area, scale, flat_detail(area, view));
+            tracing::trace!(us = started.elapsed().as_micros(), "outline drawn");
+            // The drawing itself should there be no picture of it, which is slow and right.
+            Some(halo.flat.as_ref().map_or(node, |flat| flat.node.clone()))
+        }
+
+        /// Lets go of the pixels of an outline that does not show. They are as large as the
+        /// view for a mark that fills it, and drawn again in a few milliseconds.
+        fn drop_flat(&self, id: ObjectId) {
+            if let Some(halo) = self.halos.borrow_mut().get_mut(&id) {
+                halo.flat = None;
+            }
         }
 
         /// The drawing itself: the shape, then its glyphs.
@@ -1008,7 +1494,12 @@ mod imp {
                     _ => None,
                 },
                 // §4.14's inserted image, through the same cache and for the same reason.
-                Geometry::Image { file, .. } => self.wallpaper(file),
+                Geometry::Image { file, .. } => {
+                    if !self.inserted.borrow().contains(file) {
+                        self.inserted.borrow_mut().insert(file.clone());
+                    }
+                    self.wallpaper(file)
+                }
                 _ => None,
             };
             nodes::append_object(
@@ -1022,18 +1513,51 @@ mod imp {
             self.draw_glyphs(snapshot, object);
         }
 
-        /// §4.13's wallpaper for a path, decoded once.
+        /// §4.13's wallpaper for a path, decoded once for as long as it is kept.
         pub fn wallpaper(&self, file: &str) -> Option<gtk::gdk::Texture> {
-            if let Some(known) = self.wallpapers.borrow().get(file) {
-                return known.clone();
+            {
+                let mut held = self.wallpapers.borrow_mut();
+                if let Some(at) = held.iter().position(|(kept, _)| kept == file) {
+                    if at + 1 != held.len() {
+                        held[at..].rotate_left(1);
+                    }
+                    return held.last().and_then(|(_, picture)| picture.clone());
+                }
             }
-            let loaded = gtk::gdk::Texture::from_filename(file)
+            let loaded = self
+                .obj()
+                .picture(file)
+                .inspect(|texture| {
+                    let (width, height) = (texture.width(), texture.height());
+                    tracing::debug!(file, width, height, "picture read");
+                })
                 .map_err(|why| {
                     tracing::warn!(file, "the background image would not load: {why}");
                 })
                 .ok();
-            self.wallpapers.borrow_mut().insert(file.to_owned(), loaded.clone());
+            self.wallpapers.borrow_mut().push((file.to_owned(), loaded.clone()));
             loaded
+        }
+
+        /// Lets go of the pictures the document no longer names, but for the inserted ones
+        /// and the last few used.
+        pub fn forget_pictures(&self, scene: &Scene) {
+            let mut held = self.wallpapers.borrow_mut();
+            if held.len() <= SPARE_PICTURES {
+                return;
+            }
+            let inserted = self.inserted.borrow();
+            let named: Vec<&str> = scene
+                .objects()
+                .iter()
+                .filter_map(|object| picture_of(&object.geometry))
+                .chain(inserted.iter().map(String::as_str))
+                .collect();
+            let before = held.len();
+            trim_pictures(&mut held, &named, SPARE_PICTURES);
+            if held.len() < before {
+                tracing::debug!(dropped = before - held.len(), kept = held.len(), "pictures");
+            }
         }
 
         /// Forgets the nodes of objects that are no longer in the scene.
@@ -1043,10 +1567,10 @@ mod imp {
         /// opening/closing 20 editors", and a 320-point path's node is not small.
         pub fn evict(&self, scene: &Scene) {
             let mut cache = self.cache.borrow_mut();
-            if cache.len() <= scene.len() {
-                return;
+            if cache.len() > scene.len() {
+                cache.retain(|id, _| scene.get(*id).is_some());
             }
-            cache.retain(|id, _| scene.get(*id).is_some());
+            super::forget_halos(&mut self.halos.borrow_mut(), scene);
         }
 
         /// The glyphs for one object, called from inside `append_scene`'s walk.
@@ -1765,13 +2289,33 @@ impl Canvas {
         glib::Object::builder().build()
     }
 
+    /// Pictures already being read for the document [`Self::set_scene`] is about to be
+    /// given.
+    pub fn expect(&self, pictures: Vec<Decoding>) {
+        *self.imp().decoding.borrow_mut() = pictures;
+    }
+
+    /// A picture's texture: the one being read for it if there is one, and read here if
+    /// not.
+    fn picture(&self, file: &str) -> Result<gtk::gdk::Texture, glib::Error> {
+        let expected = {
+            let mut decoding = self.imp().decoding.borrow_mut();
+            decoding.iter().position(|d| d.file() == file).map(|at| decoding.swap_remove(at))
+        };
+        match expected {
+            Some(decoding) => decoding.wait(),
+            None => gtk::gdk::Texture::from_filename(file),
+        }
+    }
+
     /// Opens a document, uploading its capture once.
     ///
     /// A failed texture load is not fatal: the objects still draw and the canvas still
     /// works, which is a far better answer for a spool file that has been deleted under
     /// the editor than refusing to open at all.
     pub fn set_scene(&self, scene: Scene) {
-        let texture = gtk::gdk::Texture::from_filename(&scene.base.file)
+        let texture = self
+            .picture(&scene.base.file)
             .inspect_err(|e| tracing::warn!(file = %scene.base.file, "no base texture: {e}"))
             .ok();
         let imp = self.imp();
@@ -1780,6 +2324,7 @@ impl Canvas {
         *imp.base_rgba.borrow_mut() = None;
         imp.bases.borrow_mut().clear();
         imp.cache.borrow_mut().clear();
+        imp.halos.borrow_mut().clear();
         imp.rasters.clear();
         imp.rasters.refresh_keys(&scene);
         imp.border.set(None);
@@ -1816,12 +2361,22 @@ impl Canvas {
         // `spec/05` §4.1's Delete all arrive here.
         if let Some(scene) = self.imp().scene.borrow().as_ref() {
             self.imp().evict(scene);
+            self.imp().forget_pictures(scene);
         }
         if resized {
             self.queue_resize();
         } else {
             self.queue_draw();
         }
+    }
+
+    /// The texture of a picture about to go into the document, which its caller has read
+    /// already, so that the frame that draws it does not read the file again. `file` is the
+    /// string the object will name.
+    pub fn adopt_picture(&self, file: &str, texture: &gtk::gdk::Texture) {
+        let mut held = self.imp().wallpapers.borrow_mut();
+        held.retain(|(kept, _)| kept != file);
+        held.push((file.to_owned(), Some(texture.clone())));
     }
 
     /// The texture for a base image a cut has just written, so the swap that follows
@@ -1869,6 +2424,7 @@ impl Canvas {
         // The detected fill was the old picture's border, and a Cut Out's picture has its own.
         imp.border.set(None);
         imp.cache.borrow_mut().clear();
+        imp.halos.borrow_mut().clear();
     }
 
     /// `ANN-31`'s band, or `None` to take it away.
@@ -2392,6 +2948,11 @@ impl Canvas {
             return None;
         }
 
+        // The whole picture repacked, once `base_pixels` has made it: the download it was
+        // made from is gone by then.
+        if let Some(kept) = imp.base_rgba.borrow().as_ref() {
+            return rgba_at(&kept.rgba, kept.width * 4, x, y);
+        }
         if imp.base_pixels.borrow().is_none() {
             let mut downloader = gtk::gdk::TextureDownloader::new(&texture);
             downloader.set_format(gtk::gdk::MemoryFormat::R8g8b8a8);
@@ -2399,15 +2960,7 @@ impl Canvas {
         }
         let borrowed = imp.base_pixels.borrow();
         let (bytes, stride) = borrowed.as_ref()?;
-        let offset = usize::try_from(y).ok()?.checked_mul(*stride)?
-            + usize::try_from(x).ok()?.checked_mul(4)?;
-        let pixel = bytes.get(offset..offset + 4)?;
-        Some(Rgba::new(
-            f64::from(pixel[0]) / 255.0,
-            f64::from(pixel[1]) / 255.0,
-            f64::from(pixel[2]) / 255.0,
-            f64::from(pixel[3]) / 255.0,
-        ))
+        rgba_at(bytes, *stride, x, y)
     }
 
     /// The capture's own texture, for `spec/05` §4.13's three blurred swatches.
@@ -2437,15 +2990,11 @@ impl Canvas {
         let (bytes, stride) = borrowed.as_ref()?;
         let width = usize::try_from(texture.width()).ok()?;
         let height = usize::try_from(texture.height()).ok()?;
-        // Repacked to a tight `width * 4` stride: a downloader's rows are padded, and
-        // `Pixels` indexes by `y * width + x`.
-        let mut rgba = Vec::with_capacity(width * height * 4);
-        for y in 0..height {
-            let from = y.checked_mul(*stride)?;
-            rgba.extend_from_slice(bytes.get(from..from + width * 4)?);
-        }
+        let rgba = repacked(bytes, *stride, width, height)?;
         let pixels = Rc::new(octosnap_scene::redact::Pixels { width, height, rgba });
         drop(borrowed);
+        // One copy of the picture is kept, not two: at 5K each is 56 MB.
+        *imp.base_pixels.borrow_mut() = None;
         *imp.base_rgba.borrow_mut() = Some(Rc::clone(&pixels));
         Some(pixels)
     }

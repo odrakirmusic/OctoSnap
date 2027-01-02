@@ -42,6 +42,11 @@ describe('the shell interface', () => {
         expect(read('../../crates/app/src/pets.rs')).toContain('Some("PetPacksChanged")');
     });
 
+    it('says when the monitors change (D226)', () => {
+        expect(read('./dbus.ts')).toContain('<signal name="MonitorsChanged"/>');
+        expect(read('../../crates/app/src/monitor.rs')).toContain('Some("MonitorsChanged")');
+    });
+
     it('has the update item D170 added', () => {
         expect(declared.has('SetUpdateOffered')).toBe(true);
         expect(called.has('SetUpdateOffered')).toBe(true);

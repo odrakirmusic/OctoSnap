@@ -7,27 +7,24 @@
 //! > text (editable, Copy, Search).
 //!
 //! `crates/ocr` decides what a capture *says*; this decides what happens next, and does
-//! it. The engine is held for the process rather than per read, because opening the
-//! detection model costs a fifth of a second and a person who reads one region reads
-//! another.
+//! it. The engine is held between reads rather than opened for each, because a person who
+//! reads one region reads another, and let go once nobody has for half a minute
+//! ([`KEPT_FOR_S`], D212).
 
 pub mod download;
 pub mod pill;
 pub mod prefs;
 pub mod reading;
-pub mod runtime;
 pub mod window;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use octosnap_ocr::{
-    Breaks, Engine, Gray, OcrError, Read, Reader, Script, packs,
-    rapid::{RUNTIME, Rapid},
-};
+use octosnap_ocr::{Breaks, Engine, Gray, Pace, Read, Reader, Script, Word, packs, rapid::Rapid};
 use octosnap_stitch::Frame;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// The one engine, or nothing yet.
 fn slot() -> &'static Mutex<Option<Arc<dyn Engine>>> {
@@ -35,32 +32,20 @@ fn slot() -> &'static Mutex<Option<Arc<dyn Engine>>> {
     ENGINE.get_or_init(|| Mutex::new(None))
 }
 
-/// The engine, opened on first use and kept for the process.
+/// The engine, opened on first use and kept for [`KEPT_FOR_S`] after the last read.
 ///
-/// **Only ever called from a worker thread.** Opening it is loading ONNX Runtime and a
-/// 4.8 MB detection model, measured at 105–220 ms, and that is a tenth to a fifth of a
-/// second of frozen shell wherever it happens on the main loop (D97). [`ready`] and
-/// [`packs`] used to reach it and no longer do; [`read`] and [`words`] are the callers
-/// left, each from inside its `spawn_blocking`.
+/// **Only ever called from a worker thread.** Opening it is loading a 4.8 MB detection
+/// model, which is 15 ms or so and the recogniser 20 more when it is first asked for. That
+/// was a tenth to a fifth of a second until D212, on the main loop until D97, and a few
+/// frames of it are still not the main loop's to spend. [`read`], [`words`] and
+/// [`get_ready`] are the callers, each from inside its `spawn_blocking`.
 ///
-/// Behind a lock rather than a `OnceLock`, and that is [`reopen`]'s doing. The first pack
-/// a user installs brings the first detection model on the machine with it, so a process
-/// that had already tried to open an engine would otherwise go on believing there was
-/// none until it was restarted.
+/// Behind a lock rather than a `OnceLock`, because it is let go when idle, and because the
+/// first pack a user installs brings the first detection model on the machine with it
+/// ([`reopen`]).
 ///
-/// A failure is **not** kept. The two reasons to fail -- no ONNX Runtime, no detection
-/// model -- are both things a user fixes from outside this process, and a cached refusal
-/// would outlive the fix. Retrying costs a failed `dlopen`, which is a few microseconds.
-/// Until D172 `crates/ocr` kept the runtime's failure for the process all the same, so an
-/// install the refusal had asked for did not count until the next login. It still keeps
-/// one kind, a library that was found and would not load, because `ort` cannot be asked
-/// twice (`rapid::runtime`), and that refusal says so.
-///
-/// `spec/07` §2.1's read has two ways to be impossible and they want different words. D85
-/// gave the missing pack an **Open Settings** button, now Settings itself (D171), because
-/// there is something there to press. A runtime that will not load has nothing in the app
-/// to press (D97), so its refusal says where to get one: the package, or the Flatpak
-/// (D172, [`runtime`]).
+/// A failure is **not** kept: it is a model that is missing or damaged, which a download
+/// fixes, and a cached refusal would outlive the fix.
 ///
 /// # Errors
 /// The message to show the user, already phrased for them.
@@ -77,14 +62,7 @@ fn engine() -> Result<Arc<dyn Engine>, String> {
     let at = std::time::Instant::now();
     let rapid = Rapid::open(&home).map_err(|why| {
         warn!(home = %home.display(), "no text-recognition engine: {why}");
-        match why {
-            OcrError::NoRuntime => runtime::refusal().body.clone(),
-            OcrError::Engine(what, detail) if what == RUNTIME => runtime::would_not_load(&detail),
-            // A detection model that would not load, which its SHA-256 at download makes
-            // rare (D86). Not the runtime's words: they would send the user to install a
-            // library that is there.
-            other => format!("{other}"),
-        }
+        format!("{why}")
     })?;
     let ms = at.elapsed().as_millis();
     info!(home = %home.display(), ms, "opened the text-recognition engine");
@@ -92,15 +70,94 @@ fn engine() -> Result<Arc<dyn Engine>, String> {
     Ok(Arc::clone(held.insert(engine)))
 }
 
+/// Which packs there are, as a number that is another one after every change to them.
+static PACKS_VERSION: AtomicU64 = AtomicU64::new(0);
+
+/// [`PACKS_VERSION`], to keep with words that were read: with another pack, the same
+/// picture can say something else.
+pub fn packs_version() -> u64 {
+    PACKS_VERSION.load(Ordering::Relaxed)
+}
+
 /// Throws the engine away, so the next read opens a fresh one.
 ///
-/// Called after a pack is installed or removed. Cheap, and not on the main loop: opening
-/// the detection session costs about a fifth of a second and happens on the next read,
-/// which is already on a worker thread.
+/// Called after a pack is installed or removed. Opening the detection model happens on the
+/// next read, which is already on a worker thread.
 pub fn reopen() {
+    PACKS_VERSION.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut held) = slot().lock() {
         *held = None;
         info!("the text-recognition engine will be opened again on the next read");
+    }
+    crate::history::reader::packs_changed();
+}
+
+/// How long the engine is kept after a read, in seconds.
+///
+/// Long enough for the next region of the same page, and for the history's reader, which
+/// takes a capture every five. After it, what the engine holds is better given back: some
+/// twenty megabytes of models and buffers and nine threads, in a service that runs until the
+/// session ends and may not read again today. Opening it again takes 40 ms, and most reads
+/// do not wait for it: see [`get_ready`] (D212).
+const KEPT_FOR_S: u32 = 30;
+
+thread_local! {
+    /// How many reads are under way, and the timer that lets the engine go, which only runs
+    /// while there are none.
+    static UNDER_WAY: Cell<usize> = const { Cell::new(0) };
+    static LETTING_GO: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
+}
+
+/// One read under way, for as long as it is held: the engine stays. When the last one is
+/// dropped, a single timer starts, and if no other read begins before it ends the engine is
+/// let go. There is no timer while a read runs, nor once the engine is gone.
+struct UnderWay;
+
+impl UnderWay {
+    fn begin() -> Self {
+        UNDER_WAY.set(UNDER_WAY.get() + 1);
+        if let Some(timer) = LETTING_GO.take() {
+            timer.remove();
+        }
+        Self
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        let left = UNDER_WAY.get().saturating_sub(1);
+        UNDER_WAY.set(left);
+        if left > 0 || !crate::give_back::has_an_app() {
+            return;
+        }
+        let timer = glib::timeout_add_seconds_local_once(KEPT_FOR_S, || {
+            LETTING_GO.take();
+            // On a worker: the lock can be held by an engine being opened.
+            drop(gio::spawn_blocking(let_go));
+            // What the engine held is free with it.
+            crate::give_back::later();
+        });
+        if let Some(before) = LETTING_GO.replace(Some(timer)) {
+            before.remove();
+        }
+        // What the read itself took is free now, the history reader's among them.
+        crate::give_back::later();
+    }
+}
+
+/// Whether anything is being read.
+pub fn is_reading() -> bool {
+    UNDER_WAY.get() > 0
+}
+
+/// Lets the engine go, with its models and its threads. A read still using it, one whose
+/// asker has gone, holds its own handle and finishes.
+fn let_go() {
+    let held = slot().lock().ok().and_then(|mut held| held.take());
+    if held.is_some() {
+        drop(held);
+        // Read by `textpack-test.sh`.
+        info!("the text-recognition engine was let go, after {KEPT_FOR_S} s without a read");
     }
 }
 
@@ -113,10 +170,8 @@ pub fn home() -> PathBuf {
 /// Whether anything can be read at all, which is what the settings page and the
 /// post-capture path both need to know before they promise the user anything.
 ///
-/// Asked of the disk, not of the engine (D97). It used to open ONNX Runtime and the
-/// detection model to find out, which is a tenth of a second of frozen main loop to answer
-/// a question about files -- and it answered it wrong on a machine that had the packs and
-/// not the runtime, sending the user to Settings to download what was already there.
+/// Asked of the disk, not of the engine (D97). It used to open the engine to find out,
+/// which was a tenth of a second of frozen main loop to answer a question about files.
 ///
 /// The detection model counts, because every pack needs it and only one is ever
 /// downloaded: a home with `latin/` and no `detect/` is an interrupted download, and D85's
@@ -151,7 +206,8 @@ pub fn suggested<S: AsRef<str>>(configured: Option<Script>, languages: &[S]) -> 
         })
         .find(|code| !code.is_empty() && *code != "C" && *code != "POSIX");
     match language {
-        Some("zh" | "ja" | "ko") => Script::Cjk,
+        Some("zh" | "ja") => Script::Cjk,
+        Some("ko") => Script::Korean,
         Some("ru" | "uk" | "be" | "bg" | "sr" | "mk" | "kk" | "ky" | "mn" | "tg" | "tt") => {
             Script::Cyrillic
         }
@@ -204,24 +260,40 @@ pub fn packs() -> Vec<octosnap_ocr::Pack> {
         .collect()
 }
 
+/// A text capture is being selected: the models it will be read with are opened now, while
+/// nothing waits for them (D212). A selection that comes to nothing leaves them to the timer
+/// that every read does.
+pub fn get_ready() {
+    if !ready() {
+        return;
+    }
+    // Read by `textpack-test.sh`.
+    debug!("a text capture is being selected; the engine is got ready");
+    let under_way = UnderWay::begin();
+    let script = crate::settings::ocr_config().script;
+    glib::spawn_future_local(async move {
+        let _under_way = under_way;
+        // An engine that will not open has said so in the log, and the read says it to the user.
+        drop(gio::spawn_blocking(move || engine().map(|engine| engine.get_ready(script))).await);
+    });
+}
+
 /// Reads a capture, on a worker thread.
 ///
 /// **Opening the engine, the decode and both models** run off the main loop: `spec/10` §7
 /// allows a second and a half for a region, and a second and a half of a frozen shell is
-/// not a trade anyone would make. The engine open was the exception until D97 -- a tenth
-/// of a second of it, on the first read of every process, in the wrong place.
+/// not a trade anyone would make.
 ///
 /// # Errors
 /// The message to show the user, already phrased for them.
 pub async fn read(path: &Path, script: Option<Script>) -> Result<Read, String> {
     let path = path.to_path_buf();
+    let _under_way = UnderWay::begin();
     let joined = gio::spawn_blocking(move || {
-        // The file before the engine: a capture that cannot be read fails at once, not
-        // after the fifth of a second the engine takes to open on a first read.
-        let frame = Frame::read(&path).map_err(|why| format!("{why}"))?;
+        // The file before the engine: a capture that cannot be read fails at once, and
+        // opens nothing.
+        let image = gray_of(&path)?;
         let engine = engine()?;
-        let image = Gray::from_rgba(frame.width(), frame.height(), frame.pixels())
-            .map_err(|why| format!("{why}"))?;
         Reader::new(engine).scan(&image, script).map_err(|why| format!("{why}"))
     })
     .await;
@@ -229,6 +301,23 @@ pub async fn read(path: &Path, script: Option<Script>) -> Result<Read, String> {
         Ok(read) => read,
         Err(_) => Err("the reader stopped unexpectedly".to_owned()),
     }
+}
+
+/// The picture in a file, as the models take it. Its four bytes a pixel, 9 MB of a full
+/// screen, are let go here rather than held for as long as the models take.
+///
+/// A capture is a PNG. A file that somebody names may be a JPEG or a WebP, which GTK reads.
+fn gray_of(path: &Path) -> Result<Gray, String> {
+    let gray = match Frame::read(path) {
+        Ok(frame) => Gray::from_rgba(frame.width(), frame.height(), frame.pixels()),
+        Err(why) => {
+            let (width, height, rgba) =
+                crate::history::reader::rgba_of(path).map_err(|_| why.to_string())?;
+            let size = |n: usize| u32::try_from(n).map_err(|e| e.to_string());
+            Gray::from_rgba(size(width)?, size(height)?, &rgba)
+        }
+    };
+    gray.map_err(|why| why.to_string())
 }
 
 /// The words in a picture already in memory, each with its box, on a worker thread.
@@ -244,14 +333,38 @@ pub async fn words(
     height: usize,
     rgba: Vec<u8>,
     script: Option<Script>,
-) -> Result<Vec<octosnap_ocr::Word>, String> {
+) -> Result<Vec<Word>, String> {
+    words_at(width, height, rgba, script, Pace::Waited).await
+}
+
+/// [`words`] for the history's reader, which nobody is waiting for: on one thread.
+///
+/// # Errors
+/// As [`words`].
+pub async fn words_in_background(
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+    script: Option<Script>,
+) -> Result<Vec<Word>, String> {
+    words_at(width, height, rgba, script, Pace::Background).await
+}
+
+async fn words_at(
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+    script: Option<Script>,
+    pace: Pace,
+) -> Result<Vec<Word>, String> {
+    let _under_way = UnderWay::begin();
     let joined = gio::spawn_blocking(move || {
         let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
             return Err("the picture is too large to read".to_owned());
         };
         let image = Gray::from_rgba(width, height, &rgba).map_err(|why| format!("{why}"))?;
         drop(rgba);
-        engine()?.read(&image, script).map_err(|why| format!("{why}"))
+        engine()?.read(&image, script, pace).map_err(|why| format!("{why}"))
     })
     .await;
     match joined {
@@ -269,8 +382,8 @@ pub const fn breaks(keep: bool) -> Breaks {
 /// What `spec/08` §1's "Language [Automatically Detect Language]" row offers.
 ///
 /// A script or the absence of one, rather than `Option<Script>` with a name hung off it,
-/// because the settings row is a list of six things the user picks from and the sixth is
-/// as real a choice as the other five.
+/// because the settings row is a list of things the user picks from and this one is as real
+/// a choice as the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     Auto,
@@ -279,11 +392,12 @@ pub enum Language {
 
 impl Language {
     /// Auto first, then the scripts in `Script::ALL`'s order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Auto,
         Self::Only(Script::Latin),
         Self::Only(Script::Cyrillic),
         Self::Only(Script::Cjk),
+        Self::Only(Script::Korean),
         Self::Only(Script::Arabic),
         Self::Only(Script::Devanagari),
     ];
@@ -369,6 +483,28 @@ mod tests {
         std::fs::write(directory.join(octosnap_ocr::packs::METADATA), b"alphabet").expect("yml");
     }
 
+    /// `octosnap text` takes a file, and not every file is a PNG.
+    #[test]
+    fn a_picture_that_is_not_a_png_is_read_too() {
+        use gtk::gdk;
+        use gtk::prelude::*;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let pixels: Vec<u8> = (0..6u8).flat_map(|i| [i * 40, i * 40, i * 40, 255]).collect();
+        let bytes = gtk::glib::Bytes::from_owned(pixels.clone());
+        let texture = gdk::MemoryTexture::new(3, 2, gdk::MemoryFormat::R8g8b8a8, &bytes, 12);
+        let (png, tiff) = (directory.path().join("a.png"), directory.path().join("a.tiff"));
+        texture.save_to_png(&png).expect("a PNG");
+        texture.save_to_tiff(&tiff).expect("a TIFF");
+        let wanted = Gray::from_rgba(3, 2, &pixels).expect("gray");
+        for file in [&png, &tiff] {
+            let gray = gray_of(file).expect("read");
+            assert_eq!((gray.width(), gray.height()), (3, 2));
+            assert_eq!(gray.pixels(), wanted.pixels(), "{}", file.display());
+        }
+        std::fs::write(&png, b"no picture").expect("written");
+        assert!(gray_of(&png).is_err());
+    }
+
     /// D171: the pack Settings points at.
     #[test]
     fn the_suggested_pack_is_the_chosen_script_then_the_users_language() {
@@ -377,6 +513,7 @@ mod tests {
         assert_eq!(suggested(None, &["C"]), Script::Latin);
         assert_eq!(suggested(None, &["de_CH.UTF-8", "de_CH", "de", "C"]), Script::Latin);
         assert_eq!(suggested(None, &["ja_JP.UTF-8", "ja", "C"]), Script::Cjk);
+        assert_eq!(suggested(None, &["ko_KR.UTF-8"]), Script::Korean);
         assert_eq!(suggested(None, &["uk_UA.UTF-8"]), Script::Cyrillic);
         assert_eq!(suggested(None, &["fa_IR"]), Script::Arabic);
         assert_eq!(suggested(None, &["hi_IN.UTF-8"]), Script::Devanagari);
@@ -386,6 +523,20 @@ mod tests {
             Script::Arabic,
             "a script chosen in Settings wins over the locale"
         );
+    }
+
+    /// Settings' list is written out, so that its order is a choice. A script left out of it
+    /// could be installed and never picked.
+    #[test]
+    fn every_script_with_a_pack_can_be_chosen_in_settings() {
+        let listed: Vec<Script> = Language::ALL
+            .into_iter()
+            .filter_map(|language| match language {
+                Language::Auto => None,
+                Language::Only(script) => Some(script),
+            })
+            .collect();
+        assert_eq!(listed, Script::ALL);
     }
 
     #[test]

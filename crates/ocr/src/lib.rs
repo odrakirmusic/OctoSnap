@@ -14,12 +14,15 @@
 //! - [`Gray`] is the greyscale an engine is given, and the measurements taken off it.
 //! - [`Engine`] is the inference, and [`Reader`] is pixels in, paragraphs out.
 //! - [`shape`] groups boxes into [`Line`]s and lines into [`Paragraph`]s.
+//! - `direction` says which way the lines of a page run and which of a row's boxes is read
+//!   first, and `rtl` puts a line of Arabic, which an engine says backwards, into that order.
 //! - [`Shaped::text`] is the two shortcuts of `spec/07` §2.1, keep or join.
 //! - [`links`] finds the URLs and e-mail addresses in the text that comes out.
 //! - [`qr`] reads the QR codes that `spec/07` §2.1 says are copied *instead* of text.
 //! - [`sensitive`] finds what is not for sharing, and where it is (`ANN-26`).
 //! - [`live`] is the text as words to select, copy and follow (`ANN-27`).
 
+mod direction;
 pub mod engine;
 pub mod image;
 pub mod links;
@@ -27,10 +30,11 @@ pub mod live;
 pub mod packs;
 pub mod qr;
 pub mod rapid;
+mod rtl;
 pub mod sensitive;
 pub mod shape;
 
-pub use engine::{Engine, Pack, Read, Reader, Script};
+pub use engine::{Engine, Pace, Pack, Read, Reader, Script};
 pub use image::Gray;
 pub use links::{Link, LinkKind, links};
 pub use qr::{Code, codes};
@@ -46,11 +50,6 @@ pub enum OcrError {
     Missing(&'static str),
     #[error("{0}: {1}")]
     Engine(String, String),
-    /// No ONNX Runtime library anywhere it is looked for (D172). Apart from
-    /// [`OcrError::Engine`] with [`rapid::RUNTIME`], which is a library that was found and
-    /// would not load: this one is asked again by the next read, so an install counts.
-    #[error("ONNX Runtime is not installed")]
-    NoRuntime,
 }
 
 /// An axis-aligned box in the **captured image's own pixels**.
@@ -126,6 +125,9 @@ impl Bounds {
 /// one box a column. [`shape`] is what puts them back together.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Word {
+    /// What is in the box from its left end to its right one, which for Arabic is backwards
+    /// (D220). What finds a place by counting characters needs it so ([`sensitive`]); the
+    /// text a person reads comes from [`shape`] and [`live`], which turn it round.
     pub text: String,
     pub bounds: Bounds,
     /// The engine's own confidence, 0.0 to 1.0. Carried through so a caller can threshold

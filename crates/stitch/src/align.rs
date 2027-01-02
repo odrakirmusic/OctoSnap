@@ -17,7 +17,7 @@
 //! are the last `d` of the body, and `d == 0` means nothing moved. Everything downstream
 //! follows that reading, and the tests below state it in both directions.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use crate::frame::Frame;
 use crate::signature::{Row, SEGMENT, Signatures};
@@ -154,13 +154,7 @@ pub fn moving(previous: &Frame, current: &Frame, band: Range<u32>) -> Option<Ran
     let differs = |y: u32| previous.row(y).get(from..to) != current.row(y).get(from..to);
     let top = (0..height).find(|&y| differs(y))?;
     let bottom = (0..height).rev().find(|&y| differs(y))?;
-    let changed = |x: u32| {
-        let at = (x as usize) * 4;
-        (top..=bottom)
-            .step_by(2)
-            .any(|y| previous.row(y).get(at..at + 3) != current.row(y).get(at..at + 3))
-    };
-    let flags: Vec<bool> = band.clone().map(changed).collect();
+    let flags = changed_columns(previous, current, &band, top..=bottom);
     let count = u32::try_from(flags.iter().filter(|&&moved| moved).count()).unwrap_or(0);
     if count < enough(band.end.saturating_sub(band.start)) {
         return None;
@@ -172,6 +166,37 @@ pub fn moving(previous: &Frame, current: &Frame, band: Range<u32>) -> Option<Ran
         return None;
     }
     Some(band.start + first..band.start + last + 1)
+}
+
+/// Which columns of `band` differ in red, green or blue on any second row of `rows`.
+///
+/// Row by row, each row's band read once and its differences gathered column by column.
+/// Walked down the columns instead, a column that had not changed -- the blank half of a
+/// flush-left page, a sidebar -- was read to the bottom, a whole row's width apart at
+/// every step: 4 ms of a 1920 x 1200 pair where this is under 1 (D215).
+fn changed_columns(
+    previous: &Frame,
+    current: &Frame,
+    band: &Range<u32>,
+    rows: RangeInclusive<u32>,
+) -> Vec<bool> {
+    let (from, to) = ((band.start as usize) * 4, (band.end as usize) * 4);
+    let mut seen = vec![0u32; band.end.saturating_sub(band.start) as usize];
+    for y in rows.step_by(2) {
+        let (Some(a), Some(b)) = (previous.row(y).get(from..to), current.row(y).get(from..to))
+        else {
+            continue;
+        };
+        if a == b {
+            continue;
+        }
+        let pixels = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
+        for (slot, (a, b)) in seen.iter_mut().zip(pixels) {
+            *slot |= u32::from_le_bytes(*a) ^ u32::from_le_bytes(*b);
+        }
+    }
+    // The alpha byte is the top one of a little-endian read, and is left out.
+    seen.iter().map(|bits| bits & 0x00FF_FFFF != 0).collect()
 }
 
 /// Where two frames differ at their own place, segment by segment of each row: what
@@ -831,13 +856,7 @@ fn fit(
             let (Some(a), Some(b)) = (here.get(span.clone()), there.get(span)) else {
                 continue;
             };
-            let mut sum = 0u64;
-            for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
-                for channel in 0..3 {
-                    let d = i32::from(a[channel]) - i32::from(b[channel]);
-                    sum += u64::from(d.unsigned_abs() * d.unsigned_abs());
-                }
-            }
+            let sum = squared(a, b);
             let count = 3 * (to - from) as usize;
             whole += sum;
             all += count;
@@ -937,8 +956,93 @@ struct Sums {
     count: usize,
 }
 
+/// The bytes of a whole segment: what [`Sums::of`] and [`squared`] take at once.
+const WHOLE: usize = SEGMENT as usize * 4;
+
+/// All the bits of red, green and blue in a segment's differences, and none of alpha's.
+const COLOUR: [i16; WHOLE] = {
+    let mut keep = [-1i16; WHOLE];
+    let mut alpha = 3;
+    while alpha < WHOLE {
+        keep[alpha] = 0;
+        alpha += 4;
+    }
+    keep
+};
+
+/// The differences of two whole segments, a lane a byte, alpha's lanes nought.
+///
+/// This and the sums over it are written as loops of a fixed length over arrays because
+/// that is the shape the compiler turns into vector instructions. Channel by channel into
+/// 64-bit totals was never vectorised, and these are most of what a frame costs to place:
+/// over an even listing at 1920 x 1200, where the pixels are asked the most, a placed
+/// frame went from 410 ms of CPU to 270 (D215). The totals of one segment are at most
+/// 48 x 255 squared, about three million, so 32 bits hold them.
+#[inline]
+fn differences(a: &[u8; WHOLE], b: &[u8; WHOLE]) -> [i16; WHOLE] {
+    let mut out = [0i16; WHOLE];
+    for i in 0..WHOLE {
+        out[i] = (i16::from(a[i]) - i16::from(b[i])) & COLOUR[i];
+    }
+    out
+}
+
+/// The squared differences of two runs of pixels, over red, green and blue.
+fn squared(a: &[u8], b: &[u8]) -> u64 {
+    match (<&[u8; WHOLE]>::try_from(a), <&[u8; WHOLE]>::try_from(b)) {
+        (Ok(a), Ok(b)) => {
+            let d = differences(a, b);
+            let mut sum = 0i32;
+            for d in d {
+                sum += i32::from(d) * i32::from(d);
+            }
+            u64::from(sum.unsigned_abs())
+        }
+        // The short last segment of a band that is not a whole number of them.
+        _ => squared_by_pixel(a, b),
+    }
+}
+
+/// [`squared`], a pixel at a time, for any length.
+fn squared_by_pixel(a: &[u8], b: &[u8]) -> u64 {
+    let mut sum = 0u64;
+    for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+        for channel in 0..3 {
+            let d = i32::from(a[channel]) - i32::from(b[channel]);
+            sum += u64::from(d.unsigned_abs() * d.unsigned_abs());
+        }
+    }
+    sum
+}
+
 impl Sums {
     fn of(a: &[u8], b: &[u8], c: &[u8]) -> Self {
+        match (
+            <&[u8; WHOLE]>::try_from(a),
+            <&[u8; WHOLE]>::try_from(b),
+            <&[u8; WHOLE]>::try_from(c),
+        ) {
+            (Ok(a), Ok(b), Ok(c)) => {
+                let (u, v) = (differences(a, b), differences(c, b));
+                let (mut uu, mut uv, mut vv) = (0i32, 0i32, 0i32);
+                for i in 0..WHOLE {
+                    uu += i32::from(u[i]) * i32::from(u[i]);
+                    uv += i32::from(u[i]) * i32::from(v[i]);
+                    vv += i32::from(v[i]) * i32::from(v[i]);
+                }
+                Self {
+                    uu: u64::from(uu.unsigned_abs()),
+                    uv: i64::from(uv),
+                    vv: u64::from(vv.unsigned_abs()),
+                    count: 3 * SEGMENT as usize,
+                }
+            }
+            _ => Self::by_pixel(a, b, c),
+        }
+    }
+
+    /// [`Self::of`], a pixel at a time, for any length.
+    fn by_pixel(a: &[u8], b: &[u8], c: &[u8]) -> Self {
         let mut sums = Self::default();
         let pixels = b.as_chunks::<4>().0.iter().zip(c.as_chunks::<4>().0);
         for (a, (b, c)) in a.as_chunks::<4>().0.iter().zip(pixels) {
@@ -1132,6 +1236,96 @@ fn ncc(a: &[f64], b: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use crate::testing::{Look, RULE, looking, window, with_sidebar};
+
+    /// Bytes that look like nothing, the same ones for the same `seed`.
+    fn noise(seed: u32, length: usize) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9E37_79B1) | 1;
+        std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        })
+        .take(length)
+        .collect()
+    }
+
+    /// The sums over a whole segment are the sums a pixel at a time, to the last bit: on
+    /// noise, at both ends of the range, and at every length short of a segment, which is
+    /// read a pixel at a time anyway.
+    #[test]
+    fn a_whole_segments_sums_are_the_pixel_by_pixel_sums() {
+        let agree = |a: &[u8], b: &[u8], c: &[u8]| {
+            let (whole, by_pixel) = (Sums::of(a, b, c), Sums::by_pixel(a, b, c));
+            assert_eq!(
+                (whole.uu, whole.uv, whole.vv, whole.count),
+                (by_pixel.uu, by_pixel.uv, by_pixel.vv, by_pixel.count),
+                "{a:?} {b:?} {c:?}"
+            );
+            assert_eq!(squared(a, b), squared_by_pixel(a, b), "{a:?} {b:?}");
+        };
+        for seed in 0..200 {
+            let [a, b, c] = [0, 1, 2].map(|run| noise(seed * 3 + run, WHOLE));
+            agree(&a, &b, &c);
+        }
+        // The largest difference there is, each way round, and alpha as far apart.
+        let (black, white) = ([0u8; WHOLE], [255u8; WHOLE]);
+        agree(&black, &white, &black);
+        agree(&white, &black, &white);
+        agree(&black, &white, &white);
+        assert_eq!(squared(&black, &white), 48 * 255 * 255);
+        for pixels in 0..SEGMENT as usize {
+            let [a, b, c] = [0, 1, 2].map(|run| noise(900 + run, pixels * 4));
+            agree(&a, &b, &c);
+        }
+    }
+
+    /// [`changed_columns`] answers what reading each column down its every second row
+    /// answered: the same columns, a difference in alpha alone not being one and a change
+    /// on the rows in between still unseen.
+    #[test]
+    fn a_row_by_row_scan_flags_the_columns_a_column_by_column_one_did() {
+        let by_column = |previous: &Frame, current: &Frame, band: Range<u32>, top, bottom| {
+            band.map(|x| {
+                let at = (x as usize) * 4;
+                (top..=bottom)
+                    .step_by(2)
+                    .any(|y: u32| previous.row(y).get(at..at + 3) != current.row(y).get(at..at + 3))
+            })
+            .collect::<Vec<bool>>()
+        };
+        let (width, height) = (73u32, 41u32);
+        for seed in 0..60u32 {
+            let base = noise(seed, (width * height * 4) as usize);
+            let mut moved = base.clone();
+            // A few bytes of any channel, alpha among them, anywhere.
+            for (i, at) in noise(seed + 500, 4 * (seed as usize % 40)).chunks(4).enumerate() {
+                let index = u32::from_le_bytes([at[0], at[1], at[2], 0]) as usize + i;
+                let index = index % moved.len();
+                moved[index] ^= at[3] | 1;
+            }
+            let previous = Frame::new(width, height, base).expect("a frame");
+            let current = Frame::new(width, height, moved).expect("a frame");
+            for (band, top, bottom) in
+                [(0..width, 0, height - 1), (3..70, 1, 38), (5..6, 7, 7), (9..9, 0, 3)]
+            {
+                assert_eq!(
+                    changed_columns(&previous, &current, &band, top..=bottom),
+                    by_column(&previous, &current, band.clone(), top, bottom),
+                    "seed {seed}, {band:?}, rows {top} to {bottom}"
+                );
+            }
+        }
+        // Alpha alone, and a change only on rows the scan passes over.
+        let plain = Frame::filled(8, 6, [10, 20, 30, 40]);
+        let mut pixels = plain.pixels().to_vec();
+        pixels[3] = 200;
+        pixels[8 * 4 + 4] = 200;
+        let touched = Frame::new(8, 6, pixels).expect("a frame");
+        assert_eq!(changed_columns(&plain, &touched, &(0..8), 0..=5), vec![false; 8]);
+        let flags = changed_columns(&plain, &touched, &(0..8), 1..=5);
+        assert_eq!(flags.iter().position(|&moved| moved), Some(1), "seen from the row it is on");
+    }
 
     /// The runs of segments that changed at both places: joined across the words they
     /// span, split where either place stood still, and none where nothing changed.

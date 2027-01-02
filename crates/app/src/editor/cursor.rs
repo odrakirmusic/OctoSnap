@@ -162,6 +162,8 @@ pub(super) fn draw_drawing_cursor(tool: Tool, side: f64, centre: f64, scale: f64
         paintable.snapshot_symbolic(&snapshot, glyph, glyph, &[black]);
         snapshot.pop();
         snapshot.restore();
+        // No widget keeps this one, and the theme's cache is not enough to (`icons`).
+        crate::icons::keep(paintable);
     }
 
     #[allow(clippy::cast_possible_truncation)]

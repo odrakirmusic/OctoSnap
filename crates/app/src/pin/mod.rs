@@ -251,42 +251,24 @@ impl<B: ShellBridge + 'static> Pins<B> {
     /// to wherever the app had last moved it.
     ///
     /// So the app asks, once, at the only moment the answer matters and the window is still
-    /// there to give it. A delta of nothing is the question: `MoveWindowBy` moves the frame
-    /// to where it already is and returns the rect, which is the only reading anyone can
-    /// take of a position the compositor owns. A reading that fails is not fatal — the
+    /// there to give it ([`window::Pin::located`]). A reading that fails is not fatal — the
     /// remembered rect still holds every move the app made — so the pin is hidden either
     /// way.
     fn hide_all(self: &Rc<Self>) {
-        let open: Vec<(PinId, Rc<window::Pin>)> =
-            self.pins.borrow().iter().map(|(id, e)| (*id, Rc::clone(&e.pin))).collect();
-
-        for (id, pin) in open {
-            let Some(path) = pin.object_path() else {
-                pin.set_hidden(true);
-                continue;
-            };
-            let flow = Rc::clone(&self.flow);
+        for (id, entry) in self.pins.borrow().iter() {
+            let (id, located) = (*id, entry.pin.located());
             let pins = self.weak();
             glib::spawn_future_local(async move {
-                let located = flow.bridge().move_window_by(&path, 0, 0).await;
-                let Some(pins) = pins.upgrade() else { return };
-                // The user can ask for the pins back while the question is in flight. The
-                // answer then describes a window that is already gone, and acting on it
-                // would both record a rect Mutter never used and hide a pin that has just
-                // been shown.
-                if !pins.hidden.get() {
-                    return;
+                if let Some(at) = located.await {
+                    debug!(id, ?at, "pin located before hiding");
                 }
-                let pin = pins.pins.borrow().get(&id).map(|e| Rc::clone(&e.pin));
-                let Some(pin) = pin else { return };
-                match located {
-                    Ok(at) => {
-                        debug!(id, ?at, "pin located before hiding");
-                        pin.remember(at);
-                    }
-                    Err(e) => debug!(id, "could not locate the pin before hiding: {e}"),
+                // The user can ask for the pins back while the question is in flight, or
+                // close this one.
+                if pins.upgrade().is_some_and(|pins| pins.hidden.get())
+                    && let Some(pin) = Self::pin_of(&pins, id)
+                {
+                    pin.set_hidden(true);
                 }
-                pin.set_hidden(true);
             });
         }
     }
@@ -308,11 +290,13 @@ impl<B: ShellBridge + 'static> Pins<B> {
     /// doing it was the whole bug — the rect went into the log and nowhere else, so the
     /// pin's own idea of where it was never left the rect its capture came from.
     fn remember(pins: &std::rc::Weak<Self>, id: PinId, at: Rect) {
-        let Some(pins) = pins.upgrade() else { return };
-        let pin = pins.pins.borrow().get(&id).map(|e| Rc::clone(&e.pin));
-        if let Some(pin) = pin {
+        if let Some(pin) = Self::pin_of(pins, id) {
             pin.remember(at);
         }
+    }
+
+    fn pin_of(pins: &std::rc::Weak<Self>, id: PinId) -> Option<Rc<window::Pin>> {
+        pins.upgrade()?.pins.borrow().get(&id).map(|e| Rc::clone(&e.pin))
     }
 
     /// Asks for the pin's shadow, if it has one, once the pin has been placed (D132).
@@ -338,13 +322,16 @@ impl<B: ShellBridge + 'static> PinHost for Pins<B> {
         let flow = Rc::clone(&self.flow);
         let pins = self.weak();
         glib::spawn_future_local(async move {
-            match flow.bridge().place_window(&path, "pin", &placement, 0).await {
+            let landed = flow.bridge().place_window(&path, "pin", &placement, 0).await;
+            if let Some(pin) = Self::pin_of(&pins, id) {
+                pin.placed(landed.as_ref().ok().copied());
+            }
+            match landed {
                 // The path is here rather than only in the error because it is the handle
                 // anything outside the app has on this window -- including a test that
                 // wants to move a pin the way a drag does, behind the app's back.
                 Ok(landed) => {
                     debug!(id, %path, ?landed, "pin placed");
-                    Self::remember(&pins, id, landed);
                     // Once placed, so the compositor has the window to draw around: a pin
                     // shown again, zoomed or cropped is placed again, and asked again.
                     Self::shade_placed(&pins, id, &path);
@@ -352,6 +339,20 @@ impl<B: ShellBridge + 'static> PinHost for Pins<B> {
                 Err(e) => tracing::warn!(id, "could not place the pin: {e}"),
             }
         });
+    }
+
+    fn locate(&self, id: PinId, path: String) -> window::Located {
+        let flow = Rc::clone(&self.flow);
+        Box::pin(async move {
+            // A delta of nothing is the question (`hide_all`).
+            match flow.bridge().move_window_by(&path, 0, 0).await {
+                Ok(at) => Some(at),
+                Err(e) => {
+                    debug!(id, "could not locate the pin: {e}");
+                    None
+                }
+            }
+        })
     }
 
     fn shade(&self, id: PinId, path: String, radius: i32, opacity: f64) {
@@ -471,7 +472,9 @@ impl<B: ShellBridge + 'static> PinHost for Pins<B> {
             let Some(entry) = pins.pins.borrow_mut().remove(&id) else { return };
             entry.pin.destroy();
             if let Some(history) = crate::history() {
-                history.file(&entry.pin.capture(), entry.saved.borrow().as_deref(), None, true);
+                let capture = entry.pin.capture();
+                history.lend(&capture.path);
+                history.file(&capture, entry.saved.borrow().as_deref(), None, true);
             }
             info!(id, remaining = pins.pins.borrow().len(), "pin closed after a drag-out");
         });

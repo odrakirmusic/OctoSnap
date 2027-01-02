@@ -82,6 +82,10 @@ pub struct NullBridge {
     /// what a page nobody is scrolling looks like.
     scroll_frames: Rc<RefCell<Vec<PathBuf>>>,
     scroll_grabs: Rc<RefCell<usize>>,
+    /// Every handle `touch_scroll_assist` was called with.
+    scroll_touches: Rc<RefCell<Vec<String>>>,
+    /// Answer `touch_scroll_assist` as an extension from before it does.
+    scroll_touch_missing: bool,
     /// Every session started, with what it was started for.
     scroll_sessions: Rc<RefCell<Vec<(Rect, ScrollDirection)>>>,
     /// Every handle ended, so a test can assert the device was never left held.
@@ -141,6 +145,8 @@ impl Default for NullBridge {
             scroll_outlines: Rc::new(RefCell::new(Vec::new())),
             scroll_frames: Rc::new(RefCell::new(Vec::new())),
             scroll_grabs: Rc::new(RefCell::new(0)),
+            scroll_touches: Rc::new(RefCell::new(Vec::new())),
+            scroll_touch_missing: false,
             scroll_sessions: Rc::new(RefCell::new(Vec::new())),
             scroll_ends: Rc::new(RefCell::new(Vec::new())),
         }
@@ -184,6 +190,13 @@ impl NullBridge {
     #[must_use]
     pub const fn without_clipboard_read(mut self) -> Self {
         self.clipboard_read_missing = true;
+        self
+    }
+
+    /// An extension from before `TouchScrollAssist`, which only a grab keeps alive.
+    #[must_use]
+    pub const fn without_scroll_touch(mut self) -> Self {
+        self.scroll_touch_missing = true;
         self
     }
 
@@ -286,6 +299,13 @@ impl NullBridge {
     #[must_use]
     pub fn scroll_sessions(&self) -> Vec<(Rect, ScrollDirection)> {
         self.scroll_sessions.borrow().clone()
+    }
+
+    /// Every handle `touch_scroll_assist` was called with, whether or not this bridge is
+    /// one that has the method: what was asked of it.
+    #[must_use]
+    pub fn scroll_touches(&self) -> Vec<String> {
+        self.scroll_touches.borrow().clone()
     }
 
     /// Every handle `end_scroll_assist` was called with.
@@ -413,7 +433,11 @@ impl ShellBridge for NullBridge {
         // to whatever a test registered for this window.
         let size =
             match *placement {
-                Placement::Stacked { size, .. } if size.width > 0 && size.height > 0 => size,
+                Placement::Stacked { size, .. } | Placement::At { size: Some(size), .. }
+                    if size.width > 0 && size.height > 0 =>
+                {
+                    size
+                }
                 _ => self.window_sizes.borrow().get(object_path).copied().unwrap_or(Size::new(
                     207 + 2 * qao::SHADOW_MARGIN,
                     129 + 2 * qao::SHADOW_MARGIN,
@@ -424,7 +448,7 @@ impl ShellBridge for NullBridge {
             self.monitors.first().map_or_else(|| Rect::new(0, 0, 1920, 1080), |m| m.work_area);
 
         let landed = match *placement {
-            Placement::At { x, y } => Rect::new(x, y, size.width, size.height),
+            Placement::At { x, y, .. } => Rect::new(x, y, size.width, size.height),
             Placement::Stacked { edge, offset, inset, .. } => {
                 let band = inset.clamp(0, qao::MARGIN);
                 let outer = qao::MARGIN - band;
@@ -466,7 +490,7 @@ impl ShellBridge for NullBridge {
         placements.push((
             object_path.to_owned(),
             "move".to_owned(),
-            Placement::At { x: moved.x, y: moved.y },
+            Placement::At { x: moved.x, y: moved.y, size: None },
             moved,
         ));
         Ok(moved)
@@ -566,6 +590,15 @@ impl ShellBridge for NullBridge {
             detail: format!("{}: {why}", frame.display()),
         })?;
         Ok(copy)
+    }
+
+    async fn touch_scroll_assist(&self, handle: &str) -> Result<(), BridgeError> {
+        self.guard()?;
+        self.scroll_touches.borrow_mut().push(handle.to_owned());
+        if self.scroll_touch_missing {
+            return Err(BridgeError::Unsupported { method: "TouchScrollAssist" });
+        }
+        Ok(())
     }
 
     async fn end_scroll_assist(&self, handle: &str) -> Result<(), BridgeError> {

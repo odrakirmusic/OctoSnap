@@ -11,16 +11,23 @@ authors.workspace = true
 [lints]
 workspace = true
 
-# One dependency, and it is the workspace's error type. Everything `spec/07` §2 does
-# between a capture and the string a person pastes -- the greyscale, the doubling, the
-# lines, the paragraphs, the links -- can be wrong in a unit test instead of in a paste
-# somebody has to re-screenshot, and none of it needs a model to be wrong in front of.
-# The ~15 MB of ONNX Runtime arrives with the engine, behind the trait in `engine.rs`.
+# Everything `spec/07` §2 does between a capture and the string a person pastes -- the
+# greyscale, the doubling, the lines, the paragraphs, the links -- can be wrong in a unit
+# test instead of in a paste somebody has to re-screenshot, and none of it needs a model to
+# be wrong in front of. The models run on rten, in Rust and in the binary (D212), behind the
+# trait in `engine.rs`.
 [dependencies]
-ort = { version = "2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic", "api-17"] }
+# Exactly this version, because it is the one vendor/rten holds: the root Cargo.toml puts
+# that copy in its place, and only for the version it is.
+rten = "=0.28.0"
+rten-tensor = "=0.28.0"
 # `spec/07` §2.1: "if the area contains a QR/barcode, its payload is copied instead".
 # Pure Rust, no model and no download -- a QR code is arithmetic, not recognition.
-rqrr = "0.11.0"
+# Exactly this version, because qr.rs goes by a colour it paints with (D212).
+rqrr = "=0.11.0"
+# The traits a picture needs for `rqrr` to search it, and nothing else of the crate. `rqrr`
+# has it built already.
+image = { version = "0.25.10", default-features = false }
 thiserror = "2.0.20"
 tracing = "0.1.44"
 

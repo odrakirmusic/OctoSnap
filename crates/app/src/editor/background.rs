@@ -572,7 +572,7 @@ impl Editor {
                 editor.apply_background(&params.with(Background::Color { color }), false);
             });
         }
-        custom.set_popover(Some(picker.popover()));
+        self.hang_popover(&custom, picker.popover());
         *self.background.picker.borrow_mut() = Some(picker);
         row.append(&custom);
         holder.append(&row);
@@ -1103,18 +1103,13 @@ impl Editor {
     /// > panel can change or remove it.
     ///
     /// The panel can change or remove it because it *is* a §4.13 background object --
-    /// there is no second kind. Shift at capture means transparent, which `spec/08` §2
-    /// spells out in the same words as §4.13's preset skip ("Hold Shift while taking a
-    /// screenshot to get a transparent background"), so one flag answers both.
-    pub(super) fn apply_window_background(self: &Rc<Self>, shift_held: bool) {
-        if shift_held {
-            return;
-        }
-        let Some(params) = crate::settings::window_background() else { return };
+    /// there is no second kind. `params` are [`window_fill`]'s.
+    pub(super) fn apply_window_background(self: &Rc<Self>, params: Option<BackgroundParams>) {
+        let Some(params) = params else { return };
         self.apply_background(&params, false);
         // Not an edit the user made, so the dot stays off (`spec/13` #11).
         if let Some(scene) = self.canvas.scene() {
-            self.mark_saved(scene);
+            self.mark_saved(self.asked(), scene);
         }
     }
 
@@ -1135,7 +1130,7 @@ impl Editor {
         let Some(preset) = crate::settings::background_default() else { return };
         self.apply_background(&preset.params, false);
         if let Some(scene) = self.canvas.scene() {
-            self.mark_saved(scene);
+            self.mark_saved(self.asked(), scene);
         }
     }
 
@@ -1143,6 +1138,36 @@ impl Editor {
     pub(super) fn background_panel_open(&self) -> bool {
         self.background.split.borrow().as_ref().is_some_and(adw::OverlaySplitView::shows_sidebar)
     }
+}
+
+/// What `spec/05` §4.15 lays behind a window capture as it opens, or `None`.
+///
+/// Shift at capture means transparent, which `spec/08` §2 spells out in the same words as
+/// §4.13's preset skip ("Hold Shift while taking a screenshot to get a transparent
+/// background"), so one flag answers both.
+///
+/// Asked as the editor is asked for rather than as the background is applied, so that the
+/// image it names is read while the window is built.
+pub(super) fn window_fill(shift_held: bool) -> Option<BackgroundParams> {
+    if shift_held {
+        return None;
+    }
+    crate::settings::window_background()
+}
+
+/// The image a capture will open with behind it: §4.15's for a window, and otherwise the
+/// one of §4.13's preset that is applied to every screenshot.
+pub(super) fn opening_background(
+    fill: Option<&BackgroundParams>,
+    shift_held: bool,
+) -> Option<Background> {
+    if let Some(fill) = fill {
+        return Some(fill.background.clone());
+    }
+    if shift_held || !crate::settings::background_auto() {
+        return None;
+    }
+    crate::settings::background_default().map(|preset| preset.params.background)
 }
 
 /// Copies an image into `~/.local/share/octosnap/backgrounds/`, answering with its path.

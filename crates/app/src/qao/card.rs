@@ -1306,17 +1306,25 @@ impl Card {
     /// The pixels half of a drag. A PNG offers its file's own bytes as `image/png`: a
     /// texture made that offer by decoding the whole file as the drag began and encoding
     /// it again when it landed, both on the main loop, to arrive at the bytes already on
-    /// disk (D200). A GIF, or a recording still in frames, offers its picture as before.
+    /// disk (D200). A recording with its frames, written as a GIF or not, offers its first
+    /// frame's file the same way, which is the picture it showed (D216). Only a GIF with no
+    /// frames beside it is still decoded here.
     fn drag_pixels(&self, pending: bool) -> Option<gdk::ContentProvider> {
         use octosnap_core::savepath::ImageFormat;
-        if !pending && crate::encode::peek(&self.capture.path).0 == Some(ImageFormat::Png) {
-            match std::fs::read(&self.capture.path) {
+        let path = &self.capture.path;
+        let png = if !pending && crate::encode::peek(path).0 == Some(ImageFormat::Png) {
+            Some(path.clone())
+        } else {
+            crate::history::thumbnail::first_frame_file(path)
+        };
+        if let Some(png) = png {
+            match std::fs::read(&png) {
                 Ok(bytes) => {
                     let bytes = glib::Bytes::from_owned(bytes);
                     return Some(gdk::ContentProvider::for_bytes("image/png", &bytes));
                 }
                 Err(e) => {
-                    warn!(path = %self.capture.path.display(), "could not read the capture to drag it: {e}")
+                    warn!(path = %png.display(), "could not read the capture to drag it: {e}")
                 }
             }
         }

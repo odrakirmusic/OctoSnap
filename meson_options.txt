@@ -4,7 +4,7 @@ option(
   type: 'combo',
   choices: ['release', 'debug'],
   value: 'release',
-  description: 'The Cargo profile. The installed app is a release build',
+  description: 'The installed app is a release build, which is Cargo\'s dist profile (D213)',
 )
 option(
   'extension',

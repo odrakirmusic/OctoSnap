@@ -18,13 +18,9 @@ import { serviceDirs, serviceFile, spoolFor, startsAFlatpak } from './spoolRule.
 import { type RandomSource, ulidFrom } from './ulid.js';
 import { readBytes } from './files.js';
 import { error, info } from './log.js';
+import type { Rect } from './place.js';
 
-export interface Rect {
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-}
+export type { Rect };
 
 /**
  * `spec/10` §3.3's capture result, flat -- the same shape as the D-Bus dictionary and as

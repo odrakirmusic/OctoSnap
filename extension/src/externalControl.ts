@@ -58,6 +58,7 @@ export const METHOD_KINDS: Readonly<Record<string, MethodKind>> = {
     // A handle, which only the caller that started the work was told.
     CancelCapture: 'plumbing',
     GrabFrame: 'plumbing',
+    TouchScrollAssist: 'plumbing',
     EndScrollAssist: 'plumbing',
     // The app's own windows only (`isAppWindow`), and the indicators of its own work.
     PlaceWindow: 'plumbing',

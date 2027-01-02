@@ -26,6 +26,7 @@ use octosnap_core::{CaptureResult, Rect, filename};
 use octosnap_shell::{BridgeError, Cue, ShellBridge};
 use tracing::{info, warn};
 
+use crate::busy;
 use crate::encode::{self, EncodeError};
 use crate::recording::render;
 
@@ -114,16 +115,6 @@ impl Outcome {
     #[must_use]
     pub fn waits_for_pack(&self) -> bool {
         matches!(&self.recognised, Some(Recognised::Failed(why)) if why == NO_PACK)
-    }
-
-    /// Whether this was a read that could not load ONNX Runtime (D172). Unlike a missing
-    /// pack, nothing waits for it: the library is installed from outside the app.
-    #[must_use]
-    pub fn lacks_runtime(&self) -> bool {
-        matches!(
-            &self.recognised,
-            Some(Recognised::Failed(why)) if crate::ocr::runtime::is_refusal(why)
-        )
     }
 }
 
@@ -343,6 +334,7 @@ impl<B: ShellBridge> CaptureFlow<B> {
     /// the handle and nothing else, and the two halves of one capture are connected only
     /// by the extension's own bookkeeping. That is the contract, not a shortcut.
     pub async fn begin(&self, request: &CaptureRequest) -> Result<String, BridgeError> {
+        let _busy = busy::begin();
         let request = self.on_its_display(request).await?;
         let handle = self.bridge.begin_capture(&request).await?;
         info!(mode = request.mode.as_wire(), handle, "capture started");
@@ -424,7 +416,7 @@ impl<B: ShellBridge> CaptureFlow<B> {
 
     /// `spec/10` §3.2's `copy-last`: puts the most recent capture back on the clipboard.
     pub async fn copy_last(&self) -> Result<PathBuf, SaveError> {
-        let capture = self.last_capture().ok_or(SaveError::NothingCaptured)?;
+        let capture = self.last_capture().map(where_it_is).ok_or(SaveError::NothingCaptured)?;
         self.to_clipboard(&capture).await?;
         info!(path = %capture.path.display(), "copied the last capture again");
         self.cue(Cue::Copied).await;
@@ -439,7 +431,7 @@ impl<B: ShellBridge> CaptureFlow<B> {
     /// Save twice has asked for it. The alternative -- silently doing nothing the second
     /// time -- looks like the shortcut is broken.
     pub async fn save_last(&self) -> Result<PathBuf, SaveError> {
-        let capture = self.last_capture().ok_or(SaveError::NothingCaptured)?;
+        let capture = self.last_capture().map(where_it_is).ok_or(SaveError::NothingCaptured)?;
         let path = self.save(&capture).await?;
         *self.last_saved.borrow_mut() = Some(path.clone());
         info!(path = %path.display(), "saved the last capture on request");
@@ -531,6 +523,7 @@ impl<B: ShellBridge> CaptureFlow<B> {
         capture: &CaptureResult,
         destination: &Path,
     ) -> Result<PathBuf, SaveError> {
+        let _busy = busy::begin();
         render::ensure(&capture.path).await.map_err(SaveError::Render)?;
         let written = if is_recording(capture) {
             copy_file(&capture.path, destination, true).await?;
@@ -585,6 +578,7 @@ impl<B: ShellBridge> CaptureFlow<B> {
     /// failed save must not lose the capture -- which is still in the spool with its twin
     /// either way (`spec/10` §8). Failures are reported, not propagated.
     pub async fn handle(&self, capture: &CaptureResult) -> Outcome {
+        let _busy = busy::begin();
         // Before the plan, and instead of it. `spec/07` §2.1's text capture has its own
         // after-capture path -- sound, clipboard, notification -- and none of `ACT-01`'s
         // applies to it: a PNG of a paragraph is not what the user asked for, so saving
@@ -785,6 +779,7 @@ impl<B: ShellBridge> CaptureFlow<B> {
     /// copied and saved. Failures are logged and carried in the outcome, as the plan's own
     /// are.
     pub async fn run_held(&self, capture: &CaptureResult, held: Held) -> Outcome {
+        let _busy = busy::begin();
         let mut outcome = Outcome::default();
         if held.copy {
             match self.copy(capture).await {
@@ -852,11 +847,15 @@ impl<B: ShellBridge> CaptureFlow<B> {
     /// Whether a read is waiting for a pack and would still be read if one came now,
     /// which is what Settings says when it opens on the packs (D171).
     pub fn is_waiting(&self) -> bool {
+        self.waits_to_read().is_some()
+    }
+
+    /// The capture such a read is of, which nothing on the screen holds.
+    pub fn waits_to_read(&self) -> Option<PathBuf> {
         let now = std::time::Instant::now();
-        self.waiting
-            .borrow()
-            .as_ref()
-            .is_some_and(|waiting| waiting.due(now, waiting.path.exists()).is_ok())
+        let waiting = self.waiting.borrow();
+        let waiting = waiting.as_ref()?;
+        waiting.due(now, waiting.path.exists()).is_ok().then(|| waiting.path.clone())
     }
 
     /// The read waiting for a pack, for the tests.
@@ -880,6 +879,7 @@ impl<B: ShellBridge> CaptureFlow<B> {
         rect: Option<Rect>,
         linebreaks: Option<bool>,
     ) -> Outcome {
+        let _busy = busy::begin();
         // `spec/08` §1's setting, overridden for this one read when the capture came
         // from `capture-text-single-line` or from `capture-text?linebreaks=`.
         let mut config = crate::settings::ocr_config();
@@ -968,6 +968,7 @@ impl<B: ShellBridge> CaptureFlow<B> {
     /// spool copy has been filed away. So a GIF is copied first to a place of the
     /// clipboard's own ([`Self::clipboard_copy`]).
     async fn to_clipboard(&self, capture: &CaptureResult) -> Result<(), SaveError> {
+        let _busy = busy::begin();
         render::ensure(&capture.path).await.map_err(SaveError::Render)?;
         let path = if octosnap_core::history::is_gif(&capture.path) {
             self.clipboard_copy(capture).await?
@@ -1030,6 +1031,7 @@ impl<B: ShellBridge> CaptureFlow<B> {
     }
 
     async fn save(&self, capture: &CaptureResult) -> Result<PathBuf, SaveError> {
+        let _busy = busy::begin();
         render::ensure(&capture.path).await.map_err(SaveError::Render)?;
         let config = self.save.borrow().clone();
         let (physical_width, physical_height) = capture.rect.to_physical(capture.scale);
@@ -1227,6 +1229,18 @@ fn pictures_dir() -> PathBuf {
 fn videos_dir() -> PathBuf {
     glib::user_special_dir(glib::UserDirectory::Videos)
         .unwrap_or_else(|| glib::home_dir().join("Videos"))
+}
+
+/// `capture` where its file is now. A card that was closed has moved it out of the spool into
+/// the history, and the path it was taken with names nothing: *Save the Last Capture* failed
+/// then on a capture that was there to save.
+fn where_it_is(capture: CaptureResult) -> CaptureResult {
+    if render::present(&capture.path) {
+        return capture;
+    }
+    octosnap_core::history::id_of(&capture)
+        .and_then(|id| crate::history()?.capture_of(&id))
+        .unwrap_or(capture)
 }
 
 /// Whether a capture files as a recording (`spec/07` §4.1's GIF or video kind), which is
@@ -1803,6 +1817,41 @@ mod tests {
         assert_eq!(bridge.clipboard_calls(), vec![capture.path.clone()]);
     }
 
+    /// D218: what the app was asked for is on its way with no window to show it, and an
+    /// update must not restart it meanwhile.
+    #[test]
+    fn the_app_is_busy_until_a_capture_a_copy_and_a_save_are_done() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = Policy { configured: vec![AfterAction::Copy], ..Policy::default() };
+        let bridge = NullBridge::default().with_slow_clipboard(3);
+        let flow = CaptureFlow::new(bridge, policy, save_config_in(dir.path()));
+        let capture = capture_in(dir.path(), 0);
+        let chosen = dir.path().join("chosen.png");
+
+        assert!(busy_until_done(flow.handle(&capture)), "the after-capture plan");
+        assert!(busy_until_done(flow.copy(&capture)), "a card's Copy");
+        assert!(busy_until_done(flow.save_capture(&capture)), "a card's Save");
+        assert!(busy_until_done(flow.save_capture_as(&capture, &chosen)), "a Save As");
+        let held = Held { copy: true, save: true };
+        assert!(busy_until_done(flow.run_held(&capture, held)), "what a plan held");
+    }
+
+    /// Whether the app is busy once `work` has begun and waits, and no longer once it ends.
+    fn busy_until_done<T>(work: impl std::future::Future<Output = T>) -> bool {
+        run(async {
+            let mut work = std::pin::pin!(work);
+            let waits = std::future::poll_fn(|context| {
+                std::task::Poll::Ready(work.as_mut().poll(context).is_pending())
+            })
+            .await;
+            let busy = waits && busy::is_busy();
+            if waits {
+                work.await;
+            }
+            busy && !busy::is_busy()
+        })
+    }
+
     /// The failure that D27 was written for: an overlay that cannot put a card up must
     /// leave the capture visible some other way, not claim it succeeded.
     #[test]
@@ -1943,6 +1992,41 @@ mod tests {
         assert_eq!(flow.last_saved(), Some(written));
     }
 
+    /// Closing the card moves the file from the spool to the history, and the last capture
+    /// is still the last one.
+    #[test]
+    fn the_last_capture_is_saved_and_copied_once_its_card_is_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).expect("the spool");
+        let capture = still_in(&spool, 64, 48, false);
+        std::fs::write(&capture.meta_path, serde_json::to_vec(&capture).expect("json"))
+            .expect("the twin");
+        let flow = CaptureFlow::new(
+            NullBridge::default(),
+            Policy { configured: Vec::new(), ..Policy::default() },
+            save_config_in(dir.path()),
+        );
+        run(flow.handle(&capture));
+        let history = crate::history::History::open(
+            dir.path().join("history"),
+            spool,
+            octosnap_core::history::Retention::Week,
+            true,
+        );
+        assert!(history.file(&capture, None, None, false).is_some());
+        assert!(!capture.path.exists(), "filing left the spool's copy");
+
+        assert!(run(flow.save_last()).is_err(), "no history to find it in");
+        crate::HISTORY.with(|held| held.replace(Some(Rc::clone(&history))));
+        let saved = run(flow.save_last()).expect("saved from the history");
+        encode::tests::assert_is(&saved, ImageFormat::Png);
+        let copied = run(flow.copy_last()).expect("copied from the history");
+        assert!(copied.starts_with(dir.path().join("history")), "{}", copied.display());
+        assert_eq!(history.entries().len(), 1, "it stays in the history");
+        crate::HISTORY.with(|held| held.take());
+    }
+
     /// D164: a WebP holds 16384 rows and a scrolling capture can have more. It is saved as
     /// a PNG under a PNG's name rather than failed, or written as a PNG called `.webp`.
     #[test]
@@ -2072,5 +2156,8 @@ mod tests {
             }
             None => assert!(!no_pack, "a read that found no pack was not kept for one"),
         }
+        // What the janitor leaves alone meanwhile, since no window holds it.
+        std::fs::write(&file, b"a picture").expect("the capture's file");
+        assert_eq!(flow.waits_to_read(), no_pack.then_some(file));
     }
 }

@@ -25,10 +25,15 @@ pub type PinId = u64;
 /// the tables below are data rather than closures.
 type PinAction = fn(&Rc<Pin>);
 
+/// Where the compositor has a window, once it has said so.
+pub type Located = std::pin::Pin<Box<dyn Future<Output = Option<Rect>>>>;
+
 /// What a pin asks of whatever owns it.
 pub trait PinHost {
-    /// Place the window; a client cannot do this for itself.
+    /// Place the window; a client cannot do this for itself. Answered by [`Pin::placed`].
     fn place(&self, id: PinId, path: String, placement: Placement);
+    /// Where the window is now: the user can have dragged it, which only the compositor knows.
+    fn locate(&self, id: PinId, path: String) -> Located;
     /// Move it by a delta (`spec/07` §3.1's arrow keys).
     fn nudge(&self, id: PinId, path: String, dx: i32, dy: i32);
     /// `spec/07` §3.1's shadow, which the compositor draws: the pin's corners and its
@@ -58,6 +63,16 @@ pub struct Pin {
     capture: RefCell<CaptureResult>,
     /// The widget the capture is shown in, held so it can be handed a new file.
     picture: gtk::Picture,
+    /// The reads of the picture asked for, and the newest of them shown. The read is on a
+    /// worker, so a second crop can be asked for before the first is in, and an answer
+    /// older than what is shown is dropped.
+    asked: Cell<u64>,
+    shown: Cell<u64>,
+    /// Whether the first read has answered: a pin does not arrive, and casts no shadow,
+    /// before it has a picture to show.
+    pictured: Cell<bool>,
+    /// Whether this map's first frame is up, which the arrival starts from.
+    painted: Cell<bool>,
     window: gtk::ApplicationWindow,
     body: gtk::Widget,
     /// The controls that only appear on hover, so a pin at rest is only the capture.
@@ -77,6 +92,9 @@ pub struct Pin {
     /// edges/corners keeping aspect". When that lands, the size a pin returns at is the
     /// size the user left it, and this is already the field that would say so.
     current: Cell<Rect>,
+    /// The placings that are still to be answered. While there are any, `current` is what the
+    /// last of them asked for.
+    placing: Cell<u32>,
     /// The window-sized root, held so a new capture can resize it.
     root: gtk::Widget,
     /// The layer that `spec/07` §3.1's opacity fades: the capture and its backing. Not
@@ -135,6 +153,8 @@ impl Pin {
             return None;
         };
         let size = Size::new(opening.width, opening.height);
+        // Asked for first, so a worker reads it while the window below is built.
+        let picture_read = crate::history::thumbnail::full_texture(capture.path.clone());
         // The capture's own size, not the window's: a capture the work area cannot hold
         // opens fitted, and "Actual size" and the double-click have to know it was shrunk.
         let base = Size::new(capture.rect.width, capture.rect.height);
@@ -151,7 +171,7 @@ impl Pin {
             .build();
         window.add_css_class("octosnap-pin");
 
-        let picture = gtk::Picture::for_filename(&capture.path);
+        let picture = gtk::Picture::new();
         picture.set_content_fit(gtk::ContentFit::Fill);
         picture.set_can_shrink(true);
 
@@ -197,6 +217,9 @@ impl Pin {
         if adw::is_animations_enabled(&overlay) {
             overlay.add_css_class(ARRIVING);
         }
+        // And nothing at all until the picture is in, whatever the animations: the body
+        // behind it is black.
+        overlay.add_css_class(UNPICTURED);
 
         let chrome = build_chrome();
         chrome.set_opacity(0.0);
@@ -225,6 +248,10 @@ impl Pin {
             id,
             capture: RefCell::new(capture),
             picture: picture.clone(),
+            asked: Cell::new(0),
+            shown: Cell::new(0),
+            pictured: Cell::new(false),
+            painted: Cell::new(false),
             window: window.clone(),
             root: overlay.clone().upcast(),
             body: overlay.clone().upcast(),
@@ -236,6 +263,7 @@ impl Pin {
             chrome: chrome.upcast(),
             size: Cell::new(size),
             current: Cell::new(opening),
+            placing: Cell::new(0),
             locked: Cell::new(false),
             hovered: Cell::new(false),
             opacity: Cell::new(1.0),
@@ -253,6 +281,7 @@ impl Pin {
         pin.wire_shortcuts();
         pin.wire_chrome();
         pin.wire_drag();
+        pin.show_when_read(picture_read, |_| {});
 
         {
             // `Weak`, for the reason the card's map handler gives: a strong `Rc` on the
@@ -300,28 +329,127 @@ impl Pin {
             return false;
         }
 
-        // `set_filename` and not a new `GtkPicture`: the picture is inside the window
+        // A new paintable and not a new `GtkPicture`: the picture is inside the window
         // handle that `spec/07` §3.1's drag depends on, and replacing the widget would
         // mean rebuilding that -- and with it the lock mode's `set_can_target` state,
         // which D45 is about.
-        self.picture.set_filename(Some(&capture.path));
+        let read = crate::history::thumbnail::full_texture(capture.path.clone());
+        let located = self.located();
+        let read = async move {
+            let texture = read.await;
+            located.await;
+            texture
+        };
         let base = Size::new(capture.rect.width, capture.rect.height);
         *self.capture.borrow_mut() = capture;
-        // A new picture is shown at 1:1, whatever zoom the old one had: its size is a
-        // property of the picture, and this is a different picture. Fitted instead when
-        // the work area cannot hold it at 1:1, as a new pin would be.
-        let at = self.current.get();
-        let zoom = pin::fit_zoom(base, work_area(Rect::new(at.x, at.y, base.width, base.height)));
-        self.base_size.set(base);
-        self.zoom.set(zoom);
-        let size = self.resize_to(pin::zoomed_size(base, zoom));
-        info!(id = self.id, width = size.width, height = size.height, "pin image replaced");
+        // The window changes shape when the picture does, not before: the old picture
+        // stretched into the new shape while the new one is read would be a flicker.
+        self.show_when_read(read, move |pin| {
+            // A new picture is shown at 1:1, whatever zoom the old one had: its size is a
+            // property of the picture, and this is a different picture. Fitted instead
+            // when the work area cannot hold it at 1:1, as a new pin would be.
+            let at = pin.current.get();
+            let zoom =
+                pin::fit_zoom(base, work_area(Rect::new(at.x, at.y, base.width, base.height)));
+            pin.base_size.set(base);
+            pin.zoom.set(zoom);
+            let size = pin.resize_to(pin::zoomed_size(base, zoom));
+            info!(id = pin.id, width = size.width, height = size.height, "pin image replaced");
+        });
         true
+    }
+
+    /// Shows the picture a worker is reading once it answers, and then does `after`. A read
+    /// that fails leaves what is shown: better a pin showing the previous image than an
+    /// empty window. A first read that fails leaves the window empty, as a pin of an
+    /// unreadable file always was, but there to be closed.
+    fn show_when_read(
+        self: &Rc<Self>,
+        read: impl std::future::Future<Output = Option<gdk::Texture>> + 'static,
+        after: impl FnOnce(&Rc<Self>) + 'static,
+    ) {
+        let turn = self.asked.get() + 1;
+        self.asked.set(turn);
+        let pin = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let texture = read.await;
+            let Some(pin) = pin.upgrade() else { return };
+            if let Some(texture) = texture
+                && turn > pin.shown.get()
+            {
+                pin.shown.set(turn);
+                pin.picture.set_paintable(Some(&texture));
+                after(&pin);
+            }
+            if !pin.pictured.replace(true) && pin.painted.get() {
+                pin.arrive();
+                pin.ask_shadow();
+            }
+        });
+    }
+
+    /// The first frame is up and the picture is in: the arrival starts from here. Only the
+    /// first time: a pin brought back by Hide/Show returns as it was left.
+    fn arrive(&self) {
+        self.root.remove_css_class(UNPICTURED);
+        self.root.remove_css_class(ARRIVING);
+    }
+
+    /// Asks for the shadow of a pin that was placed before it had its picture, and so was
+    /// given none then ([`Self::shadow_look`]).
+    fn ask_shadow(&self) {
+        if let Some((radius, opacity)) = self.shadow_look()
+            && let Some(path) = self.object_path()
+            && let Some(host) = self.host.upgrade()
+        {
+            host.shade(self.id, path, radius, opacity);
+        }
+    }
+
+    /// Has `current` say where the pin is. The compositor runs a drag and the app hears nothing
+    /// of it (D48), so a pin that was dragged and then zoomed went back to where it had been
+    /// (D231). To be awaited before anything that goes by `current`. Answers what the compositor
+    /// said, if it was asked and if that counts.
+    pub fn located(self: &Rc<Self>) -> impl Future<Output = Option<Rect>> + 'static {
+        let pin = Rc::downgrade(self);
+        async move {
+            let asked = pin.upgrade().and_then(|pin| {
+                if pin.is_on_its_way() {
+                    return None;
+                }
+                Some(pin.host.upgrade()?.locate(pin.id, pin.object_path()?))
+            })?;
+            let at = asked.await?;
+            let pin = pin.upgrade()?;
+            if pin.is_on_its_way() {
+                return None;
+            }
+            pin.remember(at);
+            Some(at)
+        }
+    }
+
+    /// Whether it has still to get to its place, which `current` says then and the compositor does
+    /// not: until it has been drawn, a window is where GNOME puts any new one.
+    fn is_on_its_way(&self) -> bool {
+        !self.painted.get() || self.placing.get() > 0
+    }
+
+    /// Does `then` once the pin knows where it is.
+    fn once_located(self: &Rc<Self>, then: impl FnOnce(&Rc<Self>) + 'static) {
+        let located = self.located();
+        let pin = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            located.await;
+            if let Some(pin) = pin.upgrade() {
+                then(&pin);
+            }
+        });
     }
 
     /// Gives the window a new size at the position it has, and asks the compositor to
     /// keep it there. Answers the size actually taken, which the work area may have
-    /// clamped.
+    /// clamped. The pin has to know its position: see [`Self::located`].
     fn resize_to(self: &Rc<Self>, wanted: Size) -> Size {
         let at = self.current.get();
         let work = work_area(Rect::new(at.x, at.y, wanted.width, wanted.height));
@@ -345,12 +473,38 @@ impl Pin {
         // And the compositor has to be asked to put it back: a resize on Wayland is the
         // client changing its own surface, and Mutter is free to place the new one
         // wherever it likes.
-        if let Some(path) = self.object_path()
-            && let Some(host) = self.host.upgrade()
-        {
-            host.place(self.id, path, Placement::At { x: sized.x, y: sized.y });
+        if let Some(path) = self.object_path() {
+            self.place(path, sized);
         }
         size
+    }
+
+    fn place(&self, path: String, at: Rect) {
+        let Some(host) = self.host.upgrade() else { return };
+        self.placing.set(self.placing.get() + 1);
+        let size = Some(Size::new(at.width, at.height));
+        host.place(self.id, path, Placement::At { x: at.x, y: at.y, size });
+    }
+
+    /// The answer to a placing: where the window is now, if it could be placed. Only the last one
+    /// counts, since an earlier one is from before the pin was sent on.
+    pub fn placed(&self, landed: Option<Rect>) {
+        self.placing.set(self.placing.get().saturating_sub(1));
+        if let Some(at) = landed
+            && self.placing.get() == 0
+        {
+            self.remember(at);
+        }
+    }
+
+    /// Steps the size up or down, by `core::pin`'s notches.
+    fn zoom_by(self: &Rc<Self>, notches: f64) {
+        self.once_located(move |pin| pin.set_zoom(pin::adjust_zoom(pin.zoom.get(), notches)));
+    }
+
+    /// Back to the capture's own size.
+    fn zoom_to_actual(self: &Rc<Self>) {
+        self.once_located(|pin| pin.set_zoom(1.0));
     }
 
     /// `spec/07` §3.1's "resize from edges/corners keeping aspect", as a zoom of the
@@ -407,7 +561,10 @@ impl Pin {
     /// silently and the asked-for rect is therefore a guess. This is where those answers
     /// are kept, and `on_mapped` is what spends them.
     pub fn remember(&self, at: Rect) {
-        self.current.set(at);
+        // How large it is the app knows itself, and sooner: right after a zoom the compositor
+        // still has the size from before it.
+        let size = self.current.get();
+        self.current.set(Rect::new(at.x, at.y, size.width, size.height));
     }
 
     pub fn destroy(&self) {
@@ -441,6 +598,7 @@ impl Pin {
         if self.locked.get() {
             self.set_locked(true);
         }
+        self.painted.set(false);
         let clock = surface.frame_clock();
         let pin = Rc::downgrade(self);
         let handler = Rc::new(RefCell::new(None));
@@ -452,21 +610,18 @@ impl Pin {
                 return;
             }
             let Some(pin) = pin.upgrade() else { return };
-            // The first frame is up, so the arrival can start from it. Only the first
-            // map's: a pin brought back by Hide/Show returns as it was left.
-            pin.root.remove_css_class(ARRIVING);
-            let Some(path) = pin.object_path() else { return };
-            let at = pin.current.get();
-            if let Some(host) = pin.host.upgrade() {
-                host.place(
-                    pin.id,
-                    path,
-                    // An explicit point, not a stack slot: `spec/07` §3.1 wants the pin
-                    // "exactly where it was captured", and on the first map that is
-                    // exactly what `current` holds. Nothing else gets a say in it.
-                    Placement::At { x: at.x, y: at.y },
-                );
+            pin.painted.set(true);
+            // With the picture still being read, the arrival waits for it; the placement
+            // does not.
+            if pin.pictured.get() {
+                pin.arrive();
             }
+            let Some(path) = pin.object_path() else { return };
+            // An explicit point, not a stack slot: `spec/07` §3.1 wants the pin "exactly
+            // where it was captured", and on the first map that is exactly what `current`
+            // holds. Nothing else gets a say in it, unless no monitor is there any more.
+            let at = pin.current.get();
+            pin.place(path, pin::returning_rect(at, work_area(at)));
         }));
     }
 
@@ -512,7 +667,7 @@ impl Pin {
                 }
                 gesture.set_state(gtk::EventSequenceState::Claimed);
                 if let Some(pin) = pin.upgrade() {
-                    pin.toggle_fit();
+                    pin.once_located(Self::toggle_fit);
                 }
             });
         }
@@ -565,7 +720,7 @@ impl Pin {
                 let (notches, rest) = pin::whole_notches(pin.zoom_pending.get(), -dy);
                 pin.zoom_pending.set(rest);
                 if notches != 0.0 {
-                    pin.set_zoom(pin::adjust_zoom(pin.zoom.get(), notches));
+                    pin.zoom_by(notches);
                 }
                 return glib::Propagation::Stop;
             }
@@ -597,7 +752,7 @@ impl Pin {
     /// What the compositor should draw under this pin: its corner radius and its opacity,
     /// or `None` when the user turned the shadow off (D132).
     pub(super) fn shadow_look(&self) -> Option<(i32, f64)> {
-        self.look.shadow.then(|| {
+        (self.look.shadow && self.pictured.get()).then(|| {
             let radius = if self.look.rounded { pin::RADIUS } else { 0 };
             (radius, self.opacity.get())
         })
@@ -871,6 +1026,7 @@ impl Pin {
             } else {
                 "changes-prevent-symbolic"
             }));
+            crate::icons::hold(&image);
         }
         button.set_tooltip_text(Some(if locked { "Unlock (Ctrl+L)" } else { "Lock (Ctrl+L)" }));
     }
@@ -966,7 +1122,7 @@ impl Pin {
             ("annotate", |p| p.ask(|h, id| h.annotate(id))),
             ("recognise", |p| p.ask(|h, id| h.recognise(id))),
             ("lock", |p| p.set_locked(!p.locked.get())),
-            ("actual-size", |p| p.set_zoom(1.0)),
+            ("actual-size", Self::zoom_to_actual),
             ("close", |p| p.ask(|h, id| h.close(id))),
             ("close-all", |p| p.ask(|h, _| h.close_all_pins())),
         ];
@@ -1146,12 +1302,12 @@ fn actions() -> [(&'static str, &'static str, PinAction); 14] {
         ("bracketright", "Less Transparent", |p| {
             p.set_pin_opacity(pin::adjust_opacity(p.opacity.get(), 1.0));
         }),
-        ("minus", "Smaller", |p| p.set_zoom(pin::adjust_zoom(p.zoom.get(), -1.0))),
-        ("KP_Subtract", "Smaller", |p| p.set_zoom(pin::adjust_zoom(p.zoom.get(), -1.0))),
-        ("plus", "Larger", |p| p.set_zoom(pin::adjust_zoom(p.zoom.get(), 1.0))),
-        ("equal", "Larger", |p| p.set_zoom(pin::adjust_zoom(p.zoom.get(), 1.0))),
-        ("KP_Add", "Larger", |p| p.set_zoom(pin::adjust_zoom(p.zoom.get(), 1.0))),
-        ("0", "Actual Size", |p| p.set_zoom(1.0)),
+        ("minus", "Smaller", |p| p.zoom_by(-1.0)),
+        ("KP_Subtract", "Smaller", |p| p.zoom_by(-1.0)),
+        ("plus", "Larger", |p| p.zoom_by(1.0)),
+        ("equal", "Larger", |p| p.zoom_by(1.0)),
+        ("KP_Add", "Larger", |p| p.zoom_by(1.0)),
+        ("0", "Actual Size", Pin::zoom_to_actual),
     ]
 }
 
@@ -1204,7 +1360,7 @@ fn find_named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
 /// GDK rather than the extension, for the same reason the overlay reads it here: this
 /// decides whether a pin needs pulling a few pixels inside, and a D-Bus round trip on
 /// the pin path to learn a number the compositor is about to re-check anyway would cost
-/// more than it is worth.
+/// more than it is worth. What the extension said last is asked (`monitor.rs`).
 fn work_area(capture: Rect) -> Rect {
     let Some(display) = gdk::Display::default() else {
         return Rect::new(0, 0, 1920, 1080);
@@ -1214,8 +1370,7 @@ fn work_area(capture: Rect) -> Rect {
     let mut fallback: Option<Rect> = None;
     for index in 0..monitors.n_items() {
         if let Some(monitor) = monitors.item(index).and_downcast::<gdk::Monitor>() {
-            let g = monitor.geometry();
-            let rect = Rect::new(g.x(), g.y(), g.width(), g.height());
+            let rect = crate::monitor::rect_of(&monitor);
             // The monitor the capture is actually on, by how much of it each one holds.
             //
             // It used to be the *largest* monitor, "as a stand-in for the one the capture
@@ -1242,6 +1397,8 @@ fn work_area(capture: Rect) -> Rect {
 /// scale 0.97→1 + fade", as a CSS transition, which is a transform GTK applies to the
 /// widget as a whole without anything in the pin's tree having to move (D129).
 const ARRIVING: &str = "arriving";
+/// The class a pin wears until its picture is in.
+const UNPICTURED: &str = "unpictured";
 
 /// `spec/07` §3.1's window chrome, as our own artwork and numbers.
 pub fn install_style() {
@@ -1266,6 +1423,11 @@ window.octosnap-pin > * {{
 .octosnap-pin-root.arriving {{
     opacity: 0;
     transform: scale(0.97);
+}}
+
+.octosnap-pin-root.unpictured {{
+    opacity: 0;
+    transition: none;
 }}
 
 .octosnap-pin-body {{

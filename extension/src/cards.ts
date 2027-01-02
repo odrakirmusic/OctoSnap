@@ -31,6 +31,13 @@ export const CARD_TITLE_PREFIX = 'octosnap-qao:';
 export const PIN_TITLE_PREFIX = 'octosnap-pin:';
 /** `spec/07` §4.2's history strip: one window, so no id after the name. */
 export const HISTORY_TITLE_PREFIX = 'octosnap-history';
+/** What the title of every window begins with that comes up without having been asked for. */
+const UNASKED_TITLE_PREFIX = 'octosnap-';
+/**
+ * The app's program, which is what GTK calls a window that belongs to no application. Those are
+ * the settings and the first start: libadwaita puts a dialog without a parent in one.
+ */
+const APP_PROGRAM = 'octosnap-app';
 
 /**
  * A window OctoSnap floats above the desktop: a Quick Access card or a pinned screenshot.
@@ -76,6 +83,28 @@ export function isAppWindow(window: Pick<Meta.Window, 'get_gtk_application_id'>)
     return id === APP_BUS_NAME;
 }
 
+/**
+ * Whether a window is one the user asked the app for: the editor, the text that was read, the
+ * settings. The others, a card, a pin, the history strip and the recorder's, the scrolling
+ * capture's and the reading pills, are never `present()`ed (`spec/01` §5) and are titled by
+ * name.
+ */
+export function isAskedFor(window: Meta.Window): boolean {
+    const title = window.get_title();
+    if (title === null || title.startsWith(UNASKED_TITLE_PREFIX)) return false;
+    return isAppWindow(window) || (!window.get_gtk_application_id() && window.get_wm_class() === APP_PROGRAM);
+}
+
+/** Whether `over`, which is kept above, is another application's and lies over `window`. */
+function isHiddenBy(over: Meta.Window, window: Meta.Window): boolean {
+    return (
+        !isAppWindow(over) &&
+        over.showing_on_its_workspace() &&
+        over.located_on_workspace(window.get_workspace()) &&
+        over.get_frame_rect().overlap(window.get_frame_rect())
+    );
+}
+
 export function isCard(window: Meta.Window): boolean {
     return window.get_title()?.startsWith(CARD_TITLE_PREFIX) === true;
 }
@@ -108,6 +137,7 @@ export class CardFocus {
      */
     #lentTo: Meta.Window | null = null;
     #focusId = 0;
+    #attentionId = 0;
 
     /**
      * Starts putting the keyboard back whenever a floating window takes it uninvited.
@@ -122,12 +152,23 @@ export class CardFocus {
     watch(): void {
         if (this.#focusId !== 0) return;
         this.#focusId = global.display.connect('notify::focus-window', () => this.#onFocus());
+        // Nor does a card or a pin ask to be looked at. Mutter asks for it when a window
+        // would open under one that is always on top, as a pin is, and it asks before the
+        // window is placed: with a large pin in the middle of the screen, GNOME Shell said
+        // “octosnap-qao:2” is ready at every capture. Its handler was connected before this
+        // one and has put its notice up by now, and takes it down, before a frame of it is
+        // drawn, once the request is withdrawn (D222).
+        this.#attentionId = global.display.connect('window-demands-attention', (_display, window) => {
+            if (isFloating(window)) window.unset_demands_attention();
+        });
     }
 
     stop(): void {
         if (this.#focusId !== 0) {
             global.display.disconnect(this.#focusId);
+            global.display.disconnect(this.#attentionId);
             this.#focusId = 0;
+            this.#attentionId = 0;
         }
         this.#previous = null;
         this.#lentTo = null;
@@ -181,6 +222,28 @@ export class CardFocus {
         if (previous === null) return false;
         previous.focus(global.get_current_time());
         return true;
+    }
+
+    /**
+     * Gives a window the user asked for, which has just opened, the keyboard that a card or a
+     * pin has kept from it.
+     *
+     * Mutter does it as the window opens, but not for one that something kept above would
+     * cover: any of it on 46, and most of it since 47. Cards and pins are kept above, so on 46
+     * the editor that Ctrl+E opens from a pin came up without the keyboard, and below the window
+     * that had it, until it was clicked (D232). With none of them up, what GNOME decided stands,
+     * and so it does under another application's that is kept above: it would be typed into unseen.
+     */
+    give(window: Meta.Window): void {
+        if (!isAskedFor(window) || window.has_focus()) return;
+        const above = global
+            .get_window_actors()
+            .map((actor: Meta.WindowActor) => actor.meta_window)
+            .filter((other): other is Meta.Window => other !== null && other.is_above());
+        if (!above.some(isFloating) || above.some(over => isHiddenBy(over, window))) return;
+        info(`"${window.get_title()}" is given the keyboard, which a window kept above had kept from it`);
+        window.raise();
+        window.focus(global.get_current_time());
     }
 
     /** What the keyboard should go back to. */

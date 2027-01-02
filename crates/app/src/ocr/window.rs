@@ -58,6 +58,7 @@ pub(crate) const KEYS: &[(&str, &str)] = &[
     ("<Shift>Return", "Previous Match"),
     ("<Control><Shift>c", "Copy All the Text"),
     ("Escape", "Close the Find Bar, Then the Window"),
+    ("<Control>w", "Close"),
 ];
 
 /// One open result window.
@@ -488,7 +489,7 @@ fn wire(results: &Rc<Results>, find: &gtk::ToggleButton, copy: &gtk::Button, ope
     });
     results.view.add_controller(motion);
 
-    // Ctrl+F and Ctrl+Shift+C ([`KEYS`]). Ctrl+C is left alone: it is the text view's own,
+    // Ctrl+F, Ctrl+W and Ctrl+Shift+C ([`KEYS`]). Ctrl+C is left alone: it is the text view's own,
     // and a window whose Ctrl+C ignored the selection would be the surprising one.
     let keys = gtk::EventControllerKey::new();
     let weak = Rc::downgrade(results);
@@ -499,6 +500,7 @@ fn wire(results: &Rc<Results>, find: &gtk::ToggleButton, copy: &gtk::Button, ope
         match key {
             gdk::Key::f if control => results.find(true),
             gdk::Key::C | gdk::Key::c if control && shift => results.copy(),
+            gdk::Key::w | gdk::Key::W if control => results.window.close(),
             gdk::Key::Return if results.search.is_search_mode() && shift => results.jump(false),
             gdk::Key::Escape if results.search.is_search_mode() => results.find(false),
             gdk::Key::Escape => results.window.close(),

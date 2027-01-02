@@ -12,6 +12,8 @@
 //! What is left here is [`Gray`]: the luminance, the resampling both halves of the engine
 //! need, and [`Gray::line_height`], which is how the detector decides its scale.
 
+use std::ops::Range;
+
 use crate::{Bounds, OcrError};
 
 /// A row needs this many ink pixels to count as carrying type. [P]
@@ -50,6 +52,11 @@ impl Gray {
     /// and a translucent one would be the compositor's own blend rather than something to
     /// un-multiply here. The same formula `crates/stitch` compares rows with.
     ///
+    /// Rounded by adding a half and cutting off, not with `round`: these are the first
+    /// instructions every pixel of a capture meets, the processors the build is for have no
+    /// rounding instruction, and `round` is a function call a pixel there. A test goes
+    /// through every colour there is and finds the same grey.
+    ///
     /// # Errors
     /// If the buffer is not exactly four bytes per pixel.
     pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Self, OcrError> {
@@ -64,7 +71,7 @@ impl Gray {
             .map(|p| {
                 let l =
                     0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2]);
-                l.round().clamp(0.0, 255.0) as u8
+                (l + 0.5) as u8
             })
             .collect();
         Self::new(width, height, pixels)
@@ -128,23 +135,40 @@ impl Gray {
         if (width, height) == (self.width, self.height) {
             return self.clone();
         }
+        self.resized_columns(width, height, 0..width)
+    }
+
+    /// The same, and only these columns of it: a long line is read in pieces, and scaled in
+    /// them.
+    #[must_use]
+    pub fn resized_columns(&self, width: u32, height: u32, columns: Range<u32>) -> Self {
+        let (width, height) = (width.max(1), height.max(1));
         let (ratio_x, ratio_y) =
             (f64::from(self.width) / f64::from(width), f64::from(self.height) / f64::from(height));
-        let mut pixels = Vec::with_capacity((width as usize) * (height as usize));
-        for y in 0..height {
-            // The half-pixel offset both ways: destination pixel `y` covers the source
-            // around `(y + 0.5) * ratio`, and source pixel centres sit at `y + 0.5`.
-            let (y0, fy) = split((f64::from(y) + 0.5) * ratio_y - 0.5, self.height);
-            let y1 = (y0 + 1).min(self.height - 1);
-            for x in 0..width {
+        // Where each column samples from is the same on every row, so it is worked out once.
+        let columns: Vec<(usize, usize, f64)> = columns
+            .map(|x| {
+                // The half-pixel offset both ways: destination pixel `x` covers the source
+                // around `(x + 0.5) * ratio`, and source pixel centres sit at `x + 0.5`.
                 let (x0, fx) = split((f64::from(x) + 0.5) * ratio_x - 0.5, self.width);
-                let x1 = (x0 + 1).min(self.width - 1);
-                let top = mix(self.at(x0, y0), self.at(x1, y0), fx);
-                let bottom = mix(self.at(x0, y1), self.at(x1, y1), fx);
-                pixels.push(mix_f(top, bottom, fy));
-            }
+                (x0 as usize, (x0 + 1).min(self.width - 1) as usize, fx)
+            })
+            .collect();
+        let row = |y: u32| {
+            let start = (y as usize) * (self.width as usize);
+            self.pixels.get(start..start + self.width as usize).unwrap_or_default()
+        };
+        let mut pixels = Vec::with_capacity(columns.len() * (height as usize));
+        for y in 0..height {
+            let (y0, fy) = split((f64::from(y) + 0.5) * ratio_y - 0.5, self.height);
+            let (above, below) = (row(y0), row((y0 + 1).min(self.height - 1)));
+            pixels.extend(columns.iter().map(|&(x0, x1, fx)| {
+                let top = mix(above[x0], above[x1], fx);
+                let bottom = mix(below[x0], below[x1], fx);
+                mix_f(top, bottom, fy)
+            }));
         }
-        Self { width, height, pixels }
+        Self { width: columns.len() as u32, height, pixels }
     }
 
     /// The part of the image inside `bounds`, clamped to what is there.
@@ -240,7 +264,8 @@ fn split(source: f64, limit: u32) -> (u32, f64) {
     if source <= 0.0 {
         return (0, 0.0);
     }
-    let whole = (source.floor() as u32).min(limit - 1);
+    // The cast cuts off what a floor would, for a number that is not negative.
+    let whole = (source as u32).min(limit - 1);
     (whole, source - f64::from(whole))
 }
 
@@ -248,8 +273,10 @@ fn mix(a: u8, b: u8, t: f64) -> f64 {
     f64::from(a) + (f64::from(b) - f64::from(a)) * t
 }
 
+/// Never below zero or above 255, being between two that are not. Rounded as
+/// [`Gray::from_rgba`] rounds, for the same reason.
 fn mix_f(a: f64, b: f64, t: f64) -> u8 {
-    (a + (b - a) * t).round().clamp(0.0, 255.0) as u8
+    (a + (b - a) * t + 0.5) as u8
 }
 
 #[cfg(test)]
@@ -320,6 +347,88 @@ mod tests {
         assert_eq!(page.crop(Bounds::new(36, 36, 20, 20)).map(|c| c.width()), Some(4));
         assert!(page.crop(Bounds::new(60, 0, 10, 10)).is_none());
         assert!(page.crop(Bounds::new(0, 0, 0, 10)).is_none());
+    }
+
+    /// [`Gray::resized`] as it was first written, a pixel at a time: what the models'
+    /// thresholds were tuned on, so the faster one has to give the same bytes.
+    fn resized_a_pixel_at_a_time(page: &Gray, width: u32, height: u32) -> Vec<u8> {
+        let split = |source: f64, limit: u32| {
+            if source <= 0.0 {
+                return (0, 0.0);
+            }
+            let whole = (source.floor() as u32).min(limit - 1);
+            (whole, source - f64::from(whole))
+        };
+        let ratio_x = f64::from(page.width()) / f64::from(width);
+        let ratio_y = f64::from(page.height()) / f64::from(height);
+        let mut pixels = Vec::new();
+        for y in 0..height {
+            let (y0, fy) = split((f64::from(y) + 0.5) * ratio_y - 0.5, page.height());
+            let y1 = (y0 + 1).min(page.height() - 1);
+            for x in 0..width {
+                let (x0, fx) = split((f64::from(x) + 0.5) * ratio_x - 0.5, page.width());
+                let x1 = (x0 + 1).min(page.width() - 1);
+                let top = mix(page.at(x0, y0), page.at(x1, y0), fx);
+                let bottom = mix(page.at(x0, y1), page.at(x1, y1), fx);
+                pixels.push((top + (bottom - top) * fy).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn a_page_is_resized_to_the_same_bytes_as_a_pixel_at_a_time() {
+        // Noise from a fixed seed: every pair of neighbours, and nothing to hide a slip in.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (from, to) in [
+            ((97, 61), (48, 48)),
+            ((97, 61), (311, 48)),
+            ((640, 21), (1463, 48)),
+            ((300, 200), (299, 201)),
+            ((1, 1), (7, 5)),
+            ((5, 1), (3, 4)),
+            ((64, 64), (1, 1)),
+            ((64, 48), (128, 96)),
+        ] {
+            let pixels = (0..from.0 * from.1).map(|_| (noise() >> 32) as u8).collect();
+            let page = Gray::new(from.0, from.1, pixels).expect("a page");
+            let fast = page.resized(to.0, to.1);
+            assert_eq!((fast.width(), fast.height()), to);
+            assert!(
+                fast.pixels() == resized_a_pixel_at_a_time(&page, to.0, to.1),
+                "{from:?} to {to:?} came out different"
+            );
+            let some = to.0 / 3..to.0 - to.0 / 4;
+            let part = page.resized_columns(to.0, to.1, some.clone());
+            assert_eq!((part.width(), part.height()), (some.len() as u32, to.1));
+            let (some, wide) = (some.start as usize..some.end as usize, to.0 as usize);
+            for (row, whole) in fast.pixels().chunks_exact(wide).enumerate() {
+                let start = row * some.len();
+                assert_eq!(part.pixels()[start..start + some.len()], whole[some.clone()]);
+            }
+        }
+    }
+
+    #[test]
+    fn every_colour_has_the_grey_that_rounding_gives_it() {
+        for red in 0..=255u8 {
+            let row: Vec<u8> = (0..=255u8)
+                .flat_map(|green| (0..=255u8).flat_map(move |blue| [red, green, blue, 255]))
+                .collect();
+            let grey = Gray::from_rgba(256, 256, &row).expect("a page");
+            for (pixel, found) in row.as_chunks::<4>().0.iter().zip(grey.pixels()) {
+                let l = 0.2126 * f32::from(pixel[0])
+                    + 0.7152 * f32::from(pixel[1])
+                    + 0.0722 * f32::from(pixel[2]);
+                assert_eq!(*found, l.round() as u8, "{pixel:?}");
+            }
+        }
     }
 
     #[test]

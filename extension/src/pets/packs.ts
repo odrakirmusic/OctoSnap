@@ -2,13 +2,16 @@
 
 /**
  * The pet packs on this machine (`spec/14` §14, D196): found, read and handed to the pets,
- * and read again when the user's folder changes.
+ * and read again when the user's folder changes. Turning the extension on reads nothing: a
+ * sheet is decoded on the main loop, and the extension is turned on again at every unlock.
+ * The first reading is when somebody wants the packs (`whenRead`), which is the pets coming
+ * out or Settings asking, or when the user's folder changes before that.
  *
  * Packs are in `octosnap/pets/<id>/` under the user's data folder and under each system
  * data folder, the user's first. Their files are read asynchronously, so a pack never holds
  * up a frame; `pack.ts` checks them and makes the pet. The user's folder and each pack in it
  * are watched, and a change is read a second after the last one, so a pack saved file by
- * file is read once. The system folders are read when the extension starts. Decoding a
+ * file is read once. The system folders are read with the first reading. Decoding a
  * sheet is the one part done on the main loop in one go, so a pack whose files have the
  * size and modification time they had last time is not decoded again (`packStamp.ts`).
  *
@@ -21,6 +24,7 @@ import GLib from 'gi://GLib';
 
 import { error, info } from '../log.js';
 import { setPackPets } from './art/index.js';
+import { FirstRead } from './firstRead.js';
 import { PACK_ID, PACK_LIMITS, type PackResult, readPack } from './pack.js';
 import type { PackListing } from './packWire.js';
 import { type FileStamp, StampCache, packKey } from './packStamp.js';
@@ -142,7 +146,21 @@ async function load(path: string, cancellable: Gio.Cancellable): Promise<Uint8Ar
 
 export class PetPacks {
     #listing: PackListing = { folder: userPackFolder(), pets: [], problems: [] };
-    #ready = false;
+    /** Done once the packs have been read; what waits for that (`firstRead.ts`). */
+    #first = new FirstRead(
+        (ms, then) => {
+            let timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+                timer = 0;
+                then();
+                return GLib.SOURCE_REMOVE;
+            });
+            return () => {
+                if (timer !== 0) GLib.source_remove(timer);
+                timer = 0;
+            };
+        },
+        () => info('the pet packs took too long: going on without them for now'),
+    );
     #cancellable: Gio.Cancellable | null = null;
     /** Each reading's number: one overtaken by a later one is thrown away. */
     #generation = 0;
@@ -153,10 +171,21 @@ export class PetPacks {
     /** Each pack's last result, by its files' sizes and times (`packStamp.ts`). */
     #decoded = new StampCache<PackResult>();
 
-    /** Reads the packs, and from then on watches the user's folder. */
+    /** Watches the user's folder. Nothing is read until `whenRead`, or a change in it. */
     start(): void {
         this.#running = true;
-        void this.#read();
+        this.#watch(this.#listing);
+    }
+
+    /**
+     * `null` once the packs have been read, even with none there. Until then, a promise for
+     * the first reading, which the first to ask starts, so that a pack's pet comes out
+     * with the rest rather than as Omni first. It resolves without the reading too, after
+     * two seconds, so that a folder that will not answer keeps nobody waiting, and on
+     * `stop`, so that nobody is left waiting at all.
+     */
+    whenRead(): Promise<void> | null {
+        return this.#first.wait(() => void this.#read());
     }
 
     /** Stops watching, forgets every pack, and takes their pets away. */
@@ -172,18 +201,13 @@ export class PetPacks {
         this.#listeners.clear();
         this.#decoded.clear();
         this.#listing = { folder: userPackFolder(), pets: [], problems: [] };
-        this.#ready = false;
         setPackPets([]);
+        this.#first.reset();
     }
 
     /** The packs as last read. */
     get listing(): PackListing {
         return this.#listing;
-    }
-
-    /** Whether the first reading is done, even with no packs at all. */
-    get ready(): boolean {
-        return this.#ready;
     }
 
     /** Calls `listener` after every reading; the function returned stops it. */
@@ -298,8 +322,7 @@ export class PetPacks {
         this.#decoded.keepOnly(read);
         this.#listing = listing;
         this.#watch(listing);
-        const first = !this.#ready;
-        this.#ready = true;
+        const first = !this.#first.isDone;
         setPackPets(listing.pets.map(p => p.pack.spec));
         if (first || listing.pets.length > 0 || listing.problems.length > 0)
             info(`pet packs: ${listing.pets.length} read, ${listing.problems.length} left out`);
@@ -310,6 +333,7 @@ export class PetPacks {
                 error('a pet packs listener failed', e);
             }
         }
+        this.#first.done();
     }
 
     /** Watches the user's folder and every pack in it; the system folders are not watched. */

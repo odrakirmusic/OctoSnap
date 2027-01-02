@@ -62,7 +62,7 @@ impl Source {
 /// Whether a script's pack is on disk.
 ///
 /// Asked of the directory rather than of an engine, and that is the point: two `stat`s,
-/// no ONNX Runtime and no 4.8 MB model loaded. The settings page and the capture path both
+/// and no 4.8 MB model loaded. The settings page and the capture path both
 /// need this answer *before* they promise the user anything, and neither of them can spend
 /// a tenth of a second of the main loop on it (`docs/decisions.md` D97).
 #[must_use]
@@ -98,7 +98,7 @@ pub struct Available {
 /// The recognition models are PaddlePaddle's own ONNX exports of PP-OCRv5 mobile, which is
 /// the newest line they publish in ONNX and the only source under an obviously compatible
 /// licence (Apache-2.0) that is not somebody's re-upload. `spec/07` §2.1's "30+ languages"
-/// is what these five scripts between them read: the Latin pack covers the Western
+/// is what these six scripts between them read: the Latin pack covers the Western
 /// European languages, Cyrillic the Slavic ones, and so on.
 #[must_use]
 pub fn all() -> Vec<Available> {
@@ -118,6 +118,14 @@ pub fn all() -> Vec<Available> {
             "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
             148_345,
             "5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e",
+        ),
+        (
+            Script::Korean,
+            "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/main/",
+            13_418_787,
+            "92f0b7785e64fc9090106a241cf4c1eb97472824558272751b88a2a4476d3a08",
+            96_039,
+            "f757fa1c40e99edcf27e9cce879b93eb2a51fa46f5ef39095689b8c37dd75998",
         ),
         (
             Script::Cyrillic,

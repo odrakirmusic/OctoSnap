@@ -25,7 +25,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -35,7 +35,7 @@ use rgb::{ComponentBytes, RGBA8};
 use serde::{Deserialize, Serialize};
 
 use crate::gif_edit::{FrameTime, Timeline, TrimOptions};
-use crate::pipeline::Frame;
+use crate::pipeline::{Frame, Spare};
 
 /// What a reel's directory ends in: `<id>.reel`, beside the captures in the spool.
 pub const EXTENSION: &str = "reel";
@@ -93,6 +93,20 @@ pub enum ReelError {
     Panicked,
 }
 
+impl ReelError {
+    /// What went wrong, for somebody who did not ask about files: a full disk in plain words,
+    /// and anything else as the error says it.
+    #[must_use]
+    pub fn plainly(&self) -> String {
+        match self {
+            Self::Write { source, .. } if source.kind() == std::io::ErrorKind::StorageFull => {
+                "There is no space left on the disk.".to_owned()
+            }
+            other => other.to_string(),
+        }
+    }
+}
+
 /// How a recording's frames were taken, and how its GIF is to be written:
 /// `recording.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +146,9 @@ pub struct Kept {
     pub duration: Duration,
     /// What the frames take on disk.
     pub bytes: u64,
+    /// Why the recording ends before it was stopped, when a frame could not be written: the
+    /// ones before it are kept, and whoever recorded has to be told that there are no more.
+    pub cut_short: Option<String>,
 }
 
 /// A frame for a worker to write.
@@ -149,28 +166,57 @@ pub struct Writer {
     dir: PathBuf,
     /// Set by [`Self::abort`]: the collector stops at its next frame.
     cancelled: Arc<AtomicBool>,
+    /// When the recording was last seen ([`Self::seen_until`]).
+    until: Arc<AtomicU64>,
+    spare: Spare,
     collector: Option<JoinHandle<Result<Kept, ReelError>>>,
 }
 
 impl Writer {
     /// Starts keeping `frames` in `dir`, which is made, with `recorded` said in it first
     /// -- so the frames of a recording the app never stopped can still be read.
+    ///
+    /// A reel already there is what a recording to the same name left when it was interrupted,
+    /// which `octosnap record -o` can be. It goes first: its frames past the new recording's
+    /// last would be taken for the new one's, and fail it when they are another size.
     pub fn start(
         dir: &Path,
         recorded: Recorded,
         frames: Receiver<Frame>,
     ) -> Result<Self, ReelError> {
-        std::fs::create_dir_all(dir)
-            .map_err(|source| ReelError::Write { path: dir.to_path_buf(), source })?;
+        let failed = |source| ReelError::Write { path: dir.to_path_buf(), source };
+        if is_reel(dir) {
+            std::fs::remove_dir_all(dir).map_err(failed)?;
+        }
+        std::fs::create_dir_all(dir).map_err(failed)?;
         write_recorded(dir, &recorded)?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
+        let until = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&until);
+        let spare = Spare::default();
+        let done = spare.clone();
         let at = dir.to_path_buf();
         let collector = std::thread::Builder::new()
             .name("reel-collect".into())
-            .spawn(move || collect(&at, recorded, &frames, &stop))
+            .spawn(move || collect(&at, recorded, &frames, &stop, &seen, &done))
             .map_err(|source| ReelError::Write { path: dir.to_path_buf(), source })?;
-        Ok(Self { dir: dir.to_path_buf(), cancelled, collector: Some(collector) })
+        Ok(Self { dir: dir.to_path_buf(), cancelled, until, spare, collector: Some(collector) })
+    }
+
+    /// Where the frames go once they are written, for whoever sends them to use again.
+    #[must_use]
+    pub fn spare(&self) -> Spare {
+        self.spare.clone()
+    }
+
+    /// Where whoever sends the frames says when it last saw the screen, in milliseconds from
+    /// the first frame, when that is later than the last frame it sent: a frame that shows
+    /// what the one before did need not be sent, and still lengthens the recording. Read once
+    /// the channel has closed.
+    #[must_use]
+    pub fn seen_until(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.until)
     }
 
     /// Waits for every frame to be written and says when the recording ended. The frame
@@ -214,13 +260,16 @@ fn collect(
     mut recorded: Recorded,
     frames: &Receiver<Frame>,
     cancelled: &AtomicBool,
+    until: &AtomicU64,
+    spare: &Spare,
 ) -> Result<Kept, ReelError> {
     let mut workers: Vec<Worker> = Vec::with_capacity(WORKERS);
     for n in 0..WORKERS {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(QUEUED);
+        let done = spare.clone();
         let worker = std::thread::Builder::new()
             .name(format!("reel-write-{n}"))
-            .spawn(move || write_frames(&rx))
+            .spawn(move || write_frames(&rx, &done))
             .map_err(|source| ReelError::Write { path: dir.to_path_buf(), source })?;
         workers.push((tx, worker));
     }
@@ -234,8 +283,12 @@ fn collect(
         last_pts = frame.pts;
         // A still screen is most of a recording: `videorate` repeats the last frame to
         // keep its rate, and the compositor sends one every keepalive besides. Comparing
-        // costs a fraction of a millisecond; writing it again would cost a PNG.
-        if previous.as_ref().is_some_and(|before| before.buf() == frame.image.buf()) {
+        // costs a fraction of a millisecond; writing it again would cost a PNG. As bytes:
+        // pixel by pixel was two and a half times as long.
+        let same =
+            |before: &Arc<ImgVec<RGBA8>>| before.buf().as_bytes() == frame.image.buf().as_bytes();
+        if previous.as_ref().is_some_and(same) {
+            spare.give(frame.image);
             continue;
         }
         let image = Arc::new(frame.image);
@@ -247,7 +300,9 @@ fn collect(
         if workers[worker].0.send(job).is_err() {
             break;
         }
-        previous = Some(image);
+        if let Some(before) = previous.replace(image) {
+            spare.give_shared(before);
+        }
         kept += 1;
     }
     let (senders, handles): (Vec<_>, Vec<_>) = workers.into_iter().unzip();
@@ -277,10 +332,18 @@ fn collect(
         remove(dir);
         return Err(ReelError::Empty);
     }
-    let end_ms = ms(last_pts) + recorded.frame_ms();
+    // The channel is closed, so the graph has stopped and has said its last.
+    let end_ms = ms(last_pts).max(until.load(Ordering::Acquire)) + recorded.frame_ms();
     recorded.end_ms = Some(end_ms);
     write_recorded(dir, &recorded)?;
-    Ok(Kept { dir: dir.to_path_buf(), taken, kept, duration: Duration::from_millis(end_ms), bytes })
+    Ok(Kept {
+        dir: dir.to_path_buf(),
+        taken,
+        kept,
+        duration: Duration::from_millis(end_ms),
+        bytes,
+        cut_short: None,
+    })
 }
 
 /// What is left of a recording a frame could not be written for (a full disk, an I/O
@@ -339,21 +402,26 @@ fn keep_written(
         kept: whole as u64,
         duration: Duration::from_millis(end_ms),
         bytes,
+        cut_short: Some(failed.plainly()),
     })
 }
 
 /// A worker: writes each frame it is handed as a PNG, and says how many bytes that took.
-fn write_frames(jobs: &Receiver<Job>) -> Result<u64, ReelError> {
+fn write_frames(jobs: &Receiver<Job>, spare: &Spare) -> Result<u64, ReelError> {
     let mut bytes = 0;
+    // One for all of them: see `Spare`.
+    let mut png = Vec::new();
     for job in jobs {
-        bytes += write_png(&job.path, &job.image)?;
+        bytes += write_png(&job.path, &job.image, &mut png)?;
+        spare.give_shared(job.image);
     }
     Ok(bytes)
 }
 
 /// One frame as a PNG: lossless, the fast deflate, and the Up filter, which reads back the
 /// fastest of the five and within a tenth of the best on screen content ([P] 2026-09-24).
-fn write_png(path: &Path, image: &ImgVec<RGBA8>) -> Result<u64, ReelError> {
+/// `bytes` is where it is put together, and holds it afterwards.
+fn write_png(path: &Path, image: &ImgVec<RGBA8>, bytes: &mut Vec<u8>) -> Result<u64, ReelError> {
     let encode = |source| ReelError::Encode { path: path.to_path_buf(), source };
     let (width, height) = (u32::try_from(image.width()), u32::try_from(image.height()));
     let (Ok(width), Ok(height)) = (width, height) else {
@@ -363,9 +431,9 @@ fn write_png(path: &Path, image: &ImgVec<RGBA8>) -> Result<u64, ReelError> {
             expected: "at most 4294967295 wide".into(),
         });
     };
-    let mut bytes = Vec::with_capacity(image.buf().len());
+    bytes.clear();
     {
-        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        let mut encoder = png::Encoder::new(&mut *bytes, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
@@ -380,7 +448,7 @@ fn write_png(path: &Path, image: &ImgVec<RGBA8>) -> Result<u64, ReelError> {
     // a `.png.part` the reader does not list, never a short file under a frame's name,
     // which every later read of the reel would fail on.
     let part = path.with_extension("png.part");
-    let placed = std::fs::write(&part, &bytes).and_then(|()| std::fs::rename(&part, path));
+    let placed = std::fs::write(&part, &*bytes).and_then(|()| std::fs::rename(&part, path));
     if let Err(source) = placed {
         let _ = std::fs::remove_file(&part);
         return Err(ReelError::Write { path: path.to_path_buf(), source });
@@ -687,8 +755,8 @@ mod tests {
         let dir = scratch("unfinished");
         std::fs::create_dir_all(&dir).unwrap();
         write_recorded(&dir, &recorded(25)).unwrap();
-        write_png(&dir.join(name(0, 0)), &frame(0, 25, 1).image).unwrap();
-        write_png(&dir.join(name(1, 40)), &frame(1, 25, 2).image).unwrap();
+        write_png(&dir.join(name(0, 0)), &frame(0, 25, 1).image, &mut Vec::new()).unwrap();
+        write_png(&dir.join(name(1, 40)), &frame(1, 25, 2).image, &mut Vec::new()).unwrap();
         std::fs::write(dir.join("notes.txt"), "not a frame").unwrap();
         let reel = Reel::open(&dir).unwrap();
         let times: Vec<(u64, u64)> =
@@ -708,6 +776,25 @@ mod tests {
         drop(tx);
         writer.abort();
         assert!(!dir.exists());
+    }
+
+    /// A screen that stood still after its last frame was sent, and was seen to: the
+    /// recording lasts until it was seen, and the last frame is held until then.
+    #[test]
+    fn a_recording_ends_when_it_was_last_seen_and_not_at_its_last_frame() {
+        let dir = scratch("seen");
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let writer = Writer::start(&dir, recorded(10), rx).unwrap();
+        tx.send(frame(0, 10, 7)).unwrap();
+        tx.send(frame(1, 10, 9)).unwrap();
+        let until = writer.seen_until();
+        until.store(3_000, Ordering::Release);
+        drop(tx);
+        let kept = writer.finish().unwrap();
+        assert_eq!(kept.duration, Duration::from_millis(3_100));
+        let reel = Reel::open(&dir).unwrap();
+        assert_eq!(reel.timeline().frames[1].delay_ms, 3_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// No frame at all is an error the recorder can name, not an empty reel left behind.
@@ -791,9 +878,49 @@ mod tests {
         drop(tx);
         let kept = writer.finish().unwrap();
         assert_eq!((kept.kept, kept.duration), (3, Duration::from_millis(300)));
+        assert!(kept.cut_short.is_some_and(|why| why.contains("000003-00000300.png")));
         let reel = Reel::open(&dir).unwrap();
         assert_eq!(reel.len(), 3, "nothing after the frame that failed");
         assert_eq!(reel.recorded().end_ms, Some(300));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_disk_is_said_in_plain_words() {
+        let failed = |source| ReelError::Write { path: "/x".into(), source };
+        let full = failed(std::io::Error::from_raw_os_error(28));
+        assert_eq!(full.plainly(), "There is no space left on the disk.");
+        let denied = failed(std::io::Error::from_raw_os_error(13));
+        assert_eq!(denied.plainly(), denied.to_string());
+    }
+
+    /// A recording to the name of one that was interrupted has its own frames and no other's.
+    #[test]
+    fn what_an_interrupted_recording_left_is_not_in_the_next() {
+        let dir = scratch("again");
+        let record = |frames: usize, size: u32| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(8);
+            let how = Recorded { width: size, height: size, ..recorded(10) };
+            let writer = Writer::start(&dir, how, rx).unwrap();
+            for i in 0..frames {
+                let pixels = vec![RGBA8::new((i * 20) as u8, 0, 0, 255); (size * size) as usize];
+                let image = ImgVec::new(pixels, size as usize, size as usize);
+                tx.send(Frame { index: i, pts: i as f64 / 10.0, image }).unwrap();
+            }
+            drop(tx);
+            writer.finish().unwrap()
+        };
+        record(6, 8);
+        assert_eq!(record(2, 4).kept, 2);
+        let reel = Reel::open(&dir).unwrap();
+        assert_eq!(reel.len(), 2, "the four frames past them went");
+        assert!((0..2).all(|i| reel.read(i, &mut Vec::new()).is_ok()));
+
+        // A folder of that name that is no reel is somebody's, and nothing in it is removed.
+        std::fs::remove_file(dir.join(RECORDED)).unwrap();
+        std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+        record(1, 4);
+        assert!(dir.join("notes.txt").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -821,7 +948,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name(0, 0));
         let image = frame(0, 10, 7).image;
-        let bytes = write_png(&path, &image).unwrap();
+        let bytes = write_png(&path, &image, &mut Vec::new()).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes);
         assert!(!path.with_extension("png.part").exists());
         std::fs::remove_dir_all(&dir).unwrap();

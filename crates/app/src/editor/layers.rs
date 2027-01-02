@@ -9,8 +9,8 @@
 //! icon, what it says or what it is, and two toggles, the eye and the lock. Selecting rows
 //! selects the marks, and the canvas's selection selects rows; dragging a row onto another,
 //! or Alt+Up and Alt+Down, moves its mark among its group. Every edit is one undo step, and
-//! the list is built again from the document after every edit, an undo's too, so it can
-//! never say something the canvas does not.
+//! the list is read off the document again after every edit, an undo's too, and built
+//! again where it differs, so it can never say something the canvas does not.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -32,8 +32,8 @@ pub struct LayersPanel {
     pub split: RefCell<Option<adw::OverlaySplitView>>,
     pub toggle: RefCell<Option<gtk::ToggleButton>>,
     list: RefCell<Option<gtk::ListBox>>,
-    /// The marks the rows stand for, in the rows' order.
-    rows: RefCell<Vec<ObjectId>>,
+    /// What the rows were built from, in their order.
+    rows: RefCell<Vec<Shown>>,
     /// True while the rows are written from the document or the canvas, so their own
     /// handlers do not write back.
     syncing: Cell<bool>,
@@ -42,6 +42,34 @@ pub struct LayersPanel {
     editor: RefCell<Weak<Editor>>,
     /// True while the rows' places are waiting to be logged (`log_rows`).
     logging: Rc<Cell<bool>>,
+}
+
+/// All that a mark's row is built from, besides its place in the list: what it shows, and
+/// what its buttons hold. Rows that compare equal are rows that need not be built again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shown {
+    id: ObjectId,
+    icon: &'static str,
+    label: String,
+    hidden: bool,
+    /// Whether the eye can close: a redaction is always drawn (`layers::hideable`).
+    hideable: bool,
+    locked: bool,
+    lockable: bool,
+}
+
+impl Shown {
+    fn of(object: &Object) -> Self {
+        Self {
+            id: object.id,
+            icon: icon_of(object),
+            label: layers::label(object),
+            hidden: object.hidden,
+            hideable: layers::hideable(object),
+            locked: object.locked,
+            lockable: object.grips() != octosnap_scene::Grips::None,
+        }
+    }
 }
 
 impl std::fmt::Debug for LayersPanel {
@@ -164,32 +192,48 @@ impl Editor {
         }
     }
 
-    /// The rows, built again from the document. Only while the panel shows: it is built
+    /// The rows, from the document. Only while the panel shows: it is brought up to date
     /// when it is shown.
+    ///
+    /// Built again only when what they are built from has changed. This runs after every
+    /// edit and on every step of a slider's drag, and a move, a resize or a recolour
+    /// changes nothing a row holds, while a row is a box, an icon, a label, two buttons
+    /// and a drag source to make, a few milliseconds of it at twenty or thirty marks.
     pub(super) fn refresh_layers(&self) {
         if !self.layers_panel_open() {
             return;
         }
         let Some(list) = self.layers.list.borrow().clone() else { return };
         let Some(scene) = self.canvas.scene() else { return };
-        let editor = self.layers.editor.borrow().clone();
-        self.layers.syncing.set(true);
-        list.remove_all();
-        let rows = layers::rows(&scene);
-        let selection = self.canvas.selection();
-        for (index, id) in rows.iter().enumerate() {
-            let Some(object) = scene.get(*id) else { continue };
-            let row = layer_row(&editor, object, index);
-            list.append(&row);
-            if selection.contains(id) && row.is_selectable() {
-                list.select_row(Some(&row));
+        let rows: Vec<Shown> = layers::rows(&scene)
+            .into_iter()
+            .filter_map(|id| scene.get(id))
+            .map(Shown::of)
+            .collect();
+        let count = rows.len();
+        let hidden = rows.iter().filter(|row| row.hidden).count();
+        let locked = rows.iter().filter(|row| row.locked).count();
+        if *self.layers.rows.borrow() == rows {
+            self.layers_follow_selection();
+        } else {
+            self.layers.syncing.set(true);
+            list.remove_all();
+            let editor = self.layers.editor.borrow().clone();
+            let selection = self.canvas.selection();
+            for (index, shown) in rows.iter().enumerate() {
+                let row = layer_row(&editor, shown, index);
+                list.append(&row);
+                if selection.contains(&shown.id) && row.is_selectable() {
+                    list.select_row(Some(&row));
+                }
             }
+            *self.layers.rows.borrow_mut() = rows;
+            self.layers.syncing.set(false);
+            // The eyes and locks. A tool's icon is on the toolbar, so it is held already.
+            crate::icons::hold_named(&list, &ROW_ICONS);
         }
-        let hidden = rows.iter().filter(|id| scene.get(**id).is_some_and(|o| o.hidden)).count();
-        let locked = rows.iter().filter(|id| scene.get(**id).is_some_and(|o| o.locked)).count();
-        *self.layers.rows.borrow_mut() = rows;
-        self.layers.syncing.set(false);
-        info!(rows = self.layers.rows.borrow().len(), hidden, locked, "layers listed");
+        // Read by `editor-test.sh`, after every edit whether the rows were built or kept.
+        info!(rows = count, hidden, locked, "layers listed");
         self.log_rows(&list);
     }
 
@@ -200,9 +244,9 @@ impl Editor {
         }
         let Some(list) = self.layers.list.borrow().clone() else { return };
         let selection = self.canvas.selection();
-        let rows = self.layers.rows.borrow().clone();
+        let ids = self.layers_ids();
         self.layers.syncing.set(true);
-        for (index, id) in rows.iter().enumerate() {
+        for (index, id) in ids.iter().enumerate() {
             let Some(row) = i32::try_from(index).ok().and_then(|i| list.row_at_index(i)) else {
                 continue;
             };
@@ -215,19 +259,24 @@ impl Editor {
         self.layers.syncing.set(false);
     }
 
+    /// The marks the rows stand for, in the rows' order.
+    fn layers_ids(&self) -> Vec<ObjectId> {
+        self.layers.rows.borrow().iter().map(|row| row.id).collect()
+    }
+
     /// The marks of the selected rows.
     fn layers_selected(&self, list: &gtk::ListBox) -> Vec<ObjectId> {
         let rows = self.layers.rows.borrow();
         list.selected_rows()
             .iter()
             .filter_map(|row| usize::try_from(row.index()).ok().and_then(|i| rows.get(i)))
-            .copied()
+            .map(|row| row.id)
             .collect()
     }
 
     /// The mark of row `from` put where row `to` is, among its group (a drop).
     fn move_layer(&self, from: usize, to: usize) {
-        let Some(id) = self.layers.rows.borrow().get(from).copied() else { return };
+        let Some(id) = self.layers.rows.borrow().get(from).map(|row| row.id) else { return };
         let Some(scene) = self.canvas.scene() else { return };
         let commands = layers::move_to(&scene, id, to);
         if commands.is_empty() {
@@ -305,7 +354,7 @@ impl Editor {
         let last = Cell::new(None::<(i32, i32)>);
         let still = Cell::new(0_u32);
         let logging = self.layers.logging.clone();
-        let ids = self.layers.rows.borrow().clone();
+        let ids = self.layers_ids();
         list.add_tick_callback(move |list, _| {
             let root = list.root();
             let bounds = |widget: &gtk::Widget| {
@@ -360,29 +409,37 @@ impl Editor {
     }
 }
 
+/// What a row's two buttons show, whichever way each stands.
+const ROW_ICONS: [&str; 4] = [
+    "view-reveal-symbolic",
+    "view-conceal-symbolic",
+    "changes-allow-symbolic",
+    "changes-prevent-symbolic",
+];
+
 /// A mark's row: its icon, its label, the eye and the lock; a drag source, and a drop
 /// target for the others.
-fn layer_row(editor: &Weak<Editor>, object: &Object, index: usize) -> gtk::ListBoxRow {
+fn layer_row(editor: &Weak<Editor>, shown: &Shown, index: usize) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     line.set_margin_start(6);
     line.set_margin_end(2);
-    let icon = gtk::Image::from_icon_name(icon_of(object));
-    let name = gtk::Label::new(Some(&layers::label(object)));
+    let icon = gtk::Image::from_icon_name(shown.icon);
+    let name = gtk::Label::new(Some(&shown.label));
     name.set_xalign(0.0);
     name.set_hexpand(true);
     name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    if object.hidden && layers::hideable(object) {
+    if shown.hidden && shown.hideable {
         icon.add_css_class("dim-label");
         name.add_css_class("dim-label");
     }
     line.append(&icon);
     line.append(&name);
-    let id = object.id;
+    let id = shown.id;
 
     // Buttons, not toggles: a toggle shows its "on" as a pressed background, and every
     // row's eye would be pressed. The icon is the state, and a click asks for the other.
-    let eye = gtk::Button::from_icon_name(if object.hidden {
+    let eye = gtk::Button::from_icon_name(if shown.hidden {
         "view-conceal-symbolic"
     } else {
         "view-reveal-symbolic"
@@ -393,8 +450,8 @@ fn layer_row(editor: &Weak<Editor>, object: &Object, index: usize) -> gtk::ListB
     // The click rebuilds the list and destroys the button. Focused, it would hand the focus
     // on as it went, and the list selected a row nobody clicked.
     eye.set_focus_on_click(false);
-    if layers::hideable(object) {
-        let (hidden, action) = (object.hidden, if object.hidden { "Show" } else { "Hide" });
+    if shown.hideable {
+        let (hidden, action) = (shown.hidden, if shown.hidden { "Show" } else { "Hide" });
         eye.set_tooltip_text(Some(action));
         eye.update_property(&[gtk::accessible::Property::Label(action)]);
         let editor = editor.clone();
@@ -412,7 +469,7 @@ fn layer_row(editor: &Weak<Editor>, object: &Object, index: usize) -> gtk::ListB
     }
     line.append(&eye);
 
-    let locked = object.locked;
+    let locked = shown.locked;
     let lock = gtk::Button::from_icon_name(if locked {
         "changes-prevent-symbolic"
     } else {
@@ -429,7 +486,7 @@ fn layer_row(editor: &Weak<Editor>, object: &Object, index: usize) -> gtk::ListB
     let action = if locked { "Unlock" } else { "Lock" };
     lock.set_tooltip_text(Some(action));
     lock.update_property(&[gtk::accessible::Property::Label(action)]);
-    lock.set_sensitive(object.grips() != octosnap_scene::Grips::None);
+    lock.set_sensitive(shown.lockable);
     {
         let editor = editor.clone();
         lock.connect_clicked(move |_| {
@@ -441,7 +498,7 @@ fn layer_row(editor: &Weak<Editor>, object: &Object, index: usize) -> gtk::ListB
     line.append(&lock);
     row.set_child(Some(&line));
     // A locked mark is never the selection (D162): its row is not either.
-    row.set_selectable(!object.locked);
+    row.set_selectable(!shown.locked);
 
     // A row is dragged by its index, and dropped on another's.
     let source = gtk::DragSource::new();
@@ -494,5 +551,89 @@ fn icon_of(object: &Object) -> &'static str {
         Some(tool) => tool.icon(),
         None if matches!(object.geometry, Geometry::Image { .. }) => "image-x-generic-symbolic",
         None => "image-missing-symbolic",
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use octosnap_scene::object::TextAlign;
+    use octosnap_scene::style::TextStyle;
+    use octosnap_scene::{Base, Bounds, Point, Rgba, Scene, Style};
+
+    fn mark(z: i32, geometry: Geometry) -> Object {
+        Object::new(z, 0, Style::new(Rgba::new(1.0, 0.0, 0.0, 1.0), 3, false), geometry)
+    }
+
+    fn rows(scene: &Scene) -> Vec<Shown> {
+        layers::rows(scene).into_iter().filter_map(|id| scene.get(id)).map(Shown::of).collect()
+    }
+
+    fn document() -> Scene {
+        let mut scene = Scene::new(Base::new("base.png", 800.0, 600.0, 1.0));
+        let bounds = Bounds::new(10.0, 10.0, 100.0, 50.0);
+        scene.add(mark(1, Geometry::Rect { bounds, filled: false, radius: 0.0 }));
+        scene.add(mark(
+            2,
+            Geometry::Text {
+                pos: Point::new(5.0, 5.0),
+                text: "Total".to_owned(),
+                style: TextStyle::default(),
+                font_size: 24.0,
+                align: TextAlign::Start,
+                width: None,
+                tail: None,
+                ink: None,
+                background: None,
+            },
+        ));
+        scene
+    }
+
+    /// Changes the first mark the list shows, the label, and asks for its rows again.
+    fn after(change: impl FnOnce(&mut Object)) -> (Vec<Shown>, Vec<Shown>) {
+        let mut scene = document();
+        let before = rows(&scene);
+        let id = before[0].id;
+        change(scene.get_mut(id).unwrap());
+        (before, rows(&scene))
+    }
+
+    #[test]
+    fn a_move_or_a_recolour_leaves_the_rows_as_they_are() {
+        let (before, moved) = after(|o| {
+            if let Geometry::Text { pos, font_size, .. } = &mut o.geometry {
+                *pos = Point::new(300.0, 200.0);
+                *font_size = 48.0;
+            }
+        });
+        assert_eq!(before, moved);
+        let (before, recoloured) = after(|o| {
+            o.style.color = Rgba::new(0.0, 0.0, 1.0, 1.0);
+            o.style.size = 5;
+        });
+        assert_eq!(before, recoloured);
+    }
+
+    #[test]
+    fn a_rename_a_hide_a_lock_or_a_new_order_changes_them() {
+        let (before, renamed) = after(|o| {
+            if let Geometry::Text { text, .. } = &mut o.geometry {
+                "Subtotal".clone_into(text);
+            }
+        });
+        assert_ne!(before, renamed);
+        let (before, hidden) = after(|o| o.hidden = true);
+        assert_ne!(before, hidden);
+        let (before, locked) = after(|o| o.locked = true);
+        assert_ne!(before, locked);
+        // The rectangle brought above the label, which takes its place in the list.
+        let mut scene = document();
+        let before = rows(&scene);
+        scene.get_mut(before[1].id).unwrap().z = 3;
+        let reordered = rows(&scene);
+        assert_eq!(reordered[0], before[1]);
+        assert_ne!(before, reordered);
     }
 }

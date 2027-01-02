@@ -139,10 +139,12 @@ pub fn present(app: &adw::Application) {
         }
         dialog.add(part);
     }
+    crate::prefs::close_on_ctrl_w(&dialog);
     let parent = app.active_window();
     // Read by `editor-test.sh`.
     info!(sections = sections.len(), rows, over = parent.is_some(), "shortcuts dialog");
     dialog.present(parent.as_ref());
+    crate::icons::hold_dialog(&dialog);
 }
 
 #[cfg(test)]

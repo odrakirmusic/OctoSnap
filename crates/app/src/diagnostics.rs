@@ -8,10 +8,10 @@
 //!   `$XDG_STATE_HOME/octosnap/app.log`. The journal is where a developer looks; it is
 //!   not somewhere a sandboxed app can read, and not somewhere a person filing an issue
 //!   should have to learn to look.
-//! - **A marker that says a run is in progress.** Written at startup, removed at a clean
-//!   exit. Found at the next startup, it means the last run ended without one -- a panic,
-//!   a crash in a library, a kill -- so that run's log is kept as `crash-<when>.log`
-//!   instead of being rotated away, and the app offers the report.
+//! - **A marker that says a run is in progress.** Written once the app has its name
+//!   ([`start_run`]), removed at a clean exit. Found at the next start, it means the last
+//!   run ended without one -- a panic, a crash in a library, a kill -- so that run's log is
+//!   kept as `crash-<when>.log` instead of being rotated away, and the app offers the report.
 //! - **The report.** One plain-text file, written where the person chooses, with what an
 //!   issue needs: the versions, the session, the monitors, the settings, this run's log,
 //!   the last crash's log and the extension's recent lines. Plain text, so it can be read
@@ -20,7 +20,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use gtk::gio;
 use gtk::glib;
@@ -53,6 +53,82 @@ pub fn directory() -> PathBuf {
     glib::user_state_dir().join("octosnap")
 }
 
+/// This run.
+#[derive(Debug)]
+struct Run {
+    dir: PathBuf,
+    /// What its marker says: when it began.
+    began: String,
+    log: Option<LogFile>,
+    crashed: Option<PathBuf>,
+}
+
+static RUN: OnceLock<Run> = OnceLock::new();
+
+/// Begins this run: its marker, its log file, and what becomes of the last run's log.
+/// `replaces` is a new release taking the running one's place (D170), whose marker is no
+/// crash's.
+///
+/// For the process that has the app's name, and no other (D218). This was the first thing
+/// `main` did, so a second start beside the running app, at a login that both starts and
+/// activates it, took that one's marker for a crash and its log for the crash's, and a new
+/// release that did not get the name would have. Still before GTK starts: a run that ends
+/// there has crashed as well.
+pub fn start_run(replaces: bool) {
+    let dir = directory();
+    let began = stamp(&chrono::Local::now());
+    let crashed = match begin(&dir, &began, replaces) {
+        Ok(begun) => begun.crashed,
+        Err(e) => {
+            warn!(dir = %dir.display(), "no log file this run: {e}");
+            return;
+        }
+    };
+    let log = LogFile::open(&dir).ok();
+    let run = RUN.get_or_init(|| Run { dir, began, log, crashed });
+    if let Some(crash) = &run.crashed {
+        warn!(log = %crash.display(), "the last run did not end cleanly; its log is kept");
+    }
+}
+
+/// The last run's log, if that run crashed.
+#[must_use]
+pub fn crashed() -> Option<&'static Path> {
+    RUN.get().and_then(|run| run.crashed.as_deref())
+}
+
+/// This run ends, or hands over to a new release that is starting in its place.
+pub fn end_run() {
+    if let Some(run) = RUN.get() {
+        end(&run.dir, &run.began);
+    }
+}
+
+/// This run goes on after [`end_run`]: the new release did not take its place.
+pub fn resume_run() {
+    if let Some(run) = RUN.get() {
+        resume(&run.dir, &run.began);
+    }
+}
+
+/// `tracing`'s writer for this run's log file. What is logged before [`start_run`] goes to
+/// the journal alone.
+#[derive(Debug)]
+pub struct RunLog;
+
+impl Write for RunLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match RUN.get().and_then(|run| run.log.clone()) {
+            Some(mut log) => log.write(buf),
+            None => Ok(buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        RUN.get().and_then(|run| run.log.clone()).map_or(Ok(()), |mut log| log.flush())
+    }
+}
+
 /// What [`begin`] found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Begun {
@@ -61,17 +137,18 @@ pub struct Begun {
 }
 
 /// Starts a run's bookkeeping in `dir`: keeps or rotates the last run's log, and writes
-/// the marker. `now` names a crash log, so it has to sort in time order.
+/// the marker. `now` names a crash log, so it has to sort in time order. A marker that is
+/// there although the run `replaces` that one is of a release that is ending.
 ///
 /// # Errors
 /// When `dir` cannot be created or written. The app runs without a log file then; the
 /// journal still has every line.
-pub fn begin(dir: &Path, now: &str) -> io::Result<Begun> {
+pub fn begin(dir: &Path, now: &str, replaces: bool) -> io::Result<Begun> {
     fs::create_dir_all(dir)?;
     let log = dir.join(LOG);
     let marker = dir.join(MARKER);
     let mut begun = Begun::default();
-    if marker.exists() {
+    if marker.exists() && !replaces {
         // The marker holds the time the crashed run started, which names its log better
         // than the time this one noticed. An unreadable marker still means a crash.
         let started = fs::read_to_string(&marker).unwrap_or_default();
@@ -90,46 +167,30 @@ pub fn begin(dir: &Path, now: &str) -> io::Result<Begun> {
     Ok(begun)
 }
 
-/// Ends a run cleanly: the next [`begin`] rotates this run's log instead of keeping it.
-pub fn end(dir: &Path) {
-    match fs::remove_file(dir.join(MARKER)) {
+/// Ends the run that began at `began` cleanly: the next [`begin`] rotates its log instead of
+/// keeping it. A marker that says another time is of the release that took its place, and
+/// stays.
+pub fn end(dir: &Path, began: &str) {
+    let marker = dir.join(MARKER);
+    if fs::read_to_string(&marker).is_ok_and(|says| says.trim() == began)
+        && let Err(e) = fs::remove_file(&marker)
+    {
+        warn!(dir = %dir.display(), "could not clear the run marker: {e}");
+    }
+}
+
+/// Marks the run that began at `began` in progress again after its [`end`]. Never over
+/// another run's marker.
+pub fn resume(dir: &Path, began: &str) {
+    let marked = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(MARKER))
+        .and_then(|mut file| file.write_all(format!("{began}\n").as_bytes()));
+    match marked {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => warn!(dir = %dir.display(), "could not clear the run marker: {e}"),
-    }
-}
-
-/// Hands this run over to a new release starting in its place (D170): the marker goes, as
-/// at a clean exit, so that the new release's [`begin`] does not keep this run's log as a
-/// crash. Returns what the marker said, for [`take_back`]. This run must not [`end`] after
-/// it: the marker by then is the new release's.
-#[must_use]
-pub fn hand_over(dir: &Path) -> Option<String> {
-    let marker = fs::read_to_string(dir.join(MARKER)).ok();
-    end(dir);
-    marker
-}
-
-/// Takes this run back when no new release took its place: it is in progress again, with
-/// the marker [`hand_over`] returned. Unless a new release got as far as its own [`begin`]:
-/// that marker is the new release's, which ended without taking over, and stays. Returns
-/// whether the run is this one's again.
-pub fn take_back(dir: &Path, marker: &str) -> bool {
-    if marker.is_empty() {
-        return false;
-    }
-    match OpenOptions::new().write(true).create_new(true).open(dir.join(MARKER)) {
-        Ok(mut file) => {
-            if let Err(e) = file.write_all(marker.as_bytes()) {
-                warn!(dir = %dir.display(), "could not mark the run in progress again: {e}");
-            }
-            true
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
-        Err(e) => {
-            warn!(dir = %dir.display(), "could not mark the run in progress again: {e}");
-            false
-        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => warn!(dir = %dir.display(), "could not mark the run in progress again: {e}"),
     }
 }
 
@@ -414,6 +475,8 @@ pub fn register(app: &adw::Application) {
 }
 
 async fn export_report(app: &adw::Application) {
+    // The chooser is the portal's window in a Flatpak, not one of the app's.
+    let _busy = crate::busy::begin();
     let dialog = gtk::FileDialog::builder()
         .title("Save a Report")
         .initial_name(report_name(&chrono::Local::now()))
@@ -472,7 +535,7 @@ pub fn offer_report(app: &adw::Application, crash: &Path) {
     // Normal: the button is the whole offer, and a low-priority notification can go to
     // the tray without showing it.
     notification.set_priority(gio::NotificationPriority::Normal);
-    app.send_notification(Some("crashed"), &notification);
+    crate::notify::at_start(app, "crashed", notification);
     info!(log = %crash.display(), "offered a report of the last run");
 }
 
@@ -545,22 +608,22 @@ mod tests {
     fn a_clean_run_rotates_the_last_log_away() {
         let dir = tempfile::tempdir().expect("a temp dir");
         fs::write(dir.path().join(LOG), "last run\n").expect("write");
-        let begun = begin(dir.path(), "2026-09-25-120000").expect("begin");
+        let begun = begin(dir.path(), "2026-09-25-120000", false).expect("begin");
         assert_eq!(begun, Begun::default());
         assert_eq!(read(&dir.path().join(PREVIOUS)), "last run\n");
         assert!(!dir.path().join(LOG).exists());
         assert!(dir.path().join(MARKER).exists());
-        end(dir.path());
+        end(dir.path(), "2026-09-25-120000");
         assert!(!dir.path().join(MARKER).exists());
     }
 
     #[test]
     fn a_run_that_never_ended_keeps_its_log_under_its_own_start_time() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        begin(dir.path(), "2026-09-25-090000").expect("the run that crashes");
+        begin(dir.path(), "2026-09-25-090000", false).expect("the run that crashes");
         fs::write(dir.path().join(LOG), "panicked: here\n").expect("write");
         // No `end`: the process died.
-        let begun = begin(dir.path(), "2026-09-25-100000").expect("the next run");
+        let begun = begin(dir.path(), "2026-09-25-100000", false).expect("the next run");
         let kept = dir.path().join("crash-2026-09-25-090000.log");
         assert_eq!(begun.crashed.as_deref(), Some(kept.as_path()));
         assert_eq!(read(&kept), "panicked: here\n");
@@ -569,36 +632,39 @@ mod tests {
     }
 
     #[test]
-    fn a_run_handed_to_a_new_release_is_not_a_crash() {
+    fn a_run_whose_place_a_new_release_takes_is_not_a_crash() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        begin(dir.path(), "2026-10-08-090000").expect("the old release");
+        begin(dir.path(), "2026-10-08-090000", false).expect("the old release");
         fs::write(dir.path().join(LOG), "the old release\n").expect("write");
-        let marker = hand_over(dir.path());
-        assert_eq!(marker.as_deref(), Some("2026-10-08-090000\n"));
-        // The new release starts while the old one still runs, as update-test.sh found.
-        let begun = begin(dir.path(), "2026-10-08-090500").expect("the new release");
+        end(dir.path(), "2026-10-08-090000");
+        // The new release has the name while the old one is still ending.
+        let begun = begin(dir.path(), "2026-10-08-090500", true).expect("the new release");
         assert_eq!(begun.crashed, None);
         assert_eq!(read(&dir.path().join(PREVIOUS)), "the old release\n");
-        // Its marker is not the old run's to take back, whatever became of it.
-        assert!(!take_back(dir.path(), &marker.unwrap_or_default()));
+        // Its marker is not the old run's to put its own over, or to take away.
+        resume(dir.path(), "2026-10-08-090000");
+        end(dir.path(), "2026-10-08-090000");
         assert_eq!(read(&dir.path().join(MARKER)), "2026-10-08-090500\n");
     }
 
+    /// The portal answered too late, or something began as the release was starting.
     #[test]
     fn a_run_no_release_took_over_is_in_progress_again() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        begin(dir.path(), "2026-10-08-090000").expect("begin");
-        let marker = hand_over(dir.path()).unwrap_or_default();
-        assert!(!dir.path().join(MARKER).exists());
-        assert!(take_back(dir.path(), &marker));
+        begin(dir.path(), "2026-10-08-090000", false).expect("begin");
+        end(dir.path(), "2026-10-08-090000");
+        resume(dir.path(), "2026-10-08-090000");
         assert_eq!(read(&dir.path().join(MARKER)), "2026-10-08-090000\n");
+        // And a release that comes after all still finds no crash.
+        let begun = begin(dir.path(), "2026-10-08-090500", true).expect("the new release");
+        assert_eq!(begun.crashed, None);
     }
 
     #[test]
     fn a_crash_with_nothing_logged_keeps_nothing() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        begin(dir.path(), "2026-09-25-090000").expect("begin");
-        let begun = begin(dir.path(), "2026-09-25-100000").expect("begin again");
+        begin(dir.path(), "2026-09-25-090000", false).expect("begin");
+        let begun = begin(dir.path(), "2026-09-25-100000", false).expect("begin again");
         assert_eq!(begun.crashed, None);
     }
 
@@ -606,10 +672,10 @@ mod tests {
     fn only_the_newest_crash_logs_are_kept() {
         let dir = tempfile::tempdir().expect("a temp dir");
         for hour in 1..=5 {
-            begin(dir.path(), &format!("2026-09-25-0{hour}0000")).expect("begin");
+            begin(dir.path(), &format!("2026-09-25-0{hour}0000"), false).expect("begin");
             fs::write(dir.path().join(LOG), format!("run {hour}\n")).expect("write");
         }
-        begin(dir.path(), "2026-09-25-060000").expect("begin");
+        begin(dir.path(), "2026-09-25-060000", false).expect("begin");
         let kept: Vec<String> = crashes(dir.path()).iter().map(|path| read(path)).collect();
         assert_eq!(kept, ["run 3\n", "run 4\n", "run 5\n"]);
     }

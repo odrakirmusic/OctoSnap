@@ -6,11 +6,12 @@
 //! cargo run --release --example read -p octosnap-ocr -- shot.png [latin|cjk|...]
 //! ```
 //!
-//! Needs ONNX Runtime and at least one pack installed -- `$XDG_DATA_HOME/octosnap/ocr`,
+//! Needs at least one pack installed -- `$XDG_DATA_HOME/octosnap/ocr`,
 //! or wherever `OCTOSNAP_OCR_HOME` points. It prints the two shortcuts' texts and every
 //! link found in them, which between them is the whole of `spec/07` §2.1 except the window,
 //! then what the editor's Redact Sensitive Info would cover (`ANN-26`) and the links its
-//! live text would follow (`ANN-27`), from the same boxes.
+//! live text would follow (`ANN-27`), from the same boxes. The boxes themselves are printed
+//! as the model says them, from left to right, so Arabic is backwards there (D220).
 
 // A spike, not a service: a fixture that cannot be opened is a broken measurement.
 #![allow(clippy::expect_used)]
@@ -18,7 +19,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use octosnap_ocr::{Breaks, Engine, Gray, Read, Reader, Script, engine::Null, rapid::Rapid};
+use octosnap_ocr::{
+    Breaks, Engine, Gray, Pace, Read, Reader, Script, engine::Null, rapid::Rapid, sensitive,
+};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -104,7 +107,7 @@ fn run<E: Engine>(reader: &Reader<E>, image: &Gray, script: Option<Script>) {
 /// links live text follows.
 fn boxes<E: Engine>(engine: &E, image: &Gray, script: Option<Script>) {
     let start = Instant::now();
-    let words = engine.read(image, script).expect("a read");
+    let words = engine.read(image, script, Pace::Waited).expect("a read");
     println!("--- the boxes, {} in {:?} ---", words.len(), start.elapsed());
     for word in &words {
         let b = word.bounds;
@@ -114,7 +117,12 @@ fn boxes<E: Engine>(engine: &E, image: &Gray, script: Option<Script>) {
         );
     }
     println!("--- Redact Sensitive Info ---");
-    for found in octosnap_ocr::sensitive::find(&words) {
+    let latin = if sensitive::wants_latin(script, &words) {
+        engine.read(image, Some(Script::Latin), Pace::Waited).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    for found in sensitive::find_in(&[&words, &latin]) {
         let b = found.bounds;
         println!("  {:<15} at {},{} {}x{}", found.kind.label(), b.x, b.y, b.width, b.height);
     }

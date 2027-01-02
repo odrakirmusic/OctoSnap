@@ -15,11 +15,17 @@ workspace = true
 # The only thing the stitcher touches outside itself: the extension hands it frames as
 # files (`GrabFrame(handle) -> s path`) and the app wants the result as one. Already in
 # the tree -- `spec/05` §6 picked it for the editor's export, for measured reasons.
-png = "0.18.1"
+# `zlib-rs` is flate2's feature of that name, and `picture.rs` relies on it: its level 2
+# is what was measured, both for the time and for the size. The app has it already through
+# the project file's zip (`scene`); named here, a build without that one is no different.
+png = { version = "0.18.1", features = ["zlib-rs"] }
 thiserror = "2.0.20"
 tracing = "0.1.44"
 
 [dev-dependencies]
 # `examples/replay.rs` only: `RUST_LOG=octosnap_stitch=debug` says what became of each
 # frame and why, which is the stitcher's own `tracing` and nothing it prints for itself.
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# No `env-filter`, although only the example would use it: `cargo metadata` merges a
+# dev-dependency's features with the app's own, and the bill of materials (`sbom.py`)
+# would list regular-expression crates that no release contains (D213).
+tracing-subscriber = "0.3.23"

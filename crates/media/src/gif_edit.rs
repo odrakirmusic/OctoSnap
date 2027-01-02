@@ -21,7 +21,7 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use imgref::ImgVec;
 use rgb::{ComponentBytes, RGBA8};
@@ -44,6 +44,8 @@ pub enum GifEditError {
         #[source]
         source: gif::DecodingError,
     },
+    #[error("{path} cannot be decoded from frame {frame} on")]
+    Damaged { path: PathBuf, frame: usize },
     #[error("{path} is {width}x{height} pixels, larger than the GIF editor opens")]
     TooLarge { path: PathBuf, width: u32, height: u32 },
     #[error("frames {start}..{end} are not inside the {frames} the GIF has")]
@@ -299,10 +301,17 @@ impl GifFrames {
     /// Composes the next frame. `None` once the sequence is over; the canvas then still
     /// shows the last frame.
     fn next_frame(&mut self) -> Result<Option<Composed>, GifEditError> {
-        // The previous frame's disposal, now that it has been seen.
+        let frame = match self.decoder.read_next_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(None),
+            Err(source) => return Err(GifEditError::Decode { path: self.path.clone(), source }),
+        };
+        // The previous frame's disposal, now that it has been seen and another is to be
+        // drawn. Not before: the last frame's disposal would otherwise change the canvas
+        // that is still to show that frame.
         if let Some((dispose, area)) = self.pending.take() {
             match dispose {
-                gif::DisposalMethod::Background => self.clear(area),
+                gif::DisposalMethod::Background => clear(&mut self.canvas, self.width, area),
                 gif::DisposalMethod::Previous => {
                     if let Some(previous) = self.previous.take() {
                         self.canvas = previous;
@@ -313,11 +322,6 @@ impl GifFrames {
         }
         self.previous = None;
 
-        let frame = match self.decoder.read_next_frame() {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return Ok(None),
-            Err(source) => return Err(GifEditError::Decode { path: self.path.clone(), source }),
-        };
         let area = Area {
             left: usize::from(frame.left).min(self.width),
             top: usize::from(frame.top).min(self.height),
@@ -379,12 +383,13 @@ impl GifFrames {
         self.next_start_ms = 0;
         Ok(())
     }
+}
 
-    fn clear(&mut self, area: Area) {
-        for y in 0..area.height {
-            let start = (area.top + y) * self.width + area.left;
-            self.canvas[start..start + area.width].fill(RGBA8::new(0, 0, 0, 0));
-        }
+/// Empties `area` of a canvas `stride` pixels wide.
+fn clear(canvas: &mut [RGBA8], stride: usize, area: Area) {
+    for y in 0..area.height {
+        let start = (area.top + y) * stride + area.left;
+        canvas[start..start + area.width].fill(RGBA8::new(0, 0, 0, 0));
     }
 }
 
@@ -508,6 +513,151 @@ impl Frames {
             Source::Gif(frames) => frames.seek(index),
             Source::Reel(frames) => frames.read(index),
         }
+    }
+}
+
+/// A GIF's frames for a preview that jumps about in them: a decoder, and a second one
+/// that can be held just before a frame the preview will jump back to.
+///
+/// Frame `n` of a GIF is every frame up to it, so a jump back composes from the first
+/// frame again: a fifth of a second per 150 frames (D69), and seconds in a long GIF. The
+/// editor does that on a worker (D215). A trimmed loop asks for its first frame on every
+/// pass, which is what the second decoder is for: it stands just before that frame, so the
+/// wrap costs one frame, and the decoder that reached the end is taken back to stand there
+/// for the next pass.
+#[derive(Debug)]
+pub struct Composer {
+    path: PathBuf,
+    decoder: Frames,
+    second: Option<Frames>,
+    /// The frame the second decoder is to stand just before, when there is to be one.
+    park: Option<usize>,
+    /// A frame it could not be brought to, which is not tried again.
+    unreachable: Option<usize>,
+    /// The first frame that could not be decoded. No frame from there on can be composed,
+    /// and finding that out again would compose every frame before it again.
+    damaged: Option<usize>,
+}
+
+/// How many frames a decoder that has `produced` frames composes to show frame `index`.
+const fn frames_to(produced: usize, index: usize) -> usize {
+    if produced == index + 1 {
+        0
+    } else if produced <= index {
+        index + 1 - produced
+    } else {
+        index + 1
+    }
+}
+
+impl Composer {
+    pub fn open(path: &Path) -> Result<Self, GifEditError> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            decoder: Frames::open(path)?,
+            second: None,
+            park: None,
+            unreachable: None,
+            damaged: None,
+        })
+    }
+
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.decoder.width()
+    }
+
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.decoder.height()
+    }
+
+    /// Frame `index`, laid out as [`Frames::bytes`] is; `None` when there are fewer
+    /// frames. Composed by whichever of the two decoders is nearer to it.
+    ///
+    /// A frame that cannot be decoded is [`GifEditError::Decode`] once, and it and every
+    /// frame after it are [`GifEditError::Damaged`] from then on, at no cost.
+    pub fn compose(&mut self, index: usize) -> Result<Option<&[u8]>, GifEditError> {
+        if let Some(frame) = self.damaged.filter(|&frame| index >= frame) {
+            return Err(GifEditError::Damaged { path: self.path.clone(), frame });
+        }
+        if let Some(second) = &mut self.second
+            && frames_to(second.produced(), index) < frames_to(self.decoder.produced(), index)
+        {
+            std::mem::swap(&mut self.decoder, second);
+        }
+        if frames_to(self.decoder.produced(), index) > 0 {
+            match self.decoder.seek(index) {
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    if matches!(e, GifEditError::Decode { .. }) {
+                        self.damaged = Some(self.decoder.produced());
+                    }
+                    // Left part way through a frame, its canvas is no frame at all: the
+                    // next asking starts again from the first.
+                    if let Ok(fresh) = Frames::open(&self.path) {
+                        self.decoder = fresh;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(Some(self.decoder.bytes()))
+    }
+
+    /// Where the second decoder is to stand: just before `frame`, or nowhere, which gives
+    /// it up. Nothing is composed until [`Self::park_for`].
+    pub fn park_before(&mut self, frame: Option<usize>) {
+        self.park = frame.filter(|&frame| frame > 0);
+        if self.park.is_none() {
+            self.second = None;
+        }
+    }
+
+    /// Whether the second decoder has yet to reach where it is to stand.
+    #[must_use]
+    pub fn parking(&self) -> bool {
+        self.park.is_some_and(|frame| {
+            self.unreachable != Some(frame)
+                && self.second.as_ref().is_none_or(|second| second.produced() != frame)
+        })
+    }
+
+    /// Brings the second decoder on towards where it is to stand, for about `budget` and
+    /// by one frame at the least, so that a frame asked for meanwhile waits no longer
+    /// than that.
+    pub fn park_for(&mut self, budget: Duration) -> Result<(), GifEditError> {
+        if !self.parking() {
+            return Ok(());
+        }
+        let Some(frame) = self.park else { return Ok(()) };
+        let brought = self.bring(frame, budget);
+        if !matches!(brought, Ok(true)) {
+            self.unreachable = Some(frame);
+            self.second = None;
+        }
+        brought.map(|_| ())
+    }
+
+    /// `false` when the GIF ends before `frame`.
+    fn bring(&mut self, frame: usize, budget: Duration) -> Result<bool, GifEditError> {
+        let started = Instant::now();
+        // Past it, as the decoder that has just played to the end of a loop is: a decoder
+        // only goes forward.
+        let second = match self.second.take().filter(|second| second.produced() < frame) {
+            Some(second) => self.second.insert(second),
+            None => self.second.insert(Frames::open(&self.path)?),
+        };
+        while second.produced() < frame {
+            if second.next_frame()?.is_none() {
+                return Ok(false);
+            }
+            if started.elapsed() >= budget {
+                break;
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -642,7 +792,17 @@ pub fn trim_reporting(
         encoder.abort();
         return Err(e);
     }
-    let mut written = encoder.finish()?;
+    let mut written = match encoder.finish() {
+        Ok(written) => written,
+        Err(e) => {
+            // Half a GIF, under a name that says it is the trim: the file goes, as it
+            // does above. Only a file: what is not one is nothing this wrote.
+            if out.is_file() {
+                let _ = std::fs::remove_file(out);
+            }
+            return Err(e.into());
+        }
+    };
     // The encoder guesses the last frame from `fps`; the plan knows it exactly.
     written.duration = Duration::from_millis(length);
     Ok(written)
@@ -994,6 +1154,179 @@ mod tests {
         assert_eq!(back.index, 1);
         assert!(close(frames.pixels()[0].r, shade(1)));
         assert!(frames.seek(9).unwrap().is_none(), "past the end is None");
+    }
+
+    /// Frames of differences over one another, with every way a frame can be disposed of:
+    /// what frame `n` shows depends on every frame before it. A `damaged` frame's data is
+    /// not LZW at all.
+    fn write_gif_of_differences(path: &Path, frames: usize, damaged: Option<usize>) {
+        let file = std::fs::File::create(path).unwrap();
+        let palette = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+        let mut encoder = gif::Encoder::new(file, W as u16, H as u16, &palette).unwrap();
+        let ways = [
+            gif::DisposalMethod::Keep,
+            gif::DisposalMethod::Keep,
+            gif::DisposalMethod::Background,
+            gif::DisposalMethod::Previous,
+            gif::DisposalMethod::Any,
+        ];
+        for index in 0..frames {
+            let (width, height) = (3 + index % 7, 2 + index % 5);
+            let frame = gif::Frame {
+                delay: 4,
+                dispose: ways[index % ways.len()],
+                left: ((index * 5) % (W - width)) as u16,
+                top: ((index * 3) % (H - height)) as u16,
+                width: width as u16,
+                height: height as u16,
+                buffer: std::borrow::Cow::Owned(
+                    (0..width * height).map(|i| ((i + index) % 4) as u8).collect(),
+                ),
+                transparent: (index % 4 == 1).then_some(0),
+                ..gif::Frame::default()
+            };
+            if damaged == Some(index) {
+                // The code size, then codes no table has yet.
+                let buffer = std::borrow::Cow::Borrowed(&[2, 0xff, 0xff, 0xff][..]);
+                encoder.write_lzw_pre_encoded_frame(&gif::Frame { buffer, ..frame }).unwrap();
+            } else {
+                encoder.write_frame(&frame).unwrap();
+            }
+        }
+    }
+
+    /// Frame `index` as a decoder that has done nothing else composes it.
+    fn direct(path: &Path, index: usize) -> Vec<u8> {
+        let mut frames = Frames::open(path).unwrap();
+        frames.seek(index).unwrap().unwrap();
+        frames.bytes().to_vec()
+    }
+
+    /// Whatever order frames are asked for in, and wherever the second decoder stands or
+    /// is on its way to, each is the frame a direct seek composes.
+    #[test]
+    fn a_composer_shows_what_a_direct_seek_does_in_any_order() {
+        let path = scratch("differences.gif");
+        write_gif_of_differences(&path, 40, None);
+        let mut composer = Composer::open(&path).unwrap();
+        assert_eq!((composer.width(), composer.height()), (W as u32, H as u32));
+        let asked = [
+            (0, None),
+            (30, Some(10)),
+            (31, Some(10)),
+            (39, Some(10)),
+            // The wrap, the pass after it, and a step back and forward inside it.
+            (10, Some(10)),
+            (11, Some(10)),
+            (25, Some(10)),
+            (24, Some(10)),
+            (5, Some(10)),
+            (39, Some(33)),
+            (33, Some(33)),
+            (2, None),
+            (38, None),
+            (0, Some(20)),
+            (20, Some(20)),
+            (19, Some(20)),
+        ];
+        for (step, &(index, park)) in asked.iter().enumerate() {
+            composer.park_before(park);
+            // Sometimes all the way there, sometimes a frame at a time.
+            let budget = if step % 3 == 0 { Duration::ZERO } else { Duration::from_secs(5) };
+            composer.park_for(budget).unwrap();
+            let shown = composer.compose(index).unwrap().unwrap().to_vec();
+            assert_eq!(shown, direct(&path, index), "step {step}, frame {index}");
+            // And asked for again, the same.
+            assert_eq!(composer.compose(index).unwrap().unwrap(), shown);
+        }
+        assert!(composer.compose(40).unwrap().is_none(), "past the end is None");
+        assert_eq!(composer.compose(7).unwrap().unwrap(), direct(&path, 7), "and after it");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Past the end the canvas still shows the last frame, whatever that frame says is to
+    /// be done with it afterwards: nothing is drawn after it.
+    #[test]
+    fn asking_past_the_end_leaves_the_last_frame_as_it_was() {
+        // Ending on a frame cleared to the background, and on one put back.
+        for frames in [38, 39] {
+            let path = scratch(&format!("ends-{frames}.gif"));
+            write_gif_of_differences(&path, frames, None);
+            let mut composer = Composer::open(&path).unwrap();
+            let last = composer.compose(frames - 1).unwrap().unwrap().to_vec();
+            assert!(composer.compose(frames).unwrap().is_none());
+            assert_eq!(composer.compose(frames - 1).unwrap().unwrap(), last);
+            assert_eq!(last, direct(&path, frames - 1));
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// A damaged frame is found out once. Asked for again, it and the frames after it are
+    /// refused without composing the frames before it, which in a long GIF takes seconds.
+    #[test]
+    fn a_damaged_frame_is_composed_up_to_only_once() {
+        let path = scratch("damaged.gif");
+        write_gif_of_differences(&path, 10, Some(5));
+        assert_eq!(scan(&path).unwrap().len(), 10, "it opens: the timing is all there");
+        let mut composer = Composer::open(&path).unwrap();
+        assert!(matches!(composer.compose(7), Err(GifEditError::Decode { .. })));
+        for index in [5, 6, 9] {
+            assert!(matches!(composer.compose(index), Err(GifEditError::Damaged { frame: 5, .. })));
+        }
+        assert_eq!(composer.decoder.produced(), 0, "nothing composed to say so");
+        assert_eq!(composer.compose(4).unwrap().unwrap(), direct(&path, 4), "those before it");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The wrap of a trimmed loop: with the second decoder standing before the start, the
+    /// start is one frame's work, and the decoder that was at the end goes to stand there.
+    #[test]
+    fn a_parked_decoder_makes_the_wrap_one_frame() {
+        let path = scratch("loop.gif");
+        write_gif_of_differences(&path, 40, None);
+        let mut composer = Composer::open(&path).unwrap();
+        // Playing, near the end of the loop, when the second decoder is asked for.
+        composer.compose(38).unwrap().unwrap();
+        composer.park_before(Some(25));
+        assert!(composer.parking());
+        composer.park_for(Duration::ZERO).unwrap();
+        assert!(composer.parking(), "one frame, with no time to spend");
+        assert_eq!(composer.second.as_ref().map(Frames::produced), Some(1));
+        composer.park_for(Duration::from_secs(5)).unwrap();
+        assert!(!composer.parking());
+
+        composer.compose(39).unwrap().unwrap();
+        assert_eq!(composer.second.as_ref().map(Frames::produced), Some(25), "left where it is");
+        assert_eq!(frames_to(composer.decoder.produced(), 25), 26, "from the first again");
+        assert_eq!(composer.compose(25).unwrap().unwrap(), direct(&path, 25));
+        assert_eq!(composer.decoder.produced(), 26);
+        assert_eq!(composer.second.as_ref().map(Frames::produced), Some(40), "swapped");
+        assert!(composer.parking(), "to stand there for the next pass");
+        composer.park_for(Duration::from_secs(5)).unwrap();
+        assert_eq!(composer.second.as_ref().map(Frames::produced), Some(25));
+
+        // No loop to wrap, no second decoder.
+        composer.park_before(None);
+        assert!(composer.second.is_none() && !composer.parking());
+        composer.park_before(Some(0));
+        assert!(!composer.parking(), "the first frame is where a decoder starts");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A start the second decoder cannot reach is given up, not tried for ever.
+    #[test]
+    fn a_start_that_cannot_be_reached_is_tried_once() {
+        let path = scratch("short-loop.gif");
+        write_gif(&path, 4, 10);
+        let mut composer = Composer::open(&path).unwrap();
+        composer.park_before(Some(9));
+        composer.park_for(Duration::from_secs(5)).unwrap();
+        assert!(!composer.parking() && composer.second.is_none());
+        composer.park_before(Some(9));
+        assert!(!composer.parking());
+        composer.park_before(Some(2));
+        assert!(composer.parking(), "another frame is another matter");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

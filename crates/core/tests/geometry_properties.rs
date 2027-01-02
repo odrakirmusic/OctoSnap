@@ -232,7 +232,7 @@ proptest! {
     /// `spec/03` §5.1: 1x1 is legal, zero is not a selection.
     #[test]
     fn a_key_resize_never_goes_below_one_pixel(r in rect(), d in direction(), step in 1..100i32) {
-        let out = resize_by_key(Rect::new(r.x, r.y, r.width.max(1), r.height.max(1)), d, step);
+        let out = resize_by_key(Rect::new(r.x, r.y, r.width.max(1), r.height.max(1)), d, step, None);
         prop_assert!(out.width >= 1 && out.height >= 1);
         prop_assert_eq!((out.x, out.y), (r.x, r.y));
     }

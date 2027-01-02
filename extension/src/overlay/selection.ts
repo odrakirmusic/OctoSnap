@@ -18,12 +18,10 @@
  * half-pixel and make the dimension label disagree with the resulting PNG.
  */
 
-export interface Rect {
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-}
+import type { Screen } from '../layout.js';
+import type { Rect } from '../place.js';
+
+export type { Rect };
 
 export function rect(x: number, y: number, width: number, height: number): Rect {
     return { x, y, width, height };
@@ -121,14 +119,14 @@ export function handleCentre(r: Rect, handle: Handle): Point {
  * selection. Handles come first because their hit areas overhang the selection edge --
  * without that, a corner sitting on the screen edge cannot be grabbed.
  */
-export function hitTest(r: Rect | null, point: Point): Hit {
+export function hitTest(r: Rect | null, point: Point, reach = HANDLE_HIT_RADIUS): Hit {
     if (r === null) return { kind: 'outside' };
 
     for (const handle of HANDLES) {
         const [hx, hy] = handleCentre(r, handle);
         if (
-            Math.abs(point[0] - hx) <= HANDLE_HIT_RADIUS &&
-            Math.abs(point[1] - hy) <= HANDLE_HIT_RADIUS
+            Math.abs(point[0] - hx) <= reach &&
+            Math.abs(point[1] - hy) <= reach
         )
             return { kind: 'handle', handle };
     }
@@ -151,8 +149,16 @@ export function hitTest(r: Rect | null, point: Point): Hit {
 function applyRatio(width: number, height: number, ratio: number): [number, number] {
     if (ratio <= 0) return [width, height];
     if (height === 0 || width / height >= ratio)
-        return [width, Math.round(width / ratio)];
-    return [Math.round(height * ratio), height];
+        return [width, sideBeside(width, width / ratio)];
+    return [sideBeside(height, height * ratio), height];
+}
+
+/**
+ * The side a ratio puts beside one of `side`. At least a pixel: a selection 100 times as wide
+ * as high, pulled in to 49, came to a height of nothing, and was gone.
+ */
+function sideBeside(side: number, derived: number): number {
+    return side > 0 ? Math.max(Math.round(derived), 1) : 0;
 }
 
 /**
@@ -174,7 +180,7 @@ export function dragRatio(
     if (toolbarLocked) return held;
     if (!shift) return null;
     if (held !== null) return held;
-    return current !== null && current.height > 0 ? current.width / current.height : null;
+    return current !== null && !isEmpty(current) ? current.width / current.height : null;
 }
 
 /**
@@ -206,8 +212,9 @@ export function rectFromDrag(
 
 /**
  * Resizes by dragging a handle. Corner handles keep the opposite corner fixed, edge
- * handles the opposite edge. Dragging past the far edge flips the rect rather than
- * producing a negative size.
+ * handles the opposite edge, on whichever side of it the pointer ends: dragging past it
+ * turns the rect over rather than producing a negative size. From the centre it is the
+ * opposite side that follows, and the one under the pointer stays there.
  */
 export function resizeByHandle(
     r: Rect,
@@ -216,41 +223,38 @@ export function resizeByHandle(
     modifiers: Modifiers = NO_MODIFIERS,
     lockedRatio: number | null = null,
 ): Rect {
-    let left = r.x;
-    let top = r.y;
-    let right = r.x + r.width;
-    let bottom = r.y + r.height;
-
-    if (movesLeft(handle)) left = pointer[0];
-    if (movesRight(handle)) right = pointer[0];
-    if (movesTop(handle)) top = pointer[1];
-    if (movesBottom(handle)) bottom = pointer[1];
-
-    let out = rect(
-        Math.min(left, right),
-        Math.min(top, bottom),
-        Math.abs(right - left),
-        Math.abs(bottom - top),
-    );
-
-    if (modifiers.aspectLock && lockedRatio !== null) {
-        const [w, h] = applyRatio(out.width, out.height, lockedRatio);
-        // Grow away from the fixed edge so the anchor stays put.
-        if (movesLeft(handle)) out.x -= w - out.width;
-        if (movesTop(handle)) out.y -= h - out.height;
-        out.width = w;
-        out.height = h;
-    }
+    const across = movesLeft(handle) || movesRight(handle);
+    const down = movesTop(handle) || movesBottom(handle);
+    const sized = (width: number, height: number): [number, number] => {
+        if (!modifiers.aspectLock || lockedRatio === null || lockedRatio <= 0) return [width, height];
+        if (across && down) return applyRatio(width, height, lockedRatio);
+        // An edge has moved one side only, which sets the other. Growing the smaller one, as a
+        // corner does, left an edge that was pulled in where it was.
+        return across
+            ? [width, sideBeside(width, width / lockedRatio)]
+            : [sideBeside(height, height * lockedRatio), height];
+    };
 
     if (modifiers.fromCentre) {
-        const cx = r.x + Math.trunc(r.width / 2);
-        const cy = r.y + Math.trunc(r.height / 2);
-        const halfW = Math.trunc(Math.max(out.width, 1) / 2);
-        const halfH = Math.trunc(Math.max(out.height, 1) / 2);
-        out = rect(cx - halfW, cy - halfH, halfW * 2, halfH * 2);
+        const [cx, cy] = centreOf(r);
+        const [w, h] = sized(
+            across ? Math.abs(pointer[0] - cx) * 2 : r.width,
+            down ? Math.abs(pointer[1] - cy) * 2 : r.height,
+        );
+        return rect(cx - Math.trunc(w / 2), cy - Math.trunc(h / 2), w, h);
     }
 
-    return out;
+    const [fx, fy] = fixedPoint(r, handle);
+    const [w, h] = sized(
+        across ? Math.abs(pointer[0] - fx) : r.width,
+        down ? Math.abs(pointer[1] - fy) : r.height,
+    );
+    return rect(
+        across && pointer[0] < fx ? fx - w : fx,
+        down && pointer[1] < fy ? fy - h : fy,
+        w,
+        h,
+    );
 }
 
 /**
@@ -268,36 +272,262 @@ export function clampToMonitor(r: Rect, monitor: Rect): Rect {
 }
 
 /**
+ * [`clampToMonitor`] for a selection that keeps a ratio, which is the largest of that ratio when
+ * it does not fit. Each side was cut to the monitor on its own, and 1:1 chosen for a
+ * selection 1600 wide on a screen 1080 high came out 1600x1080, with 1:1 lit (D229).
+ */
+export function fitToMonitor(r: Rect, monitor: Rect, lockedRatio: number | null = null): Rect {
+    const fits = r.width <= monitor.width && r.height <= monitor.height;
+    if (fits || lockedRatio === null || lockedRatio <= 0) return clampToMonitor(r, monitor);
+    const [width, height] = withinRatio(
+        Math.min(r.width, monitor.width), Math.min(r.height, monitor.height), lockedRatio);
+    return clampToMonitor(rect(r.x, r.y, width, height), monitor);
+}
+
+/** The largest selection of a ratio in the middle of `r`, or `r` without one. */
+export function middleOf(r: Rect, lockedRatio: number | null): Rect {
+    if (lockedRatio === null || lockedRatio <= 0) return r;
+    const [width, height] = withinRatio(r.width, r.height, lockedRatio);
+    const [x, y] = [r.x + Math.trunc((r.width - width) / 2), r.y + Math.trunc((r.height - height) / 2)];
+    return rect(x, y, width, height);
+}
+
+/** The largest of a ratio in `width` by `height`. */
+function withinRatio(width: number, height: number, ratio: number): [number, number] {
+    return width / height > ratio
+        ? [sideBeside(height, height * ratio), height]
+        : [width, sideBeside(width, width / ratio)];
+}
+
+/**
  * Keeps a selection that is being drawn or resized inside one monitor by cutting off what
  * lies outside it, never by moving it. [`clampToMonitor`]'s slide is right for a move but
  * not here: the edge opposite the pointer is the one the user is holding still, and a
  * slide moved it. `fixed` is the point held still: the press of a new drag, or
  * [`fixedPoint`] of a resize. With `lockedRatio` the cut rect is shrunk back to that
- * ratio, towards that point.
+ * ratio, towards that point. `centred` says that the point is the selection's middle (Alt),
+ * and then it stays the middle: both sides go as far as the nearer edge of the monitor lets
+ * them. That is for a middle with room for two sides. One at the very edge of the monitor has
+ * none that way, and is where the selection begins: it came to two pixels, however far it was
+ * drawn. With most of a drag on the next monitor the selection is there, where it has no
+ * middle to keep, and shrinks as it does without Alt. Without a ratio only the side that lies
+ * outside is cut, and the one under the pointer stays there.
  */
 export function clipToMonitor(
     r: Rect,
     monitor: Rect,
     fixed: Point,
     lockedRatio: number | null = null,
+    centred = false,
 ): Rect {
     const cut = intersect(r, monitor);
-    if (cut === null) return clampToMonitor(r, monitor);
+    if (cut === null) return fitToMonitor(r, monitor, lockedRatio);
     if (lockedRatio === null || lockedRatio <= 0) return cut;
 
-    let width = cut.width;
-    let height = cut.height;
-    if (width / height > lockedRatio) width = Math.max(Math.round(height * lockedRatio), 1);
-    else height = Math.max(Math.round(width / lockedRatio), 1);
-
+    const roomX = Math.min(fixed[0] - monitor.x, monitor.x + monitor.width - fixed[0]);
+    const roomY = Math.min(fixed[1] - monitor.y, monitor.y + monitor.height - fixed[1]);
+    const middleX = centred && roomX > AT_EDGE;
+    const middleY = centred && roomY > AT_EDGE;
+    const [width, height] = withinRatio(
+        middleX ? Math.min(cut.width, 2 * roomX) : cut.width,
+        middleY ? Math.min(cut.height, 2 * roomY) : cut.height,
+        lockedRatio,
+    );
     const keepLeft = fixed[0] <= cut.x + cut.width / 2;
     const keepTop = fixed[1] <= cut.y + cut.height / 2;
     return rect(
-        keepLeft ? cut.x : cut.x + cut.width - width,
-        keepTop ? cut.y : cut.y + cut.height - height,
+        middleX ? fixed[0] - Math.trunc(width / 2) : keepLeft ? cut.x : cut.x + cut.width - width,
+        middleY ? fixed[1] - Math.trunc(height / 2) : keepTop ? cut.y : cut.y + cut.height - height,
         width,
         height,
     );
+}
+
+/** How near to an edge of its monitor the middle of a selection is at that edge. */
+const AT_EDGE = 4;
+
+/**
+ * Where a drag is with the pointer at `pointer`: there, or `offset` from it, which is how far
+ * beside the middle of a handle the press was. An edge of the screen that the pointer cannot
+ * cross is as far as it goes, and with the pointer on the first or the last pixel it is there:
+ * that pixel is where the pointer stops, and a drag from corner to corner was one short each
+ * way, two of the picture's at 200 % (D229). Where another monitor begins the pointer goes on,
+ * and the drag with it. One in the last half of the last pixel has been rounded to past it.
+ */
+export function reachedBy(pointer: Point, screens: readonly Screen[], offset: Point = [0, 0]): Point {
+    const on = screenAt(pointer, screens)?.rect;
+    if (on === undefined) return [pointer[0] + offset[0], pointer[1] + offset[1]];
+
+    const [right, bottom] = [on.x + on.width, on.y + on.height];
+    const [x, y] = [Math.min(pointer[0], right - 1), Math.min(pointer[1], bottom - 1)];
+    const open = (beyondX: number, beyondY: number): boolean => screens.some(s => holds(s, beyondX, beyondY));
+    const along = (at: number, by: number, from: number, to: number, before: boolean, after: boolean): number => {
+        if (at === from && !before) return from;
+        if (at === to - 1 && !after) return to;
+        return clamp(at + by, before ? -Infinity : from, after ? Infinity : to);
+    };
+    return [
+        along(x, offset[0], on.x, right, open(on.x - 1, y), open(right, y)),
+        along(y, offset[1], on.y, bottom, open(x, on.y - 1), open(x, bottom)),
+    ];
+}
+
+/** The screen a point of the pointer's is on, or the one it has been rounded to just past. */
+function screenAt(point: Point, screens: readonly Screen[]): Screen | undefined {
+    return screens.find(s => holds(s, ...point)) ?? screens.find(s => holds(s, ...point, 1));
+}
+
+function holds({ rect: m }: Screen, x: number, y: number, past = 0): boolean {
+    return x >= m.x && x < m.x + m.width + past && y >= m.y && y < m.y + m.height + past;
+}
+
+/** What a drag draws from: where it was pressed, or the selection it found and the handle. */
+export type Drag =
+    | {
+        readonly press: Point;
+        /** From the pointer to the drag, once an edge has stopped the selection that Space carried. */
+        readonly behind?: Point;
+    }
+    | {
+        readonly from: Rect;
+        readonly handle: Handle;
+        /** Whether the hand has moved across, and up or down, since it took the handle. */
+        readonly stirred?: readonly [boolean, boolean];
+    };
+
+function draw(drag: Drag, pointer: Point, modifiers: Modifiers, lockedRatio: number | null): Rect {
+    return 'press' in drag
+        ? rectFromDrag(drag.press, pointer, modifiers, lockedRatio)
+        : resizeByHandle(drag.from, drag.handle, pointer, modifiers, lockedRatio);
+}
+
+/**
+ * The selection a drag leaves with the pointer at `pointer`, cut to one monitor so that the
+ * point the drag holds still does not move ([`clipToMonitor`]).
+ *
+ * That monitor is the one the pointer drew on, whatever a ratio adds: the side it adds can
+ * reach over to the next one, and took the whole selection there while the pointer was
+ * still on the first.
+ *
+ * It is worked out in whole pixels of the windows' on that monitor, which in the logical
+ * layout are the stage's (`layout.ts`, D226). Put on them afterwards, one edge after the
+ * other, a quarter of the squares came out a pixel off.
+ *
+ * `offset` is [`reachedBy`]'s. The monitor is chosen without the edge: pulled down along the
+ * last pixels of one, a selection with a ratio was on the next. With Alt, one pressed on the
+ * first pixel of a monitor has as much on the one before, and is on the one it was pressed on.
+ *
+ * A side that the hand has not moved yet stays where it is: with a handle taken on the last
+ * pixel, a hand that only went along the edge had the side at the edge with its first pixel.
+ */
+export function drawnSelection(
+    drag: Drag,
+    pointer: Point,
+    screens: readonly Screen[],
+    modifiers: Modifiers = NO_MODIFIERS,
+    lockedRatio: number | null = null,
+    offset: Point = [0, 0],
+): Rect {
+    const ratio = modifiers.aspectLock ? lockedRatio : null;
+    const behind = ('press' in drag ? drag.behind : undefined) ?? [0, 0];
+    const stirred = ('from' in drag ? drag.stirred : undefined) ?? [true, true];
+    const over: Point = [pointer[0] + offset[0] + behind[0], pointer[1] + offset[1] + behind[1]];
+    const free = draw(drag, over, { ...modifiers, aspectLock: false }, null);
+    const most = screens[monitorOf(free, screens.map(s => s.rect)) ?? -1];
+    if (most === undefined) return free;
+    const begun = 'press' in drag && modifiers.fromCentre ? screenAt(drag.press, screens) : undefined;
+    const screen = begun !== undefined && overlapArea(free, begun.rect) === overlapArea(free, most.rect) ? begun : most;
+    const edge = reachedBy(pointer, screens, offset);
+    const reached: Point = [
+        stirred[0] ? edge[0] + behind[0] : over[0],
+        stirred[1] ? edge[1] + behind[1] : over[1],
+    ];
+    const own = ownPixels(screen);
+    const there: Drag = 'press' in drag
+        ? { press: own.point(drag.press) }
+        : { from: own.rect(drag.from), handle: drag.handle };
+    const held = 'press' in there
+        ? there.press
+        : modifiers.fromCentre ? centreOf(there.from) : fixedPoint(there.from, there.handle);
+    const drawn = draw(there, own.point(reached), modifiers, ratio);
+    return own.onStage(clipToMonitor(
+        turnedInwards(drawn, own.monitor), own.monitor, held, ratio, modifiers.fromCentre));
+}
+
+/**
+ * `r`, or if it begins where the monitor ends the same one on the near side of that edge. Pulled
+ * straight along an edge, a drag says nothing of the side a ratio adds across it, which goes
+ * right or down: off the screen here, and the corner that was held went with it (D229). At 300 %
+ * the edge can be a part of a pixel past the monitor's last whole one.
+ */
+function turnedInwards(r: Rect, monitor: Rect): Rect {
+    return rect(
+        r.x >= monitor.x + monitor.width ? r.x - r.width : r.x,
+        r.y >= monitor.y + monitor.height ? r.y - r.height : r.y,
+        r.width,
+        r.height,
+    );
+}
+
+/**
+ * A selection that was moved, or given another size by anything but a drag, back inside one
+ * monitor: the one it is on, or the nearest. `change` is what to do to it there, in whole
+ * pixels of the windows' (`layout.ts`, D226), of which the stage has `unit` to one.
+ */
+export function settledSelection(
+    r: Rect,
+    screens: readonly Screen[],
+    lockedRatio: number | null = null,
+    change: (own: Rect, unit: number) => Rect = own => own,
+): Rect {
+    const screen = screens[monitorOf(r, screens.map(s => s.rect)) ?? -1];
+    if (screen === undefined) return change(r, 1);
+    const own = ownPixels(screen);
+    return own.onStage(fitToMonitor(change(own.moved(r), screen.unit), own.monitor, lockedRatio));
+}
+
+/** The way between the stage and whole pixels of the windows' on one monitor. */
+function ownPixels({ rect: on, unit }: Screen) {
+    const across = (x: number): number => on.x + Math.round((x - on.x) / unit);
+    const down = (y: number): number => on.y + Math.round((y - on.y) / unit);
+    const length = (side: number): number => Math.max(Math.round(side / unit), side > 0 ? 1 : 0);
+    return {
+        /** A last one that is not whole, as at 300 % on a screen 2000 high, is not one of them. */
+        monitor: rect(on.x, on.y, Math.floor(on.width / unit), Math.floor(on.height / unit)),
+        point: ([x, y]: Point): Point => [across(x), down(y)],
+        /**
+         * One that was moved: its place, and its size. With each edge put on the nearest pixel a
+         * selection that came over from another monitor was a pixel larger and smaller by turns,
+         * all the way.
+         */
+        moved: (r: Rect): Rect => rect(across(r.x), down(r.y), length(r.width), length(r.height)),
+        /** Of nothing stays nothing, and of anything is at least a pixel. */
+        rect: (r: Rect): Rect => rect(
+            across(r.x),
+            down(r.y),
+            Math.max(across(r.x + r.width) - across(r.x), r.width > 0 ? 1 : 0),
+            Math.max(down(r.y + r.height) - down(r.y), r.height > 0 ? 1 : 0),
+        ),
+        onStage: (r: Rect): Rect =>
+            rect(on.x + (r.x - on.x) * unit, on.y + (r.y - on.y) * unit, r.width * unit, r.height * unit),
+    };
+}
+
+/** Where a point lies in a selection, across and down: at its near edge, its middle or its far one. */
+export function placeIn(r: Rect, point: Point): Point {
+    const half = (at: number, from: number, length: number): number =>
+        length <= 0 ? 0 : clamp(Math.round(((at - from) / length) * 2) / 2, 0, 1);
+    return [half(point[0], r.x, r.width), half(point[1], r.y, r.height)];
+}
+
+/** The point that lies there in another one. The way back from [`placeIn`]. */
+export function pointAt(r: Rect, place: Point): Point {
+    return [r.x + Math.trunc(r.width * place[0]), r.y + Math.trunc(r.height * place[1])];
+}
+
+/** The middle of a selection, which Alt holds still. */
+export function centreOf(r: Rect): Point {
+    return [r.x + Math.trunc(r.width / 2), r.y + Math.trunc(r.height / 2)];
 }
 
 /**
@@ -430,7 +660,7 @@ export function dimPieces(monitor: Rect, selection: Rect | null): [Rect, Rect, R
     ];
 }
 
-/** The monitor holding the largest share of the selection, or null if none does. */
+/** The monitor holding the largest share of the selection, the first of equals, or null if none does. */
 export function dominantMonitor(r: Rect, monitors: readonly Rect[]): number | null {
     let best: number | null = null;
     let bestArea = 0;
@@ -442,6 +672,31 @@ export function dominantMonitor(r: Rect, monitors: readonly Rect[]): number | nu
         }
     });
     return best;
+}
+
+/**
+ * The monitor a selection is on: [`dominantMonitor`], and when none holds any of it the one it
+ * has the least way to get inside of ([`clampToMonitor`]). One pushed past the left edge was on
+ * no monitor, so nothing brought it back, and it was gone from the screen. Measured from edge to
+ * edge, one pushed off beside two monitors was as far from both, and went over to the first of
+ * them. One of nothing, which a pull straight down is, counts as a pixel wide. Null only
+ * without monitors.
+ */
+export function monitorOf(r: Rect, monitors: readonly Rect[]): number | null {
+    const solid = rect(r.x, r.y, Math.max(r.width, 1), Math.max(r.height, 1));
+    const holding = dominantMonitor(solid, monitors);
+    if (holding !== null) return holding;
+    let nearest: number | null = null;
+    let least = Infinity;
+    monitors.forEach((m, index) => {
+        const inside = clampToMonitor(solid, m);
+        const away = Math.hypot(inside.x - solid.x, inside.y - solid.y);
+        if (away < least) {
+            least = away;
+            nearest = index;
+        }
+    });
+    return nearest;
 }
 
 /** A monitor's logical rect plus its scale, for [`resolveRectScale`]. */
@@ -589,12 +844,19 @@ export function nudge(r: Rect, direction: Direction, step: number): Rect {
 
 /**
  * Resizes from the bottom-right. A selection never shrinks below 1x1: `spec/03` §5.1
- * says 1x1 is legal, and zero is not a selection at all.
+ * says 1x1 is legal, and zero is not a selection at all. With `lockedRatio` the other side
+ * follows, as it does for a typed size.
  */
-export function resizeByKey(r: Rect, direction: Direction, step: number): Rect {
-    const dw = direction === 'left' ? -step : direction === 'right' ? step : 0;
-    const dh = direction === 'up' ? -step : direction === 'down' ? step : 0;
-    return rect(r.x, r.y, Math.max(r.width + dw, 1), Math.max(r.height + dh, 1));
+export function resizeByKey(
+    r: Rect,
+    direction: Direction,
+    step: number,
+    lockedRatio: number | null = null,
+): Rect {
+    const by = direction === 'left' || direction === 'up' ? -step : step;
+    return direction === 'left' || direction === 'right'
+        ? setWidth(r, r.width + by, lockedRatio)
+        : setHeight(r, r.height + by, lockedRatio);
 }
 
 /** Sets an exact width, anchored at the top-left. The lock drives the other field. */
@@ -618,10 +880,10 @@ export function setHeight(r: Rect, height: number, lockedRatio: number | null = 
 }
 
 /** True when a press-release pair was a click rather than a drag. */
-export function isClick(anchor: Point, release: Point): boolean {
+export function isClick(anchor: Point, release: Point, interfaceScale = 1): boolean {
     return (
-        Math.abs(release[0] - anchor[0]) < CLICK_THRESHOLD &&
-        Math.abs(release[1] - anchor[1]) < CLICK_THRESHOLD
+        Math.abs(release[0] - anchor[0]) < CLICK_THRESHOLD * interfaceScale &&
+        Math.abs(release[1] - anchor[1]) < CLICK_THRESHOLD * interfaceScale
     );
 }
 

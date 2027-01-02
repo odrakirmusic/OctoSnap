@@ -26,6 +26,8 @@ import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
+import { allMonitors } from '../capture.js';
+import { toApp, toStage } from '../layout.js';
 import { error } from '../log.js';
 import { tellPets } from '../pets/events.js';
 import { createOverlayHost } from './host.js';
@@ -95,12 +97,10 @@ export function flyToCorner(options: FlyOptions): number {
 
         const index = monitorIndexFor(rect);
         const workArea = Main.layoutManager.getWorkAreaForMonitor(index);
-        const target = cardSlot({
-            x: workArea.x,
-            y: workArea.y,
-            width: workArea.width,
-            height: workArea.height,
-        });
+        // The card is so many of the app's pixels large and from the edge (`layout.ts`).
+        const monitors = allMonitors();
+        const { x, y, width, height } = workArea;
+        const target = toStage(cardSlot(toApp({ x, y, width, height }, monitors)), monitors);
         const landing = flyLanding(rect, target);
 
         // Whether the app has been told by the time the picture lands, known without

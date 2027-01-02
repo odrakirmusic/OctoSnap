@@ -10,7 +10,8 @@
 //!
 //! Blocking, and the flow runs it on `gio::spawn_blocking` (`spec/10` §7). On the target
 //! machine a 3420 x 2214 screenshot decodes in 69 ms and is written as a JPEG at 90 in
-//! 111 ms or as a WebP in 42 ms, where the PNG encoder takes 43.
+//! 111 ms or as a WebP in 42 ms; the PNG encoder of that day, which only looked for runs,
+//! took 43.
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
@@ -107,30 +108,28 @@ pub fn encode(
 ) -> Result<(), EncodeError> {
     let failed = |message: String| EncodeError::Encode { format: name(format), message };
     match format {
-        ImageFormat::Png => {
-            let mut encoder = png::Encoder::new(out, width, height);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            // The editor's export and the scrolling capture make the same call.
-            encoder.set_compression(png::Compression::Fast);
-            let mut writer = encoder.write_header().map_err(|e| failed(e.to_string()))?;
-            writer.write_image_data(rgba).map_err(|e| failed(e.to_string()))?;
-            writer.finish().map_err(|e| failed(e.to_string()))
-        }
+        // As the editor's export and the scrolling capture write theirs.
+        ImageFormat::Png => octosnap_stitch::write_png_whole(out, width, height, rgba)
+            .map_err(|e| failed(e.to_string())),
         ImageFormat::Jpg => {
             let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else {
                 return Err(failed(format!("{width} x {height} is past JPEG's 65535 a side")));
             };
-            let rgb = flatten(rgba, MATTE);
+            let picture = Matted { rgba, width: w, height: h, matte: MATTE };
+            if rgba.len() < picture.bytes() {
+                return Err(failed(format!("{} bytes for {width} x {height}", rgba.len())));
+            }
             // Optimised Huffman tables are a few per cent off the file for a second pass
             // over the coefficients. The chroma is the encoder's own choice and the right
             // one for text: full resolution from 90 up, which is the default, and halved
             // below it, where the user has asked for a small file over a sharp one.
             let mut encoder = jpeg_encoder::Encoder::new(out, quality.clamp(1, 100));
             encoder.set_optimized_huffman_tables(true);
-            encoder
-                .encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb)
-                .map_err(|e| failed(e.to_string()))
+            // `encode_image` with a source of our own rather than `encode` with a colour
+            // type, which would need the picture flattened into a second one first, 27 MB
+            // of it for a 3840 x 2400 export, and which builds the encoder's eight other
+            // sources into a build without link-time optimisation, 0.4 MB (D213).
+            encoder.encode_image(picture).map_err(|e| failed(e.to_string()))
         }
         ImageFormat::Webp => {
             if width == 0 || height == 0 || width > format.max_side() || height > format.max_side()
@@ -146,19 +145,67 @@ pub fn encode(
     }
 }
 
-/// Straight RGBA composited over `matte` and the alpha dropped: what JPEG can hold.
-#[must_use]
-pub fn flatten(rgba: &[u8], matte: [u8; 3]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
-    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
-        let alpha = u32::from(a);
-        for (channel, behind) in [r, g, b].iter().zip(matte) {
-            let mixed =
-                (u32::from(*channel) * alpha + u32::from(behind) * (255 - alpha) + 127) / 255;
-            rgb.push(u8::try_from(mixed).unwrap_or(u8::MAX));
+/// One straight RGBA pixel composited over `matte` and its alpha dropped: what JPEG can
+/// hold.
+fn over([r, g, b, a]: [u8; 4], matte: [u8; 3]) -> [u8; 3] {
+    let alpha = u32::from(a);
+    let mixed = |channel: u8, behind: u8| {
+        let mixed = (u32::from(channel) * alpha + u32::from(behind) * (255 - alpha) + 127) / 255;
+        u8::try_from(mixed).unwrap_or(u8::MAX)
+    };
+    [mixed(r, matte[0]), mixed(g, matte[1]), mixed(b, matte[2])]
+}
+
+/// How many pixels are converted before they are handed on: a run of a fixed length is
+/// what the compiler turns into vector instructions, and `jpeg-encoder` uses the same.
+const RUN: usize = 16;
+
+/// Straight RGBA as the JPEG encoder reads it, a row at a time: composited over `matte`
+/// and turned into its three planes on the way, so no flattened copy of the picture, three
+/// bytes a pixel, is made first.
+struct Matted<'a> {
+    rgba: &'a [u8],
+    width: u16,
+    height: u16,
+    matte: [u8; 3],
+}
+
+impl Matted<'_> {
+    /// How many bytes of `rgba` the width and height call for.
+    fn bytes(&self) -> usize {
+        usize::from(self.width) * usize::from(self.height) * 4
+    }
+}
+
+impl jpeg_encoder::ImageBuffer for Matted<'_> {
+    fn get_jpeg_color_type(&self) -> jpeg_encoder::JpegColorType {
+        jpeg_encoder::JpegColorType::Ycbcr
+    }
+
+    fn width(&self) -> u16 {
+        self.width
+    }
+
+    fn height(&self) -> u16 {
+        self.height
+    }
+
+    fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
+        let row = usize::from(self.width) * 4;
+        let pixels = self.rgba[usize::from(y) * row..][..row].as_chunks::<4>().0;
+        let [luma, blue, red, _] = buffers;
+        for run in pixels.chunks(RUN) {
+            let mut planes = [[0_u8; RUN]; 3];
+            for (at, &pixel) in run.iter().enumerate() {
+                let [r, g, b] = over(pixel, self.matte);
+                let (y, cb, cr) = jpeg_encoder::rgb_to_ycbcr(r, g, b);
+                (planes[0][at], planes[1][at], planes[2][at]) = (y, cb, cr);
+            }
+            luma.extend_from_slice(&planes[0][..run.len()]);
+            blue.extend_from_slice(&planes[1][..run.len()]);
+            red.extend_from_slice(&planes[2][..run.len()]);
         }
     }
-    rgb
 }
 
 /// The format's name in a sentence.
@@ -315,6 +362,52 @@ pub(crate) mod tests {
         };
         assert!(size(30) < size(90), "{} < {}", size(30), size(90));
         assert!(size(90) < size(100), "{} < {}", size(90), size(100));
+    }
+
+    /// The whole picture over the matte at once, which is how it was handed to the encoder
+    /// before and what the row-at-a-time source is held against.
+    fn flatten(rgba: &[u8], matte: [u8; 3]) -> Vec<u8> {
+        rgba.as_chunks::<4>().0.iter().flat_map(|&pixel| over(pixel, matte)).collect()
+    }
+
+    /// The JPEG is byte for byte the one the encoder makes of the flattened picture, at
+    /// every width around a run's length, with and without the chroma halved.
+    #[test]
+    fn the_jpeg_is_the_one_a_flattened_copy_gives() {
+        for (width, height) in [(1, 1), (15, 9), (16, 16), (17, 3), (33, 40), (640, 11)] {
+            let mut rgba = picture(width, height, true);
+            for (n, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                pixel[2] = (n * 11) as u8;
+                if n % 5 == 0 {
+                    pixel[3] = (n * 3) as u8;
+                }
+            }
+            for quality in [30, 89, 90, 100] {
+                let mut ours = Vec::new();
+                encode(&rgba, width, height, ImageFormat::Jpg, quality, &mut ours).expect("encode");
+                let mut theirs = Vec::new();
+                let mut encoder = jpeg_encoder::Encoder::new(&mut theirs, quality);
+                encoder.set_optimized_huffman_tables(true);
+                encoder
+                    .encode(
+                        &flatten(&rgba, MATTE),
+                        width as u16,
+                        height as u16,
+                        jpeg_encoder::ColorType::Rgb,
+                    )
+                    .expect("encode");
+                assert!(ours == theirs, "{width} x {height} at {quality}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_shorter_than_its_size_is_refused_as_a_jpeg() {
+        let rgba = picture(4, 4, false);
+        let mut out = Vec::new();
+        let refused = encode(&rgba, 4, 5, ImageFormat::Jpg, 90, &mut out);
+        assert!(matches!(refused, Err(EncodeError::Encode { format: "JPEG", .. })), "{refused:?}");
+        assert!(out.is_empty());
     }
 
     #[test]

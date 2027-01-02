@@ -23,7 +23,9 @@
 import Clutter from 'gi://Clutter';
 import St from 'gi://St';
 
-import type { FrozenScreen } from '../capture.js';
+import { type FrozenScreen, allMonitors } from '../capture.js';
+import { toApp } from '../layout.js';
+import { interfaceScale } from '../units.js';
 
 /** `spec/03` §4: a 1 px line, dark-outlined so it reads on a light background. */
 const GUIDE_STYLE =
@@ -64,6 +66,11 @@ export class Crosshair {
     #view: St.Widget | null = null;
     #readout: St.Label | null = null;
     #monitor: { x: number; y: number; width: number; height: number };
+
+    /** What a length set here is multiplied by, to keep up with the styles (D226). */
+    readonly #interface = interfaceScale();
+    readonly #size = LOUPE_SIZE * this.#interface;
+    readonly #monitors = allMonitors();
     /**
      * Whether the overlay wants the crosshair shown: always, or while Ctrl is held
      * (`shot-crosshair`). `update` moves the parts and leaves this alone (D136).
@@ -79,8 +86,8 @@ export class Crosshair {
     ) {
         this.#monitor = monitor;
 
-        this.#vertical = new St.Widget({ style: GUIDE_STYLE, width: 1, visible: false });
-        this.#horizontal = new St.Widget({ style: GUIDE_STYLE, height: 1, visible: false });
+        this.#vertical = new St.Widget({ style: GUIDE_STYLE, width: this.#interface, visible: false });
+        this.#horizontal = new St.Widget({ style: GUIDE_STYLE, height: this.#interface, visible: false });
         parent.add_child(this.#vertical);
         parent.add_child(this.#horizontal);
 
@@ -89,8 +96,8 @@ export class Crosshair {
         if (withLoupe && frozen !== null) {
             this.#loupe = new St.Widget({
                 style: LOUPE_STYLE,
-                width: LOUPE_SIZE,
-                height: LOUPE_SIZE,
+                width: this.#size,
+                height: this.#size,
                 visible: false,
                 // The magnified content must not spill outside the border.
                 clip_to_allocation: true,
@@ -118,12 +125,15 @@ export class Crosshair {
     /**
      * Moves everything to follow the pointer. `x`/`y` are stage coordinates.
      *
-     * It shows the parts only if `setVisible` asked for them. It used to show them
-     * outright, and the overlay calls it on every motion right after deciding whether Ctrl
-     * is held, so `modifier`, the default, drew the crosshair and its loupe the moment the
-     * pointer moved, Ctrl or no Ctrl (D136).
+     * It does nothing unless `setVisible` asked for the crosshair. It used to show the
+     * parts outright, and the overlay calls it on every motion right after deciding whether
+     * Ctrl is held, so `modifier`, the default, drew the crosshair and its loupe the moment
+     * the pointer moved, Ctrl or no Ctrl (D136). Then it placed them unseen, and laid the
+     * readout's text out, on every motion of every selection. The overlay always calls this
+     * after showing them, so they are placed by the frame they are first in.
      */
     update(x: number, y: number): void {
+        if (!this.#wanted) return;
         // Only the monitor the pointer is actually on. Without this every monitor's
         // crosshair made itself visible on every motion event, and because the loupe is
         // clamped to its own monitor's edge, the off-monitor one parked in a corner and
@@ -137,36 +147,38 @@ export class Crosshair {
         const local = { x: x - this.#monitor.x, y: y - this.#monitor.y };
 
         this.#vertical.set_position(local.x, 0);
-        this.#vertical.set_size(1, this.#monitor.height);
-        this.#vertical.visible = this.#wanted;
+        this.#vertical.set_size(this.#interface, this.#monitor.height);
+        this.#vertical.visible = true;
 
         this.#horizontal.set_position(0, local.y);
-        this.#horizontal.set_size(this.#monitor.width, 1);
-        this.#horizontal.visible = this.#wanted;
+        this.#horizontal.set_size(this.#monitor.width, this.#interface);
+        this.#horizontal.visible = true;
 
         if (this.#loupe === null || this.#view === null) return;
 
         // Flip the loupe to whichever side of the pointer has room, so it never runs off
         // the monitor edge and never covers the pixel being aimed at.
-        const right = local.x + LOUPE_OFFSET;
-        const below = local.y + LOUPE_OFFSET;
+        const size = this.#size;
+        const offset = LOUPE_OFFSET * this.#interface;
+        const right = local.x + offset;
+        const below = local.y + offset;
         const loupeX =
-            right + LOUPE_SIZE <= this.#monitor.width
+            right + size <= this.#monitor.width
                 ? right
-                : local.x - LOUPE_OFFSET - LOUPE_SIZE;
+                : local.x - offset - size;
         const loupeY =
-            below + LOUPE_SIZE <= this.#monitor.height
+            below + size <= this.#monitor.height
                 ? below
-                : local.y - LOUPE_OFFSET - LOUPE_SIZE;
+                : local.y - offset - size;
         this.#loupe.set_position(Math.max(loupeX, 0), Math.max(loupeY, 0));
-        this.#loupe.visible = this.#wanted;
+        this.#loupe.visible = true;
 
         // Centre the pointer's own pixel: shift the scaled stage so that stage pixel
         // (x, y) sits at the loupe's midpoint.
         const zoom = LOUPE_SIZE / SOURCE_PIXELS;
         this.#view.set_position(
-            Math.round(LOUPE_SIZE / 2 - x * zoom),
-            Math.round(LOUPE_SIZE / 2 - y * zoom),
+            Math.round(size / 2 - x * zoom),
+            Math.round(size / 2 - y * zoom),
         );
 
         if (this.#readout !== null) {
@@ -175,14 +187,15 @@ export class Crosshair {
             // readout carries the coordinate -- the part that is free and the part a user
             // placing a selection actually needs. The pipette (`PickColor`) is where a
             // colour belongs.
-            this.#readout.text = `${x}, ${y}`;
+            const at = toApp({ x, y, width: 0, height: 0 }, this.#monitors);
+            this.#readout.text = `${at.x}, ${at.y}`;
             const [, w] = this.#readout.get_preferred_width(-1);
             const [, h] = this.#readout.get_preferred_height(-1);
             this.#readout.set_position(
                 Math.max(Math.min(loupeX, this.#monitor.width - w), 0),
-                Math.max(loupeY - h - 2, 0),
+                Math.max(loupeY - h - 2 * this.#interface, 0),
             );
-            this.#readout.visible = this.#wanted;
+            this.#readout.visible = true;
         }
     }
 

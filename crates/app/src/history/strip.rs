@@ -22,11 +22,11 @@
 //! strip did not do: a 16:10 card with the picture filling it, a badge in its corner saying
 //! what kind of capture it is -- the capture toolbar's own icon where it has one -- and the
 //! source app in the other. The row is a `GtkListView`: a new capture splices one tile in
-//! rather than rebuilding the row, only the tiles near the screen are given a picture --
-//! read on a worker, and kept between opens -- and the clock rewrites the time labels in
-//! place instead of reading every picture again once a minute.
+//! rather than rebuilding the row, only the tiles near the screen are given their widgets
+//! (D216) and a picture -- read on a worker, and kept between opens -- and the clock
+//! rewrites the time labels in place instead of reading every picture again once a minute.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -59,11 +59,18 @@ const ROW_HEIGHT: i32 = TILE_HEIGHT + 6 + 24 + 8;
 /// How many tile pictures stay decoded between opens, at about 430 KB each: more than the
 /// tiles near the screen hold (`Strip::load_near`), so scrolling back finds them here.
 const PICTURES_KEPT: usize = 48;
+/// How long after the strip closes its pictures are let go: long enough that one opened
+/// again soon draws at once (D109), and not for the rest of the session, which the 20 MB a
+/// long scroll leaves behind did (D216).
+const PICTURES_GO_S: u32 = 60;
 /// How long a wheel click's scroll takes. A wheel moves the row a tile at a time, and a
 /// jump of a tile reads as the row teleporting; this is the slide instead.
 const WHEEL_MS: u32 = 180;
 /// The strip's widest, so that on a 3440 px display it does not become a shelf.
 const MAX_WIDTH: i32 = 1600;
+/// As many tiles as the widest strip shows: what a screen is taken to hold before the row
+/// has been allocated, and how far either side of where the keys send the row is near.
+const SCREEN: f64 = MAX_WIDTH as f64 / (TILE_WIDTH + TILE_GAP) as f64;
 /// The gap between the strip and the top of the work area.
 const TOP_GAP: i32 = 8;
 /// The body's corner radius, wider than a card's because the surface is wider.
@@ -78,6 +85,8 @@ thread_local! {
     static STYLED: Cell<bool> = const { Cell::new(false) };
     /// Tile pictures by thumbnail path, so a strip opened again draws at once.
     static PICTURES: RefCell<Pictures> = RefCell::new(Pictures::default());
+    /// Counts the strip's closes, so that only the last one's wait lets the pictures go.
+    static CLOSES: Cell<u64> = const { Cell::new(0) };
     /// The tiles waiting for a picture that is being read, by thumbnail path: a picture
     /// is read once however many tiles ask for it while it is on its way.
     static WAITING: RefCell<HashMap<PathBuf, Vec<Waiter>>> = RefCell::new(HashMap::new());
@@ -142,8 +151,9 @@ pub fn toggle(app: &adw::Application) {
         warn!("open-history with no history store");
         return;
     };
-    let strip = Strip::open(app, history);
+    let strip = Strip::open(app, Rc::clone(&history));
     OPEN.with(|o| *o.borrow_mut() = Some(strip));
+    glib::spawn_future_local(history.read_texts_ahead());
 }
 
 /// One tile the row has built: bound to an entry while it is on screen, waiting to be
@@ -153,6 +163,22 @@ struct Tile {
     /// tile's place in the row.
     item: glib::WeakRef<gtk::ListItem>,
     root: gtk::Box,
+    /// The card, made when the tile first comes near the screen and kept from then on.
+    face: OnceCell<Face>,
+    /// The entry this tile shows; empty while it shows none.
+    id: RefCell<String>,
+    created_at: Cell<u64>,
+    /// Moved on at every bind and unbind, so a picture that arrives for an entry the tile
+    /// no longer shows is dropped.
+    generation: Cell<u64>,
+    /// Where the bound entry's picture comes from; `None` when it has none.
+    wanted: RefCell<Option<Wanted>>,
+    showing: Cell<Showing>,
+}
+
+/// What a tile shows an entry with: a row of two hundred tiles shows about seven, so
+/// these widgets are made only for the ones near the screen (D216).
+struct Face {
     picture: gtk::Picture,
     /// The kind's icon, large and faint, until the picture arrives -- or for good, when
     /// there is no picture to be had.
@@ -166,15 +192,20 @@ struct Tile {
     time: gtk::Label,
     /// The time label, or the Restore pill when selected.
     footer: gtk::Stack,
-    /// The entry this tile shows; empty while it shows none.
-    id: RefCell<String>,
-    created_at: Cell<u64>,
-    /// Moved on at every bind and unbind, so a picture that arrives for an entry the tile
-    /// no longer shows is dropped.
-    generation: Cell<u64>,
-    /// Where the bound entry's picture comes from; `None` when it has none.
-    wanted: RefCell<Option<Wanted>>,
-    showing: Cell<Showing>,
+}
+
+/// The id of the entry a tile shows, when its handlers fire.
+fn bound_id(tile: &Weak<Tile>) -> Option<String> {
+    tile.upgrade().map(|tile| tile.id.borrow().clone()).filter(|id| !id.is_empty())
+}
+
+/// Whether the tile at place `at` in the row wants its card: within a screen either side
+/// of what is `seen` (where the row is and how much it shows, in tiles), or of the start
+/// of the row before it has been allocated, or near where the keys are sending it.
+fn near_screen(at: f64, seen: Option<(f64, f64)>, heading: Option<u32>) -> bool {
+    let (from, page) = seen.unwrap_or((0.0, SCREEN));
+    (at + 1.0 > from - page && at < from + 2.0 * page)
+        || heading.is_some_and(|to| (at - f64::from(to)).abs() <= SCREEN)
 }
 
 /// Where a tile's picture comes from.
@@ -225,6 +256,9 @@ pub struct Strip {
     /// The same for a look at which tiles are near the screen, which a slide asks for on
     /// every frame.
     load_queued: Cell<bool>,
+    /// The place in the row the arrow keys last sent it to. A jump from one end to the
+    /// other scrolls there in the next layout, so the tiles there are made before it.
+    heading: Cell<Option<u32>>,
     /// The wheel's slide in flight and where it is going, so a second click carries on
     /// from the first one's destination rather than from wherever the slide had got to.
     wheel: RefCell<Option<(adw::TimedAnimation, f64)>>,
@@ -466,6 +500,7 @@ impl Strip {
             tiles: RefCell::new(Vec::new()),
             refresh_queued: Cell::new(false),
             load_queued: Cell::new(false),
+            heading: Cell::new(None),
             wheel: RefCell::new(None),
             target: Cell::new(None),
             lent: Cell::new(false),
@@ -485,6 +520,16 @@ impl Strip {
             });
             let weak = Rc::downgrade(&strip);
             adjustment.connect_changed(move |_| {
+                if let Some(strip) = weak.upgrade() {
+                    strip.queue_load();
+                }
+            });
+        }
+        {
+            // A splice moves the tiles behind it without binding them again: a delete can
+            // bring one that has no card yet onto the screen.
+            let weak = Rc::downgrade(&strip);
+            strip.store.connect_items_changed(move |_, _, _, _| {
                 if let Some(strip) = weak.upgrade() {
                     strip.queue_load();
                 }
@@ -569,6 +614,20 @@ impl Strip {
         strip
     }
 
+    /// Lets the tile pictures go a while after the strip closed, unless one is open by
+    /// then or has closed since. No source to cancel: `SourceId::remove` panics on one that
+    /// has fired (D32), so a later close makes this one's turn stale instead.
+    fn forget_pictures_later() {
+        let turn = CLOSES.get() + 1;
+        CLOSES.set(turn);
+        glib::timeout_add_seconds_local_once(PICTURES_GO_S, move || {
+            if CLOSES.get() == turn && OPEN.with(|o| o.borrow().is_none()) {
+                let held = PICTURES.take().textures.len();
+                debug!(held, "the history strip's pictures are let go");
+            }
+        });
+    }
+
     /// Closes the strip and gives the keyboard back.
     pub fn close(self: &Rc<Self>) {
         OPEN.with(|o| {
@@ -580,6 +639,7 @@ impl Strip {
         if let Some(id) = self.clock.borrow_mut().take() {
             id.remove();
         }
+        Self::forget_pictures_later();
         let window = self.window.clone();
         let finish = move || {
             window.set_visible(false);
@@ -634,7 +694,11 @@ impl Strip {
         };
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            match flow.bridge().place_window(&path, "history", &Placement::At { x, y }, 0).await {
+            match flow
+                .bridge()
+                .place_window(&path, "history", &Placement::At { x, y, size: None }, 0)
+                .await
+            {
                 Ok(landed) => debug!(?landed, "history strip placed"),
                 Err(e) => {
                     warn!("could not place the history strip: {e}");
@@ -788,9 +852,9 @@ impl Strip {
         self.apply_selection();
     }
 
-    /// The row's tiles: each built once by `setup`, pointed at an entry by `bind` and away
-    /// from it by `unbind` -- a list view makes as many as the screen shows and recycles
-    /// them as the row scrolls.
+    /// The row's tiles: each made once by `setup`, pointed at an entry by `bind` and away
+    /// from it by `unbind`, and recycled as the row scrolls. A list view makes up to two
+    /// hundred, however few the screen shows.
     fn tile_factory(self: &Rc<Self>) -> gtk::SignalListItemFactory {
         let factory = gtk::SignalListItemFactory::new();
         {
@@ -851,13 +915,69 @@ impl Strip {
         tiles.iter().find(|tile| tile.root.upcast_ref::<gtk::Widget>() == &child).cloned()
     }
 
-    /// One tile, with nothing in it yet: the same widgets for every kind of capture, which
-    /// is most of what makes them look the same (D109).
+    /// One tile, with nothing in it: its box, as wide as the card it will hold, and what a
+    /// click on it does. The card is made when the tile comes near the screen
+    /// ([`Self::furnish`]).
     fn build_tile(self: &Rc<Self>, item: &gtk::ListItem) -> Rc<Tile> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
         root.add_css_class("octosnap-history-item");
         root.set_valign(gtk::Align::Start);
+        root.set_size_request(TILE_WIDTH, -1);
 
+        let tile = Rc::new(Tile {
+            item: item.downgrade(),
+            root: root.clone(),
+            face: OnceCell::new(),
+            id: RefCell::new(String::new()),
+            created_at: Cell::new(0),
+            generation: Cell::new(0),
+            wanted: RefCell::new(None),
+            showing: Cell::new(Showing::Nothing),
+        });
+
+        // Every handler reads the tile's id when it fires: the tile is recycled, and the
+        // entry it showed when the handler was connected is long gone by then.
+        {
+            // One click selects (Ctrl toggles), two open the editor (`HIS-01`).
+            let click = gtk::GestureClick::new();
+            click.set_button(gdk::BUTTON_PRIMARY);
+            let (weak, tile) = (Rc::downgrade(self), Rc::downgrade(&tile));
+            click.connect_pressed(move |gesture, presses, _, _| {
+                let (Some(strip), Some(id)) = (weak.upgrade(), bound_id(&tile)) else { return };
+                if presses == 2 {
+                    strip.annotate(&id);
+                    return;
+                }
+                let toggle =
+                    gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK);
+                strip.select(&id, toggle);
+            });
+            root.add_controller(click);
+        }
+        {
+            let menu = gtk::GestureClick::new();
+            menu.set_button(gdk::BUTTON_SECONDARY);
+            let (weak, tile) = (Rc::downgrade(self), Rc::downgrade(&tile));
+            // Weak too: the gesture is the root's own, and a root held from inside it was
+            // a cycle that kept every tile the row had built, about 10 MB a strip (D139).
+            let anchor = root.downgrade();
+            menu.connect_pressed(move |_, _, x, y| {
+                let (Some(strip), Some(id), Some(anchor)) =
+                    (weak.upgrade(), bound_id(&tile), anchor.upgrade())
+                else {
+                    return;
+                };
+                strip.select(&id, false);
+                strip.open_menu(&anchor, &id, x, y);
+            });
+            root.add_controller(menu);
+        }
+        tile
+    }
+
+    /// The card in a tile: the same widgets for every kind of capture, which is most of
+    /// what makes them look the same (D109).
+    fn build_face(self: &Rc<Self>, tile: &Rc<Tile>) -> Face {
         // The picture fills the card. Its thumbnail is already the card's shape -- the
         // middle of a wide capture, the top of a tall one -- so `Cover` crops nothing.
         let picture = gtk::Picture::new();
@@ -901,7 +1021,7 @@ impl Strip {
         app.set_halign(gtk::Align::End);
         app.set_valign(gtk::Align::End);
         frame.add_overlay(&app);
-        root.append(&frame);
+        tile.root.append(&frame);
 
         let footer = gtk::Stack::new();
         footer.set_hhomogeneous(false);
@@ -918,118 +1038,118 @@ impl Strip {
         restore.set_halign(gtk::Align::Center);
         footer.add_named(&restore, Some("restore"));
         footer.set_visible_child_name("time");
-        root.append(&footer);
+        tile.root.append(&footer);
 
-        let tile = Rc::new(Tile {
-            item: item.downgrade(),
-            root: root.clone(),
-            picture,
-            placeholder,
-            kind,
-            length,
-            app,
-            frame,
-            time,
-            footer,
-            id: RefCell::new(String::new()),
-            created_at: Cell::new(0),
-            generation: Cell::new(0),
-            wanted: RefCell::new(None),
-            showing: Cell::new(Showing::Nothing),
+        let (weak, tile) = (Rc::downgrade(self), Rc::downgrade(tile));
+        restore.connect_clicked(move |_| {
+            if let (Some(strip), Some(id)) = (weak.upgrade(), bound_id(&tile)) {
+                strip.restore(std::slice::from_ref(&id));
+            }
         });
-
-        // Every handler reads the tile's id when it fires: the tile is recycled, and the
-        // entry it showed when the handler was connected is long gone by then.
-        let id_of = |tile: &Weak<Tile>| {
-            tile.upgrade().map(|tile| tile.id.borrow().clone()).filter(|id| !id.is_empty())
-        };
-        {
-            let (weak, tile) = (Rc::downgrade(self), Rc::downgrade(&tile));
-            restore.connect_clicked(move |_| {
-                if let (Some(strip), Some(id)) = (weak.upgrade(), id_of(&tile)) {
-                    strip.restore(std::slice::from_ref(&id));
-                }
-            });
-        }
-        {
-            // One click selects (Ctrl toggles), two open the editor (`HIS-01`).
-            let click = gtk::GestureClick::new();
-            click.set_button(gdk::BUTTON_PRIMARY);
-            let (weak, tile) = (Rc::downgrade(self), Rc::downgrade(&tile));
-            click.connect_pressed(move |gesture, presses, _, _| {
-                let (Some(strip), Some(id)) = (weak.upgrade(), id_of(&tile)) else { return };
-                if presses == 2 {
-                    strip.annotate(&id);
-                    return;
-                }
-                let toggle =
-                    gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK);
-                strip.select(&id, toggle);
-            });
-            root.add_controller(click);
-        }
-        {
-            let menu = gtk::GestureClick::new();
-            menu.set_button(gdk::BUTTON_SECONDARY);
-            let (weak, tile) = (Rc::downgrade(self), Rc::downgrade(&tile));
-            // Weak too: the gesture is the root's own, and a root held from inside it was
-            // a cycle that kept every tile the row had built, about 10 MB a strip (D139).
-            let anchor = root.downgrade();
-            menu.connect_pressed(move |_, _, x, y| {
-                let (Some(strip), Some(id), Some(anchor)) =
-                    (weak.upgrade(), id_of(&tile), anchor.upgrade())
-                else {
-                    return;
-                };
-                strip.select(&id, false);
-                strip.open_menu(&anchor, &id, x, y);
-            });
-            root.add_controller(menu);
-        }
-        tile
+        Face { picture, placeholder, kind, length, app, frame, time, footer }
     }
 
-    /// Points a tile at an entry. Its picture is drawn at once if it is in memory, and
-    /// otherwise read once the tile turns out to be near the screen (`load_near`).
+    /// Points a tile at an entry. A tile near the screen shows it at once, with its picture
+    /// if that is in memory; one further off is only told which entry it is, and gets its
+    /// card and its picture when it turns out to be near (`load_near`).
     fn bind_tile(self: &Rc<Self>, tile: &Rc<Tile>, entry: &Entry) {
         tile.generation.set(tile.generation.get() + 1);
         *tile.id.borrow_mut() = entry.id.clone();
         tile.created_at.set(entry.created_at);
-        tile.time.set_text(&entry.age_label(glib::real_time().unsigned_abs()));
-        tile.kind.set_icon_name(Some(entry.kind.icon()));
-        tile.placeholder.set_icon_name(Some(entry.kind.icon()));
-        let length = entry.duration_ms.map(octosnap_media::text::duration_label);
-        tile.length.set_visible(length.is_some());
-        tile.length.set_text(length.as_deref().unwrap_or_default());
-        while let Some(child) = tile.app.first_child() {
-            tile.app.remove(&child);
-        }
-        if let Some(badge) = app_badge(entry) {
-            tile.app.append(&badge);
-        }
-        tile.frame.set_tooltip_text(Some(&tooltip(entry)));
-        tile.show_selected(self.selected.borrow().contains(&entry.id));
-
         let thumb =
             entry.thumb_path.clone().or_else(|| entry.dir().map(|dir| dir.join(THUMB_FILE)));
-        let Some(thumb) = thumb else {
-            tile.wanted.replace(None);
-            tile.show(None, true, Showing::Missing);
-            return;
-        };
-        let cached = PICTURES.with(|pictures| pictures.borrow_mut().get(&thumb));
-        tile.wanted.replace(Some(Wanted {
+        tile.wanted.replace(thumb.map(|thumb| Wanted {
             thumb,
             capture: entry.path.clone(),
             size: (entry.width, entry.height),
         }));
+        tile.showing.set(Showing::Nothing);
+        tile.show_selected(self.selected.borrow().contains(&entry.id));
+        if tile.face.get().is_some() || tile.position().is_some_and(|at| self.near(f64::from(at))) {
+            self.furnish(tile, entry);
+        } else {
+            self.queue_load();
+        }
+    }
+
+    /// Gives a tile its card, if it has none yet, and writes the entry on it.
+    fn furnish(self: &Rc<Self>, tile: &Rc<Tile>, entry: &Entry) {
+        let face = tile.face.get_or_init(|| self.build_face(tile));
+        face.time.set_text(&entry.age_label(glib::real_time().unsigned_abs()));
+        face.kind.set_icon_name(Some(entry.kind.icon()));
+        face.placeholder.set_icon_name(Some(entry.kind.icon()));
+        let length = entry.duration_ms.map(octosnap_media::text::duration_label);
+        face.length.set_visible(length.is_some());
+        face.length.set_text(length.as_deref().unwrap_or_default());
+        while let Some(child) = face.app.first_child() {
+            face.app.remove(&child);
+        }
+        if let Some(badge) = app_badge(entry) {
+            face.app.append(&badge);
+        }
+        face.frame.set_tooltip_text(Some(&tooltip(entry)));
+        // A tile made after the strip was shown, with the icons of its kind and its app.
+        crate::icons::hold(&tile.root);
+        tile.show_selected(self.selected.borrow().contains(&entry.id));
+
+        let cached = tile
+            .wanted
+            .borrow()
+            .as_ref()
+            .map(|wanted| PICTURES.with(|pictures| pictures.borrow_mut().get(&wanted.thumb)));
         match cached {
-            Some(texture) => tile.show(Some(&texture), true, Showing::Picture),
-            None => {
+            Some(Some(texture)) => tile.show(Some(&texture), true, Showing::Picture),
+            Some(None) => {
                 tile.show(None, true, Showing::Nothing);
                 self.queue_load();
             }
+            None => tile.show(None, true, Showing::Missing),
         }
+    }
+
+    /// Gives a card to every bound tile near the screen that has none.
+    fn furnish_near(self: &Rc<Self>) {
+        // Collected first: making widgets is not something to do with the list borrowed.
+        let bare: Vec<Rc<Tile>> = self
+            .tiles
+            .borrow()
+            .iter()
+            .filter(|tile| {
+                tile.face.get().is_none()
+                    && tile.position().is_some_and(|at| self.near(f64::from(at)))
+            })
+            .cloned()
+            .collect();
+        for tile in bare {
+            let item = tile.item.upgrade().and_then(|item| item.item());
+            if let Some(object) = item.and_downcast::<glib::BoxedAnyObject>() {
+                self.furnish(&tile, &object.borrow::<Entry>());
+            }
+        }
+    }
+
+    /// Where the row is, in tiles from its start, and how many the screen holds: tile `n`
+    /// spans `n..n + 1`. `None` until the row has been allocated. Every row is the same
+    /// width, so this is counted off the scroll position rather than measured.
+    fn seen(&self) -> Option<(f64, f64)> {
+        let adjustment = self.scroller.hadjustment();
+        let page = adjustment.page_size();
+        if page <= 0.0 {
+            return None;
+        }
+        let mut from = adjustment.value() - adjustment.lower();
+        if self.list.direction() == gtk::TextDirection::Rtl {
+            // A horizontal list runs from the right in a right-to-left locale, and its
+            // adjustment the other way.
+            from = adjustment.upper() - page - adjustment.value();
+        }
+        let pitch = f64::from(TILE_WIDTH + TILE_GAP);
+        Some((from / pitch, page / pitch))
+    }
+
+    /// Whether the tile at place `at` is near enough to the screen to need its card.
+    fn near(&self, at: f64) -> bool {
+        near_screen(at, self.seen(), self.heading.get())
     }
 
     /// A look at which tiles are near the screen, once, on the next turn of the main loop.
@@ -1038,47 +1158,42 @@ impl Strip {
             return;
         }
         let weak = Rc::downgrade(self);
-        glib::idle_add_local_once(move || {
+        // Ahead of the next frame: GTK draws at a higher priority than an ordinary idle
+        // callback, which could so run after the frame that first shows the row moved.
+        glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
             if let Some(strip) = weak.upgrade() {
                 strip.load_near();
             }
+            glib::ControlFlow::Break
         });
     }
 
-    /// Gives the tiles near the screen their pictures, nearest first, and takes them from
-    /// the tiles far from it (D109).
+    /// Gives the tiles near the screen their cards and pictures, the pictures nearest
+    /// first, and takes the pictures from the tiles far from it (D109, D216).
     ///
     /// A `GtkListView` keeps up to two hundred rows built however few are on screen, so
     /// every tile of a strip that size is bound the moment it opens, and reading every
     /// bound tile's picture was a hundred and fifty files decoded before the strip had
-    /// settled. Every row is the same width, so which rows are near is counted off the
-    /// scroll position rather than measured: a screen's width either side is read ahead,
-    /// and a picture more than two screens away is let go, to come back from the cache.
-    fn load_near(&self) {
+    /// settled; making every tile's widgets was most of what a warm open cost. A screen's
+    /// width either side is got ready ahead, and a picture more than two screens away is
+    /// let go, to come back from the cache. A card once made is kept, and recycled.
+    fn load_near(self: &Rc<Self>) {
         self.load_queued.set(false);
-        let adjustment = self.scroller.hadjustment();
-        let page = adjustment.page_size();
-        if page <= 0.0 {
-            // Not allocated yet; the allocation's `changed` asks again.
-            return;
-        }
-        let mut from = adjustment.value() - adjustment.lower();
-        if self.list.direction() == gtk::TextDirection::Rtl {
-            // A horizontal list runs from the right in a right-to-left locale, and its
-            // adjustment the other way.
-            from = adjustment.upper() - page - adjustment.value();
-        }
-        // In tiles from the start of the row: tile `n` spans `n..n + 1`.
-        let pitch = f64::from(TILE_WIDTH + TILE_GAP);
-        let near = (from - page) / pitch..(from + 2.0 * page) / pitch;
-        let kept = (from - 2.0 * page) / pitch..(from + 3.0 * page) / pitch;
-        let centre = (from + page / 2.0) / pitch;
+        // Not allocated yet; the allocation's `changed` asks again.
+        let Some((from, page)) = self.seen() else { return };
+        self.furnish_near();
+        let near = from - page..from + 2.0 * page;
+        let kept = from - 2.0 * page..from + 3.0 * page;
+        let centre = from + page / 2.0;
         let meets =
             |range: &std::ops::Range<f64>, at: f64| at + 1.0 > range.start && at < range.end;
         let mut wanted = Vec::new();
         let mut parked = 0;
         for tile in self.tiles.borrow().iter() {
             let Some(at) = tile.position().map(f64::from) else { continue };
+            if tile.face.get().is_none() {
+                continue;
+            }
             match tile.showing.get() {
                 Showing::Nothing if meets(&near, at) => {
                     wanted.push(((at + 0.5 - centre).abs(), Rc::clone(tile)));
@@ -1104,8 +1219,10 @@ impl Strip {
     fn tick(&self) {
         let now = glib::real_time().unsigned_abs();
         for tile in self.tiles.borrow().iter() {
-            if !tile.id.borrow().is_empty() {
-                tile.time.set_text(&relative_time(tile.created_at.get(), now));
+            if let Some(face) = tile.face.get()
+                && !tile.id.borrow().is_empty()
+            {
+                face.time.set_text(&relative_time(tile.created_at.get(), now));
             }
         }
     }
@@ -1188,7 +1305,7 @@ impl Strip {
 
     /// The arrow keys: one tile along, or the first when nothing is selected -- scrolled
     /// into view, since the row only builds the tiles it shows.
-    fn move_selection(&self, delta: isize) {
+    fn move_selection(self: &Rc<Self>, delta: isize) {
         let shown = self.shown.borrow();
         if shown.is_empty() {
             return;
@@ -1208,6 +1325,9 @@ impl Strip {
         drop(shown);
         self.select(&id, false);
         let at = u32::try_from(next).unwrap_or(0);
+        // The row moves in the next layout: the cards there are made now.
+        self.heading.set(Some(at));
+        self.furnish_near();
         self.list.scroll_to(at, gtk::ListScrollFlags::NONE, None::<gtk::ScrollInfo>);
     }
 
@@ -1353,6 +1473,8 @@ impl Strip {
         let window = self.window.clone();
         let app = self.app.clone();
         glib::spawn_future_local(async move {
+            // The strip can be closed under the chooser, by its own shortcut.
+            let _busy = crate::busy::begin();
             let dialog = gtk::FileDialog::builder()
                 .title(crate::qao::save_title(&capture))
                 .initial_name(flow.suggested_name(&capture))
@@ -1612,17 +1734,18 @@ impl Tile {
     /// that had to be read fades in.
     fn show(&self, texture: Option<&gdk::Texture>, instant: bool, showing: Showing) {
         self.showing.set(showing);
-        self.picture.set_paintable(texture);
-        self.placeholder.set_visible(texture.is_none());
+        let Some(face) = self.face.get() else { return };
+        face.picture.set_paintable(texture);
+        face.placeholder.set_visible(texture.is_none());
         if instant {
-            self.picture.add_css_class("instant");
+            face.picture.add_css_class("instant");
         } else {
-            self.picture.remove_css_class("instant");
+            face.picture.remove_css_class("instant");
         }
         if texture.is_some() {
-            self.picture.add_css_class("loaded");
+            face.picture.add_css_class("loaded");
         } else {
-            self.picture.remove_css_class("loaded");
+            face.picture.remove_css_class("loaded");
         }
     }
 
@@ -1632,7 +1755,9 @@ impl Tile {
         } else {
             self.root.remove_css_class("selected");
         }
-        self.footer.set_visible_child_name(if on { "restore" } else { "time" });
+        if let Some(face) = self.face.get() {
+            face.footer.set_visible_child_name(if on { "restore" } else { "time" });
+        }
     }
 
     /// Lets go of the entry: a picture still on its way for it is dropped when it lands.
@@ -1874,4 +1999,28 @@ listview.octosnap-history-row > row {{
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Which tiles are given their cards: a screen either side of what is seen, the first
+    /// screens before the row is allocated, and where the keys are sending it.
+    #[test]
+    fn only_the_tiles_near_the_screen_want_a_card() {
+        let near = |seen, heading| -> Vec<u32> {
+            (0..200).filter(|&at| near_screen(f64::from(at), seen, heading)).collect()
+        };
+        // Seven tiles on screen from the twentieth: seven either side as well.
+        assert_eq!(near(Some((20.0, 7.0)), None), (13..34).collect::<Vec<_>>());
+        // Half a tile into the row: the tiles cut by either edge count.
+        assert_eq!(near(Some((20.5, 7.0)), None), (13..35).collect::<Vec<_>>());
+        // Not allocated: two screens of the widest strip.
+        assert_eq!(near(None, None), (0..14).collect::<Vec<_>>());
+        // Left from the first goes to the last, which is not on screen yet.
+        let jump = near(Some((0.0, 7.0)), Some(199));
+        assert_eq!(jump[..14], (0..14).collect::<Vec<_>>()[..]);
+        assert_eq!(jump[14..], (193..200).collect::<Vec<_>>()[..]);
+    }
 }

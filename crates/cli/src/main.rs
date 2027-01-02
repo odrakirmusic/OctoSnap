@@ -1276,6 +1276,9 @@ async fn record(
         wall = wall.elapsed().as_secs_f64(),
         path = kept.dir.display(),
     );
+    if let Some(why) = &kept.cut_short {
+        eprintln!("octosnap: the recording was cut short: {why}");
+    }
     let started = std::time::Instant::now();
     let options = octosnap_media::gif_edit::TrimOptions {
         quality: plan.quality,
@@ -1382,8 +1385,8 @@ const STDIN_LIMIT: u64 = 512 << 20;
 ///
 /// Written where the app can read it, this process's cache directory, which a Flatpak's
 /// app shares, under a name with the extension its bytes call for: the app tells a GIF
-/// from a still by the name. The app copies it into the spool while it answers the call
-/// (`import`), so it is removed once the call returns. The history calls it what the file
+/// from a still by the name. The app opens it while it answers the call (`import`), and
+/// reads it after, so it is removed once the call returns. The history calls it what the file
 /// is called, so the name is "Standard input".
 fn with_standard_input(connection: &gio::DBusConnection, action: &str) -> bool {
     let mut bytes = Vec::new();

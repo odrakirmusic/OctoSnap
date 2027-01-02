@@ -28,7 +28,7 @@ use std::ops::Range;
 
 use crate::StitchError;
 use crate::align::{self, Fixed};
-use crate::frame::Frame;
+use crate::frame::{Frame, strip_keeps};
 use crate::signature::{Row, Signatures};
 
 /// `spec/07` §1.2: "if 3 failures -> stop (end reached)".
@@ -616,9 +616,10 @@ impl Stitcher {
 
     /// The stitched capture as it stands, in the user's own orientation.
     ///
-    /// The live preview strip (`spec/07` §1.1 item 3) is this, scaled down. Composed on
-    /// demand rather than kept composed, because the sticky footer comes from whichever
-    /// frame is the last one *so far* and changes under every step.
+    /// Composed on demand rather than kept composed, because the sticky footer comes from
+    /// whichever frame is the last one *so far* and changes under every step. A copy of
+    /// the whole canvas: [`Self::preview`] and [`Self::finish`] are what a capture in
+    /// flight and a finished one are asked for instead.
     #[must_use]
     pub fn composed(&self) -> Option<Frame> {
         let first = self.first.as_ref()?;
@@ -647,9 +648,74 @@ impl Stitcher {
         Some(self.upright(canvas))
     }
 
-    /// The finished capture.
-    pub fn finish(self) -> Result<Frame, StitchError> {
-        self.composed().ok_or(StitchError::Empty)
+    /// What the live preview strip shows (`spec/07` §1.1 item 3): [`Self::composed`] cut
+    /// to a `width` x `height` box at the end that is [`Self::growing`], as
+    /// [`Frame::strip`] cuts it, but made from the rows that box shows and none besides.
+    ///
+    /// It is asked for four times a second while somebody scrolls, on the worker the next
+    /// frame is waiting for, and composing the whole canvas to keep a few hundred rows of
+    /// it copied 150 MB at 1920 x 20 000.
+    #[must_use]
+    pub fn preview(&self, width: u32, height: u32) -> Option<Frame> {
+        let first = self.first.as_ref()?;
+        // The canvas as `composed` stacks it, in the algorithm's own orientation.
+        let parts = match self.body.as_ref() {
+            None => [Some((first, 0..first.height())), None, None],
+            Some(body) => {
+                let fixed = self.fixed.unwrap_or_default();
+                let footer =
+                    self.last.as_ref().filter(|_| fixed.footer > 0).map(|last| {
+                        (last, last.height().saturating_sub(fixed.footer)..last.height())
+                    });
+                [Some((first, 0..fixed.header)), Some((body, 0..body.height())), footer]
+            }
+        };
+        let length: u32 = parts.iter().flatten().map(|(_, rows)| rows.end - rows.start).sum();
+        let (width, height) = (width.max(1), height.max(1));
+        let direction = self.growing();
+        let (box_along, box_across) =
+            if direction.horizontal() { (width, height) } else { (height, width) };
+        let keep = strip_keeps(length, first.width(), box_along, box_across);
+        // Down the algorithm's canvas, the end that grew is the foot unless the page has
+        // just gone back past the start, whichever way up the user sees it.
+        let from = if self.grew_back { 0 } else { length - keep };
+        let mut pixels = Vec::with_capacity((first.width() as usize) * (keep as usize) * 4);
+        let mut above = 0;
+        for (frame, rows) in parts.iter().flatten() {
+            let many = rows.end - rows.start;
+            let start = from.saturating_sub(above).min(many);
+            let end = (from + keep).saturating_sub(above).min(many);
+            pixels.extend_from_slice(frame.rows_bytes(rows.start + start..rows.start + end));
+            above += many;
+        }
+        let shown = Frame::new(first.width(), keep, pixels).ok()?;
+        Some(self.upright(shown).thumbnail(width, height))
+    }
+
+    /// The finished capture: [`Self::composed`], made in the buffers the stitcher holds
+    /// rather than in copies of them.
+    ///
+    /// The canvas is by far the largest thing there is here -- 150 MB at 1920 x 20 000, 490
+    /// MB at the cap -- and `composed` clones it, then stacks and turns copies of the clone.
+    /// Here it is taken, the sticky runs are put round it where it lies and it is turned
+    /// over in place. Only a sideways capture still needs a second buffer, to be turned on
+    /// its side, and everything else has gone by then.
+    pub fn finish(mut self) -> Result<Frame, StitchError> {
+        let first = self.first.take().ok_or(StitchError::Empty)?;
+        self.rows = Vec::new();
+        let Some(mut canvas) = self.body.take() else {
+            // Nothing matched: the one frame, as `composed` says.
+            drop(self.last.take());
+            return Ok(self.upright(first));
+        };
+        let fixed = self.fixed.unwrap_or_default();
+        let last = self.last.take();
+        let footer = last.as_ref().filter(|_| fixed.footer > 0).map_or(&[][..], |last| {
+            last.rows_bytes(last.height().saturating_sub(fixed.footer)..last.height())
+        });
+        canvas.wrap(first.rows_bytes(0..fixed.header), footer);
+        drop((first, last));
+        Ok(self.upright(canvas))
     }
 
     /// The size so far, in the user's orientation.
@@ -709,8 +775,10 @@ impl Stitcher {
     }
 
     /// Back the way the user is looking at it: [`Self::facing`] undone, in reverse.
-    fn upright(&self, frame: Frame) -> Frame {
-        let frame = if self.direction.backwards() { frame.flip() } else { frame };
+    fn upright(&self, mut frame: Frame) -> Frame {
+        if self.direction.backwards() {
+            frame.flip_in_place();
+        }
         if self.direction.horizontal() { frame.transpose() } else { frame }
     }
 }
@@ -1441,6 +1509,68 @@ mod tests {
                 assert_ne!(next, Next::Stop(End::Unmatched), "{count} images, frame {i}");
             }
             assert_eq!(stitcher.size(), (240, 570), "{count} images: every row of the page");
+        }
+    }
+
+    /// The boxes a preview is cut to below: smaller than the capture both ways, far longer
+    /// than it is wide, wider than it, and larger than all of it.
+    const BOXES: [(u32, u32); 4] = [(24, 40), (16, 300), (500, 90), (900, 900)];
+
+    /// A frame of the downward page, as a capture going `direction` would be handed it.
+    fn facing_back(frame: Frame, direction: Direction) -> Frame {
+        let frame = if direction.backwards() { frame.flip() } else { frame };
+        if direction.horizontal() { frame.transpose() } else { frame }
+    }
+
+    /// Stitches the frames of a page with sticky runs scrolled to each of `tops`, and at
+    /// every step holds the preview to the strip of the whole capture, and the finished
+    /// capture to the composed one. Answers whether the capture ever grew back.
+    fn preview_and_finish_agree(
+        direction: Direction,
+        sticky_rows: (u32, u32),
+        tops: &[u32],
+    ) -> bool {
+        let (header, footer) = sticky_rows;
+        let what = format!("{direction:?}, sticky {sticky_rows:?}, {tops:?}");
+        let mut stitcher = Stitcher::new(direction, Limits::default()).both_ways();
+        assert_eq!(stitcher.preview(24, 40), None, "{what}: nothing yet");
+        let mut grew_back = false;
+        for &top in tops {
+            let frame = sticky(64, 200, top, 0, header, footer);
+            stitcher.push(facing_back(frame, direction), 50).expect("a frame");
+            grew_back |= stitcher.grew_back;
+            let composed = stitcher.composed().expect("a canvas");
+            for (width, height) in BOXES {
+                assert_eq!(
+                    stitcher.preview(width, height),
+                    Some(composed.strip(width, height, stitcher.growing())),
+                    "{what}: at {top}, in {width}x{height}"
+                );
+            }
+        }
+        let composed = stitcher.composed().expect("a canvas");
+        assert_eq!(stitcher.finish().expect("a capture"), composed, "{what}: finished");
+        grew_back
+    }
+
+    /// Every way up, with sticky runs and without: on, back over what is there, and past
+    /// where the capture began, which is where the growing end changes places.
+    #[test]
+    fn a_preview_and_a_finished_capture_are_the_composed_one_every_way() {
+        use Direction::{Down, Left, Right, Up};
+        for direction in [Down, Up, Right, Left] {
+            for sticky_rows in [(0, 0), (24, 0), (0, 18), (24, 18)] {
+                // Before anything has been placed, and then one way only.
+                preview_and_finish_agree(direction, sticky_rows, &[200]);
+                preview_and_finish_agree(direction, sticky_rows, &[0, 50, 100, 150]);
+                let back = [200, 250, 300, 250, 200, 150, 100, 150, 200, 250, 300, 350];
+                assert!(
+                    preview_and_finish_agree(direction, sticky_rows, &back),
+                    "{direction:?}, sticky {sticky_rows:?}: the capture never grew back"
+                );
+                // Going the other way from the first: the capture turns round.
+                preview_and_finish_agree(direction, sticky_rows, &[300, 250, 200, 150]);
+            }
         }
     }
 }

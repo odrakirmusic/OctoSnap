@@ -25,3 +25,6 @@ extension/dist/
 
 # Local scratch
 /scratch/
+
+# Python leaves these beside a script it imports.
+__pycache__/

@@ -26,11 +26,18 @@ export const QAO_MARGIN = 16;
 /** `spec/04` §2, measured: distance between stacked cards. */
 export const QAO_GAP = 8;
 
+/**
+ * A rectangle of the extension's own, which one of GNOME's is not: GJS keeps the sides of that
+ * one behind its prototype, so `{ ...r }` copies nothing of it, and the app was told that a card
+ * was where it had been before it was placed (D230). GNOME's has a `copy()`, and so does not pass
+ * for one of these: its sides are read one by one where it comes in.
+ */
 export interface Rect {
     x: number;
     y: number;
     width: number;
     height: number;
+    copy?: never;
 }
 
 export interface Size {

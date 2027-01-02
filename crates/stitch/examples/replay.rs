@@ -11,11 +11,20 @@
 
 #![allow(clippy::expect_used)]
 
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_target(false)
-        .without_time()
+    // Errors only, unless `RUST_LOG` asks for more.
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .filter(|directives| !directives.is_empty())
+        .and_then(|directives| directives.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::ERROR));
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_target(false).without_time())
+        .with(filter)
         .init();
     let mut args = std::env::args().skip(1);
     let dir = args.next().expect("a directory of kept frames");

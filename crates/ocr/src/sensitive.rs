@@ -29,7 +29,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 
 use crate::links::{is_email, tokens, trim};
-use crate::{Bounds, Word};
+use crate::{Bounds, Script, Word};
 
 /// What a covered run is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -566,52 +566,125 @@ fn merge(mut found: Vec<Span>) -> Vec<Span> {
 /// placed by its share of the box's characters, which is close for the fonts screens use,
 /// and widened by half a character each side and a little above and below, so that what a
 /// redaction leaves visible of a proportional font is its neighbours and not its ends.
+///
+/// A line with Arabic in it is searched twice: from the left, as the engine says it, and as
+/// it is read (D220). An app in Arabic lays the groups of a phone number out from the right,
+/// and an address can be joined to the word beside it: neither is what it is from the left.
 #[must_use]
 pub fn find(words: &[Word]) -> Vec<Found> {
+    let rows = crate::shape::rows_of(words);
     let mut found = Vec::new();
-    for line in crate::shape::rows_of(words) {
-        let mut text = String::new();
-        let mut starts = Vec::with_capacity(line.len());
-        for word in &line {
-            if !text.is_empty() {
-                text.push(' ');
-            }
-            starts.push(text.len());
-            text.push_str(&word.text);
-        }
-        for span in spans(&text) {
-            let mut bounds: Option<Bounds> = None;
-            for (word, &start) in line.iter().zip(&starts) {
-                let end = start + word.text.len();
-                if span.range.end <= start || span.range.start >= end {
-                    continue;
-                }
-                let from = span.range.start.max(start) - start;
-                let to = span.range.end.min(end) - start;
-                let part = part_of(word, from, to);
-                bounds = Some(bounds.map_or(part, |b| b.union(part)));
-            }
-            if let Some(bounds) = bounds {
-                found.push(Found { kind: span.kind, bounds });
-            }
+    for (row, read) in rows.iter().zip(crate::direction::read(&rows)) {
+        found.extend(Searched::from_the_left(row).found());
+        if let Some(read) = read {
+            found.extend(Searched::as_it_is_read(&read).found());
         }
     }
-    found
+    once(found)
 }
 
-/// The part of `word`'s box that holds its text's bytes `from..to`, widened.
+/// [`find`] in what several packs read of one picture: what any of them finds.
+#[must_use]
+pub fn find_in(readings: &[&[Word]]) -> Vec<Found> {
+    once(readings.iter().flat_map(|words| find(words)).collect())
+}
+
+/// Whether the picture that gave `words`, read for `script`, should be read with the Latin
+/// pack as well, for [`find_in`]: when it was another pack that read it.
+///
+/// What is looked for is written in Latin letters and digits, on a page in any language, and
+/// every one of them has to be right for a rule to know it. A pack for another script reads
+/// them nearly as well: it takes a `1` for an `l` and puts a space into an address now and
+/// then. Of 619 addresses and numbers on drawn pages in several languages five were lost that
+/// way (D212).
+#[must_use]
+pub fn wants_latin(script: Option<Script>, words: &[Word]) -> bool {
+    let others = |letter| Script::ALL.iter().any(|s| *s != Script::Latin && s.writes(letter));
+    match script {
+        Some(script) => script != Script::Latin,
+        None => words.iter().any(|word| word.text.chars().any(others)),
+    }
+}
+
+/// The same thing found twice, once: two places of which one holds more than half of the
+/// other are made one that holds both, of the larger one's kind. In order down the page.
+fn once(found: Vec<Found>) -> Vec<Found> {
+    let area = |b: Bounds| i64::from(b.width.max(0)) * i64::from(b.height.max(0));
+    let mut kept: Vec<Found> = Vec::new();
+    for mut find in found {
+        // One that joins two that were apart can now hold half of a third.
+        while let Some(at) = kept.iter().position(|other| {
+            let (a, b) = (find.bounds, other.bounds);
+            let across = a.right().min(b.right()) - a.left().max(b.left());
+            let down = a.bottom().min(b.bottom()) - a.top().max(b.top());
+            let both = i64::from(across.max(0)) * i64::from(down.max(0));
+            2 * both > area(a).min(area(b))
+        }) {
+            let other = kept.remove(at);
+            let kind = if area(find.bounds) > area(other.bounds) { find.kind } else { other.kind };
+            find = Found { kind, bounds: find.bounds.union(other.bounds) };
+        }
+        kept.push(find);
+    }
+    kept.sort_by_key(|find| (find.bounds.top(), find.bounds.left()));
+    kept
+}
+
+/// A line's text, and where each of its characters is: how many bytes of the text are before
+/// it, and its box with its place there, counted from the left.
+struct Searched<'a> {
+    text: String,
+    places: Vec<(usize, &'a Word, usize)>,
+}
+
+impl<'a> Searched<'a> {
+    fn of(words: impl Iterator<Item = (&'a Word, Vec<(usize, char)>)>) -> Self {
+        let mut line = Self { text: String::new(), places: Vec::new() };
+        for (word, characters) in words {
+            if !line.text.is_empty() {
+                line.text.push(' ');
+            }
+            for (at, character) in characters {
+                line.places.push((line.text.len(), word, at));
+                line.text.push(character);
+            }
+        }
+        line
+    }
+
+    fn from_the_left(row: &[&'a Word]) -> Self {
+        Self::of(row.iter().map(|word| (*word, word.text.chars().enumerate().collect())))
+    }
+
+    fn as_it_is_read(row: &crate::direction::Reading<'a>) -> Self {
+        Self::of(row.iter().flat_map(|(word, read)| read.iter().map(|c| (*word, c.clone()))))
+    }
+
+    /// What is found in the text, where its characters are.
+    fn found(&self) -> Vec<Found> {
+        let place = |span: Span| {
+            let inside = self.places.iter().filter(|(at, ..)| span.range.contains(at));
+            let inside: Vec<_> = inside.collect();
+            let parts = inside.chunk_by(|(_, a, _), (_, b, _)| std::ptr::eq(*a, *b));
+            let parts = parts.filter_map(|part| {
+                let places = part.iter().map(|(.., at)| *at);
+                Some(part_of(part.first()?.1, places.clone().min()?, places.max()? + 1))
+            });
+            Some(Found { kind: span.kind, bounds: parts.reduce(|a, b| a.union(b))? })
+        };
+        spans(&self.text).into_iter().filter_map(place).collect()
+    }
+}
+
+/// The part of `word`'s box that holds its characters `from..to`, widened.
 fn part_of(word: &Word, from: usize, to: usize) -> Bounds {
     let b = word.bounds;
     let chars = word.text.chars().count().max(1);
-    let before = word.text[..from].chars().count();
-    let through = word.text[..to].chars().count();
     #[allow(clippy::cast_precision_loss)]
     let per = f64::from(b.width) / chars as f64;
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    let (left, right) = (
-        f64::from(b.x) + per * (before as f64 - 0.5),
-        f64::from(b.x) + per * (through as f64 + 0.5),
-    );
+    let (left, right) =
+        (f64::from(b.x) + per * (from as f64 - 0.5), f64::from(b.x) + per * (to as f64 + 0.5));
     let pad = (f64::from(b.height) * 0.15).ceil();
     #[allow(clippy::cast_possible_truncation)]
     let (left, right) =
@@ -747,6 +820,66 @@ mod tests {
         assert_eq!(covered("Password: ********"), []);
         assert_eq!(covered("compass: north"), []);
         assert_eq!(covered("Password:"), []);
+    }
+
+    /// One box of 10 pixels a character.
+    fn line(text: &str, x: i32, y: i32) -> Word {
+        let width = i32::try_from(text.chars().count()).unwrap() * 10;
+        Word::new(text, Bounds::new(x, y, width, 20), 0.99)
+    }
+
+    /// As the model says such a line, from its left end: the app laid the groups of the
+    /// number out from the right, and read from the left they are another number or none.
+    #[test]
+    fn a_number_in_an_arabic_line_is_found_as_it_is_read() {
+        for (text, kind, characters) in [
+            ("34 12 555 22 41+ :\u{641}\u{62a}\u{627}\u{647}", Kind::Phone, 16),
+            (
+                "4567-123-079 \u{641}\u{62a}\u{627}\u{647}\u{644}\u{627} \u{645}\u{642}\u{631}",
+                Kind::Phone,
+                12,
+            ),
+            (
+                "1111 1111 1111 4111 :\u{629}\u{642}\u{627}\u{637}\u{628}\u{644}\u{627} \u{645}\u{642}\u{631}",
+                Kind::Card,
+                19,
+            ),
+            ("support@example.com\u{627}\u{646}\u{644}\u{633}\u{627}\u{631}", Kind::Email, 19),
+        ] {
+            let found = find(&[line(text, 0, 100)]);
+            assert_eq!(found.len(), 1, "{text}");
+            assert_eq!(found[0].kind, kind, "{text}");
+            let b = found[0].bounds;
+            assert!(b.left() <= 0 && (b.right() - characters * 10).abs() <= 10, "{text}: {b:?}");
+        }
+    }
+
+    /// A number that the app set apart is found from the left, and not twice.
+    #[test]
+    fn a_number_that_is_right_from_the_left_is_covered_once() {
+        let text = "+41 22 555 12 34 :\u{641}\u{62a}\u{627}\u{647}";
+        assert_eq!(find(&[line(text, 0, 100)]).len(), 1);
+    }
+
+    #[test]
+    fn a_page_that_another_pack_read_is_read_with_the_latin_one_too() {
+        let (english, russian) = ([line("Hello", 0, 0)], [line("\u{41f}\u{440}\u{438}", 0, 0)]);
+        assert!(!wants_latin(None, &english) && wants_latin(None, &russian));
+        // Chosen in Settings, it reads the digits of an English page as well.
+        assert!(wants_latin(Some(Script::Korean), &english));
+        assert!(!wants_latin(Some(Script::Latin), &russian));
+    }
+
+    /// The Korean pack's readings of an address and a card, and the Latin pack's of the same.
+    #[test]
+    fn what_either_of_two_readings_finds_is_covered_once() {
+        let korean = [line("sara.smith@example. ru", 0, 0), line("4111 1111 1111 1111", 0, 40)];
+        let latin = [line("sara.smith@example.ru", 0, 0), line("4111 1111 1111 1111", 0, 41)];
+        assert_eq!(find(&korean).len(), 1);
+        let found = find_in(&[&korean, &latin]);
+        let kinds: Vec<Kind> = found.iter().map(|find| find.kind).collect();
+        assert_eq!(kinds, [Kind::Email, Kind::Card]);
+        assert!(found[1].bounds.top() < 40 && found[1].bounds.bottom() > 61);
     }
 
     #[test]

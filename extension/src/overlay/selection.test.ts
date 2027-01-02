@@ -12,12 +12,15 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+    centreOf,
     clampToMonitor,
     clipToMonitor,
     cycle,
     dimPieces,
     dominantMonitor,
     dragRatio,
+    drawnSelection,
+    fitToMonitor,
     fixedPoint,
     handleCentre,
     HANDLES,
@@ -26,8 +29,13 @@ import {
     isClick,
     isEmpty,
     middleHalf,
+    middleOf,
+    monitorOf,
     nudge,
     openingSelection,
+    placeIn,
+    pointAt,
+    reachedBy,
     rect,
     rectFromDrag,
     resizeByHandle,
@@ -37,6 +45,7 @@ import {
     scaleLabel,
     setHeight,
     setWidth,
+    settledSelection,
     STEP,
     STEP_FAST,
     toPhysical,
@@ -44,13 +53,31 @@ import {
     bufferScale,
     imageScale,
     scalesUnder,
+    type Handle,
     type Modifiers,
+    type Point,
+    type Rect,
     type ScaledMonitor,
 } from './selection.js';
 
 const NONE: Modifiers = { aspectLock: false, fromCentre: false };
 const ALT: Modifiers = { aspectLock: false, fromCentre: true };
 const SHIFT: Modifiers = { aspectLock: true, fromCentre: false };
+const SHIFT_ALT: Modifiers = { aspectLock: true, fromCentre: true };
+
+/** Two monitors beside each other, the second the larger one. */
+const BESIDE = [
+    { rect: rect(0, 0, 1920, 1080), unit: 1 },
+    { rect: rect(1920, 0, 2560, 1440), unit: 1 },
+];
+
+/** A fixed sequence of whole numbers below `n`, so a failure is the same one every time. */
+function sequence(seed: number): (n: number) => number {
+    return n => {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        return seed % n;
+    };
+}
 
 describe('drag normalisation', () => {
     it('spans anchor to pointer when dragging down-right', () => {
@@ -113,10 +140,12 @@ describe('the ratio a drag keeps', () => {
         expect(dragRatio(true, false, locked, rect(0, 0, 900, 100))).toBe(4 / 3);
     });
 
-    it('goes when Shift comes up, and needs a selection with a height to start', () => {
+    it('goes when Shift comes up, and needs a selection with two sides to start', () => {
         expect(dragRatio(false, false, 4 / 3, r)).toBeNull();
         expect(dragRatio(true, false, null, null)).toBeNull();
         expect(dragRatio(true, false, null, rect(0, 0, 40, 0))).toBeNull();
+        // One pulled straight down gave 0, which was kept and never applied.
+        expect(dragRatio(true, false, null, rect(0, 0, 0, 60))).toBeNull();
     });
 
     it('makes a plain drag free, or 16:9 when the toolbar says so', () => {
@@ -183,6 +212,55 @@ describe('handle resize', () => {
         expect([out.x, out.y]).toEqual([100, 100]);
         expect(out.width).toBe(out.height);
     });
+
+    // D226: measured from the press, so the whole drag is one step, and the formula has to be
+    // right in one. It halved the pointer's way when the steps before no longer made up for it.
+    it('keeps the edge under the pointer when it resizes from the centre', () => {
+        const from = rect(500, 300, 200, 200);
+        expect(resizeByHandle(from, 'left', [300, 999], ALT)).toEqual(rect(300, 300, 600, 200));
+        expect(resizeByHandle(from, 'top-left', [300, 200], ALT)).toEqual(rect(300, 200, 600, 400));
+        expect(resizeByHandle(from, 'right', [660, 0], ALT)).toEqual(rect(540, 300, 120, 200));
+        // Past the centre it is the other side, and the same size.
+        expect(resizeByHandle(from, 'right', [560, 0], ALT)).toEqual(rect(560, 300, 80, 200));
+        // An axis the handle does not move stays as it is, an odd one too.
+        expect(resizeByHandle(rect(500, 300, 201, 99), 'bottom', [0, 420], ALT)).toEqual(
+            rect(500, 278, 201, 142),
+        );
+    });
+
+    it('holds the fixed corner when a locked ratio is turned over', () => {
+        const from = rect(500, 300, 200, 200);
+        expect(resizeByHandle(from, 'bottom-right', [300, 250], SHIFT, 1)).toEqual(rect(300, 100, 200, 200));
+        expect(resizeByHandle(from, 'top-left', [900, 600], SHIFT, 1)).toEqual(rect(700, 500, 200, 200));
+        expect(resizeByHandle(from, 'right', [400, 0], SHIFT, 1)).toEqual(rect(400, 300, 100, 100));
+    });
+
+    it('lets an edge set the other side of a locked ratio, in and out', () => {
+        const from = rect(500, 300, 200, 200);
+        expect(resizeByHandle(from, 'right', [600, 0], SHIFT, 1)).toEqual(rect(500, 300, 100, 100));
+        expect(resizeByHandle(from, 'right', [900, 0], SHIFT, 2)).toEqual(rect(500, 300, 400, 200));
+        expect(resizeByHandle(from, 'top', [0, 400], SHIFT, 2)).toEqual(rect(500, 400, 200, 100));
+        expect(resizeByHandle(from, 'left', [600, 0], SHIFT, 1)).toEqual(rect(600, 300, 100, 100));
+    });
+
+    it('holds its fixed point whatever the handle, the pointer and the ratio', () => {
+        const handles = [
+            'top-left', 'top', 'top-right', 'right', 'bottom-right', 'bottom', 'bottom-left', 'left',
+        ] as const;
+        const from = rect(500, 300, 213, 157);
+        for (const handle of handles) {
+            const [fx, fy] = fixedPoint(from, handle);
+            for (const ratio of [null, 1, 16 / 9, 0.5]) {
+                for (let x = 380; x <= 820; x += 37) {
+                    for (let y = 200; y <= 560; y += 41) {
+                        const out = resizeByHandle(from, handle, [x, y], ratio === null ? NONE : SHIFT, ratio);
+                        expect([out.x, out.x + out.width]).toContain(fx);
+                        expect([out.y, out.y + out.height]).toContain(fy);
+                    }
+                }
+            }
+        }
+    });
 });
 
 describe('clamping and monitor choice', () => {
@@ -202,6 +280,10 @@ describe('clamping and monitor choice', () => {
         expect(clampToMonitor(rect(1500, 100, 200, 200), rect(1536, 0, 1280, 720))).toEqual(
             rect(1536, 100, 200, 200),
         );
+    });
+
+    it('takes the first of two that hold the same share, as Rust does', () => {
+        expect(dominantMonitor(rect(1820, 100, 200, 100), BESIDE.map(s => s.rect))).toBe(0);
     });
 
     it('picks the monitor holding most of the selection', () => {
@@ -250,6 +332,296 @@ describe('clipping a drawn or resized selection', () => {
     it('leaves a selection inside the monitor alone', () => {
         const r = rect(10, 20, 300, 200);
         expect(clipToMonitor(r, rect(0, 0, 1920, 1080), [10, 20], 1.5)).toEqual(r);
+    });
+});
+
+describe('a ratio kept near an edge', () => {
+    const left = BESIDE[0]!.rect;
+    const right = BESIDE[1]!.rect;
+    const free: Modifiers = { aspectLock: false, fromCentre: false };
+    /** A handle taken to `pointer` as the overlay does it: from the press, then cut. */
+    const taken = (from: Rect, handle: Handle, pointer: Point, by: Modifiers, ratio: number | null): Rect =>
+        drawnSelection({ from, handle }, pointer, BESIDE, by, ratio);
+
+    it('stays on the monitor the pointer is on, whatever the ratio adds', () => {
+        // 16:9, its bottom taken down beside the edge to the next monitor: the width it
+        // would have to have lies mostly over there.
+        const r = taken(rect(1700, 300, 200, 113), 'bottom', [1800, 700], { ...free, aspectLock: true }, 16 / 9);
+        expect(r).toEqual(rect(1700, 300, 220, 124));
+    });
+
+    it('goes over when the pointer draws it there', () => {
+        const r = taken(rect(1700, 300, 200, 113), 'right', [2600, 350], { ...free, aspectLock: true }, 16 / 9);
+        expect(r.x).toBe(1920);
+    });
+
+    it('never comes to nothing', () => {
+        expect(taken(rect(300, 500, 1000, 10), 'right', [349, 505], { ...free, aspectLock: true }, 100))
+            .toEqual(rect(300, 500, 49, 1));
+        expect(rectFromDrag([0, 0], [20, 0], { ...free, aspectLock: true }, 100)).toEqual(rect(0, 0, 20, 1));
+    });
+
+    it('keeps its middle with Alt, as far as the nearer edge lets it', () => {
+        const from = rect(1000, 600, 800, 450);
+        const r = taken(from, 'left', [700, 800], { aspectLock: true, fromCentre: true }, 16 / 9);
+        expect(r).toEqual(rect(947, 570, 907, 510));
+        expect(centreOf(r)).toEqual(centreOf(from));
+    });
+
+    it('holds still what it says it holds, for any drag', () => {
+        const upTo = sequence(7);
+        for (let i = 0; i < 20_000; i++) {
+            const from = rect(upTo(1800), upTo(1000), 1 + upTo(110), 1 + upTo(70));
+            const handle = HANDLES[upTo(HANDLES.length)]!;
+            const pointer: Point = [upTo(4480), upTo(1440)];
+            const by = { aspectLock: upTo(2) === 1, fromCentre: upTo(2) === 1 };
+            const ratio = [1, 16 / 9, 0.5, 40][upTo(4)]!;
+            const r = taken(from, handle, pointer, by, ratio);
+            const where = JSON.stringify({ from, handle, pointer, by, ratio, r });
+            const screen = r.x >= right.x ? right : left;
+            expect(r.width >= 0 && r.height >= 0, where).toBe(true);
+            expect(r.x >= screen.x && r.y >= screen.y, where).toBe(true);
+            expect(r.x + r.width <= screen.x + screen.width && r.y + r.height <= screen.y + screen.height, where).toBe(true);
+            // Something one way is something the other.
+            if (by.aspectLock) expect(r.width > 0, where).toBe(r.height > 0);
+            if (screen !== left || r.width === 0 || r.height === 0) continue;
+            const [fx, fy] = by.fromCentre ? centreOf(from) : fixedPoint(from, handle);
+            if (by.fromCentre && by.aspectLock) {
+                expect(centreOf(r), where).toEqual([fx, fy]);
+                // And it is no speck in the middle while the pointer is somewhere else.
+                if (ratio < 2 && Math.abs(pointer[0] - fx) > 4 && Math.abs(pointer[1] - fy) > 4 &&
+                    fx > 4 && fy > 4) expect(Math.max(r.width, r.height), where).toBeGreaterThan(2);
+            }
+            if (!by.fromCentre) {
+                expect(r.x === fx || r.x + r.width === fx, where).toBe(true);
+                expect(r.y === fy || r.y + r.height === fy, where).toBe(true);
+            }
+        }
+    });
+});
+
+describe('a drag with Alt and a ratio, most of it on the next monitor', () => {
+    it('is a selection there, and no speck in the middle', () => {
+        // The pointer goes on, and the selection used to come down to 1x1 where the press was.
+        const press: Point = [1800, 700];
+        expect(drawnSelection({ press }, [2600, 1200], BESIDE, SHIFT_ALT, 1)).toEqual(rect(1680, 580, 240, 240));
+        const over = drawnSelection({ press }, [2900, 1390], BESIDE, SHIFT_ALT, 1);
+        // Down it still has the press in its middle.
+        expect(over).toEqual(rect(1920, 210, 980, 980));
+    });
+});
+
+describe('a drag with Alt and a ratio from the edge of the screen', () => {
+    const one = [BESIDE[0]!];
+    const from = (press: Point, pointer: Point, ratio = 1) =>
+        drawnSelection({ press }, pointer, one, SHIFT_ALT, ratio);
+
+    it('begins at that edge, with the press in the middle the other way', () => {
+        expect(from([1920, 500], [1800, 400])).toEqual(rect(1800, 440, 120, 120));
+        expect(from([500, 1080], [600, 980])).toEqual(rect(450, 980, 100, 100));
+        // A press pushed against the edge is a pixel or a few inside it, and came to 2x2.
+        expect(from([1919, 300], [1519, 700])).toEqual(rect(1519, 100, 401, 401));
+        expect(from([900, 1079], [1300, 679])).toEqual(rect(700, 679, 401, 401));
+        expect(from([1917, 300], [1517, 200], 16 / 9)).toEqual(rect(1517, 187, 403, 227));
+    });
+
+    it('does not turn over at the first column', () => {
+        expect(from([0, 900], [180, 720])).toEqual(rect(0, 810, 180, 180));
+        expect(from([0, 900], [181, 719])).toEqual(rect(0, 810, 181, 181));
+    });
+});
+
+describe('a pointer at the edge of its monitor', () => {
+    const one = [BESIDE[0]!];
+
+    it('is at the edge on the last pixel, which is as far as it goes', () => {
+        expect(reachedBy([1919, 1079], one)).toEqual([1920, 1080]);
+        expect(reachedBy([0, 0], BESIDE)).toEqual([0, 0]);
+        expect(reachedBy([1918, 500], BESIDE)).toEqual([1918, 500]);
+        expect(reachedBy([4479, 1439], BESIDE)).toEqual([4480, 1440]);
+        // Under the first one there is no monitor.
+        expect(reachedBy([300, 1439], BESIDE)).toEqual([300, 1439]);
+    });
+
+    it('is there in the last half of it, which is rounded to past it', () => {
+        expect(reachedBy([1920, 1079], one, [-9, -8])).toEqual([1920, 1080]);
+        expect(reachedBy([1920, 1080], one, [-9, -8])).toEqual([1920, 1080]);
+        expect(reachedBy([1920, 1080], one)).toEqual([1920, 1080]);
+        expect(reachedBy([1921, 500], one)).toEqual([1921, 500]);
+    });
+
+    it('is there with a handle that was taken beside its middle, and never past it', () => {
+        expect(reachedBy([1910, 500], one, [-6, 4])).toEqual([1904, 504]);
+        expect(reachedBy([1919, 1079], one, [-6, -4])).toEqual([1920, 1080]);
+        expect([1909, 1911, 1915, 1919].map(x => reachedBy([x, 500], one, [9, 0])[0])).toEqual([1918, 1920, 1920, 1920]);
+        expect([10, 8, 3, 0].map(x => reachedBy([x, 500], one, [-9, 0])[0])).toEqual([1, 0, 0, 0]);
+    });
+
+    it('goes on where another monitor begins', () => {
+        const across = [1918, 1919, 1920, 1921];
+        expect(across.map(x => reachedBy([x, 500], BESIDE)[0])).toEqual(across);
+        expect(across.map(x => reachedBy([x, 500], BESIDE, [-8, 0])[0])).toEqual([1910, 1911, 1912, 1913]);
+        expect(reachedBy([1919, 1079], BESIDE, [-6, -4])).toEqual([1913, 1080]);
+        expect(reachedBy([1920, 0], BESIDE, [7, 3])).toEqual([1927, 0]);
+        // Lower down the second has nothing beside it.
+        expect(reachedBy([1920, 1200], BESIDE, [7, 3])).toEqual([1920, 1203]);
+    });
+});
+
+describe('a drag along the far edge of the screen that keeps a ratio', () => {
+    const one = [BESIDE[0]!];
+
+    it('keeps the corner it holds', () => {
+        const wide = { from: rect(700, 300, 1220, 780), handle: 'top-left' } as const;
+        const square = { from: rect(1000, 500, 580, 580), handle: 'top-left' } as const;
+        for (const y of [1078, 1079]) {
+            expect(drawnSelection(wide, [100, y], one, SHIFT, 1220 / 780)).toEqual(rect(231, 0, 1689, 1080));
+            expect(drawnSelection(square, [300, y], one, SHIFT, 1)).toEqual(rect(500, 0, 1080, 1080));
+            expect(drawnSelection({ press: [1920, 1080] }, [600, y], one, SHIFT, 1)).toEqual(rect(840, 0, 1080, 1080));
+        }
+        expect(drawnSelection({ press: [1920, 1080] }, [1919, 700], one, SHIFT, 1)).toEqual(rect(1540, 700, 380, 380));
+    });
+
+    it('keeps it in the other layout too', () => {
+        const twice = [{ rect: rect(0, 0, 3840, 2160), unit: 2 }];
+        const r = drawnSelection({ from: rect(1400, 600, 2440, 1560), handle: 'top-left' }, [200, 2159], twice, SHIFT, 1220 / 780);
+        expect([r.x + r.width, r.y + r.height]).toEqual([3840, 2160]);
+        // The lower edge is two thirds of a pixel of the windows' past the last whole one.
+        const thrice = [{ rect: rect(0, 0, 3200, 2000), unit: 3 }];
+        expect(drawnSelection({ press: [3102, 2000] }, [273, 1999], thrice, SHIFT, 0.4)).toEqual(rect(2304, 0, 798, 1998));
+    });
+});
+
+describe('the monitor of a selection that is on none', () => {
+    const monitors = BESIDE.map(s => s.rect);
+
+    it('is the nearest', () => {
+        expect(monitorOf(rect(-100, 250, 100, 50), monitors)).toBe(0);
+        expect(monitorOf(rect(5000, 250, 100, 50), monitors)).toBe(1);
+        // Under the first, whose lower edge is higher than the second's.
+        expect(monitorOf(rect(300, 1200, 100, 50), monitors)).toBe(0);
+        // Over the corner of the second, which is as far from the first.
+        expect(monitorOf(rect(1920, -10, 400, 8), monitors)).toBe(1);
+        expect(monitorOf(rect(0, 0, 1, 1), [])).toBeNull();
+    });
+
+    it('brings it back to the edge it went over', () => {
+        expect(settledSelection(rect(-100, 250, 100, 50), BESIDE)).toEqual(rect(0, 250, 100, 50));
+        expect(settledSelection(rect(-10, 300, 8, 400), BESIDE)).toEqual(rect(0, 300, 8, 400));
+        expect(settledSelection(rect(300, -60, 100, 50), BESIDE)).toEqual(rect(300, 0, 100, 50));
+    });
+
+    it('takes a handle turned over beside a stretch no monitor covers', () => {
+        const screens = [{ rect: rect(0, 0, 2560, 1440), unit: 1 }, { rect: rect(2560, 480, 1536, 960), unit: 1 }];
+        const r = drawnSelection({ from: rect(2000, 50, 560, 300), handle: 'left' }, [2800, 600], screens);
+        expect(monitorOf(r, screens.map(s => s.rect))).not.toBeNull();
+        expect(dominantMonitor(r, screens.map(s => s.rect))).not.toBeNull();
+    });
+
+    it('is the one a straight pull with a ratio was made on', () => {
+        // What the pointer drew is nothing wide, and the side the ratio adds decided.
+        expect(drawnSelection({ press: [1850, 300] }, [1850, 700], BESIDE, SHIFT, 1)).toEqual(rect(1850, 300, 70, 70));
+        expect(drawnSelection({ press: [1850, 300] }, [1851, 700], BESIDE, SHIFT, 1)).toEqual(rect(1850, 300, 70, 70));
+        // Along the last pixels of it, where it begins at the edge of the next one.
+        expect(drawnSelection({ press: [1920, 300] }, [1919, 700], BESIDE, SHIFT, 1)).toEqual(rect(1520, 300, 400, 400));
+        const above = [BESIDE[0]!, { rect: rect(0, 1080, 1920, 1080), unit: 1 }];
+        expect(drawnSelection({ press: [300, 1000] }, [700, 1000], above, SHIFT, 1)).toEqual(rect(300, 1000, 80, 80));
+    });
+});
+
+describe('the largest selection of a ratio in another one', () => {
+    it('is in its middle', () => {
+        expect(middleOf(rect(480, 270, 960, 540), 1)).toEqual(rect(690, 270, 540, 540));
+        expect(middleOf(rect(480, 270, 960, 540), 4)).toEqual(rect(480, 420, 960, 240));
+        expect(middleOf(rect(480, 270, 960, 540), null)).toEqual(rect(480, 270, 960, 540));
+    });
+});
+
+describe('a ratio where the selection does not fit', () => {
+    it('is kept, at the largest that does', () => {
+        const screen = [{ rect: rect(0, 0, 1920, 1080), unit: 1 }];
+        const square = settledSelection(rect(100, 200, 1600, 500), screen, 1, own => setWidth(own, own.width, 1));
+        expect(square).toEqual(rect(100, 0, 1080, 1080));
+        const typed = settledSelection(
+            rect(0, 0, 160, 90), [{ rect: rect(0, 0, 1920, 1200), unit: 1 }], 16 / 9, own => setWidth(own, 5000, 16 / 9));
+        expect(typed).toMatchObject({ width: 1920, height: 1080 });
+        expect(settledSelection(rect(10, 10, 1920, 1080), [{ rect: rect(0, 0, 1536, 960), unit: 1 }], 16 / 9))
+            .toEqual(rect(0, 10, 1536, 864));
+    });
+
+    it('takes nothing from one that fits, nor from a free one', () => {
+        expect(fitToMonitor(rect(10, 10, 300, 200), rect(0, 0, 1920, 1080), 16 / 9)).toEqual(rect(10, 10, 300, 200));
+        expect(fitToMonitor(rect(10, 10, 3000, 200), rect(0, 0, 1920, 1080))).toEqual(rect(0, 10, 1920, 200));
+    });
+});
+
+describe('whole pixels of the windows\' (D226)', () => {
+    const twice = { rect: rect(3840, 600, 2560, 1440), unit: 2 };
+
+    it('are where a selection has its edges, from the corner of its monitor', () => {
+        expect(settledSelection(rect(3901, 701, 401, 299), [twice])).toEqual(rect(3902, 702, 402, 300));
+        expect(settledSelection(rect(3900, 700, 400, 300), [twice])).toEqual(rect(3900, 700, 400, 300));
+        expect(settledSelection(rect(1801, 33, 101, 299), BESIDE)).toEqual(rect(1801, 33, 101, 299));
+    });
+
+    it('make a selection that comes from another monitor one size, wherever it is', () => {
+        for (let by = 0; by < 50; by++)
+            expect(settledSelection(rect(4001 + by, 801 + by, 401, 301), [twice])).toMatchObject({ width: 402, height: 302 });
+    });
+
+    it('make at least one of anything, and nothing of nothing', () => {
+        expect(settledSelection(rect(3900, 700, 1, 1), [twice])).toMatchObject({ width: 2, height: 2 });
+        expect(settledSelection(rect(6399, 2039, 1, 1), [twice])).toEqual(rect(6398, 2038, 2, 2));
+        expect(settledSelection(twice.rect, [twice])).toEqual(twice.rect);
+        expect(settledSelection(rect(3900, 700, 0, 0), [twice])).toMatchObject({ width: 0, height: 0 });
+    });
+
+    it('make a square a square', () => {
+        const screen = [{ rect: rect(0, 0, 3840, 2160), unit: 2 }];
+        expect(drawnSelection({ press: [101, 100] }, [302, 301], screen, SHIFT, 1)).toEqual(rect(102, 100, 202, 202));
+        const upTo = sequence(11);
+        for (let i = 0; i < 5000; i++) {
+            const press: Point = [upTo(3840), upTo(2160)];
+            const pointer: Point = [upTo(3840), upTo(2160)];
+            for (const ratio of [1, 4 / 3, 16 / 9]) {
+                const r = drawnSelection({ press }, pointer, screen, SHIFT, ratio);
+                const [w, h] = [r.width / 2, r.height / 2];
+                const where = JSON.stringify({ press, pointer, ratio, r });
+                expect(Number.isInteger(w) && Number.isInteger(h), where).toBe(true);
+                // One side is the other's, to the nearest pixel.
+                if (w > 1 && h > 1)
+                    expect(Math.round(h * ratio) === w || Math.round(w / ratio) === h, where).toBe(true);
+            }
+        }
+    });
+
+    it('end before one that is not whole, as at 300 % on a screen 2000 high', () => {
+        const screen = [{ rect: rect(0, 0, 3000, 2000), unit: 3 }];
+        expect(settledSelection(rect(300, 1750, 600, 300), screen)).toEqual(rect(300, 1698, 600, 300));
+        const upTo = sequence(3);
+        let r = rect(300, 300, 600, 300);
+        for (let i = 0; i < 300; i++) {
+            r = settledSelection({ ...r, x: upTo(3000) - 300, y: upTo(2000) - 100 }, screen);
+            expect([r.width, r.height]).toEqual([600, 300]);
+        }
+    });
+});
+
+describe('where a drag goes on after Space', () => {
+    const r = rect(100, 50, 200, 120);
+
+    it('is the corner or the middle it held', () => {
+        expect(placeIn(r, [100, 50])).toEqual([0, 0]);
+        expect(placeIn(r, [300, 50])).toEqual([1, 0]);
+        expect(placeIn(r, [200, 110])).toEqual([0.5, 0.5]);
+        const moved = rect(900, 700, 200, 120);
+        expect(pointAt(moved, placeIn(r, [300, 170]))).toEqual([1100, 820]);
+        expect(pointAt(moved, placeIn(r, centreOf(r)))).toEqual(centreOf(moved));
+    });
+
+    it('is the nearest corner for a press the monitor\'s edge has cut off', () => {
+        expect(placeIn(rect(1920, 0, 300, 300), [1800, 20])).toEqual([0, 0]);
+        expect(placeIn(rect(10, 10, 0, 50), [10, 60])).toEqual([0, 1]);
     });
 });
 
@@ -317,6 +689,13 @@ describe('keyboard', () => {
     });
 
     // 1x1 is legal per spec/03 §5.1; 0x0 is not.
+    it('keeps a locked ratio', () => {
+        const wide = rect(0, 0, 1600, 900);
+        expect(resizeByKey(wide, 'right', 10, 16 / 9)).toEqual(rect(0, 0, 1610, 906));
+        expect(resizeByKey(wide, 'down', 10, 16 / 9)).toEqual(rect(0, 0, 1618, 910));
+        expect(resizeByKey(rect(0, 0, 2, 1), 'left', 10, 16 / 9)).toEqual(rect(0, 0, 1, 1));
+    });
+
     it('stops shrinking at one pixel', () => {
         const out = resizeByKey(rect(100, 100, 1, 1), 'left', STEP_FAST);
         expect([out.width, out.height]).toEqual([1, 1]);

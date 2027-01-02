@@ -21,6 +21,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
 import { error } from './log.js';
+import { letGo, readOnce } from './settingsObjects.js';
 
 export const OWN_SCHEMA = 'org.gnome.shell.extensions.octosnap';
 export const SHELL_KEYBINDINGS = 'org.gnome.shell.keybindings';
@@ -99,6 +100,12 @@ export class SettingsBridge {
         for (const [settings, id] of this.#handlers)
             settings.disconnect(id);
         this.#handlers = [];
+        // All but the extension's own, which others read as well.
+        for (const [schema, settings] of this.#opened) {
+            if (schema === OWN_SCHEMA) continue;
+            this.#opened.delete(schema);
+            letGo(settings);
+        }
     }
 
     /** Every key of `schema` and its value. Throws for a schema a caller may not read. */
@@ -161,8 +168,8 @@ export class SettingsBridge {
         if (media !== null && custom !== null && media.settings_schema.has_key('custom-keybindings')) {
             for (const path of media.get_strv('custom-keybindings')) {
                 try {
-                    const one = new Gio.Settings({ settings_schema: custom, path });
-                    out.push([CUSTOM_KEYBINDING, one.get_string('name'), [one.get_string('binding')]]);
+                    readOnce(new Gio.Settings({ settings_schema: custom, path }), one =>
+                        out.push([CUSTOM_KEYBINDING, one.get_string('name'), [one.get_string('binding')]]));
                 } catch (e) {
                     error(`could not read the custom keybinding at ${path}`, e);
                 }

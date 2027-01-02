@@ -9,20 +9,33 @@
 //! not a capture -- the history files it as a `File`, and nothing ever moves or trashes
 //! the user's original.
 
-use std::path::Path;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use gtk::gdk;
+use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use octosnap_core::{CaptureMode, CaptureResult, Rect, SourceWindow};
 use octosnap_shell::{BridgeError, ShellBridge};
 use tracing::{info, warn};
 
-/// A picture file as a capture. Any format GDK reads; the spool copy is a PNG -- except a
-/// GIF (M5), which is copied as it is: a GIF is its frames, and flattening it to the first
-/// one would lose exactly what the GIF editor is for.
-pub fn import_file(path: &Path) -> Option<CaptureResult> {
-    import_named(path, &file_title(path), &crate::history::History::default_spool())
+/// Hands `then` the capture made of a picture file, unless it cannot be opened as one.
+/// Any format GDK reads; the spool copy is a PNG -- except a GIF (M5), which is copied as
+/// it is: a GIF is its frames, and flattening it to the first one would lose exactly what
+/// the GIF editor is for.
+///
+/// The file is read and written on a worker, since a large photograph is a tenth of a
+/// second of decoding and encoding with every card and pin frozen. It is opened here,
+/// before this returns, because the caller may remove its name as soon as it is answered:
+/// `pin -` does (D175), and an open file stays readable (D216).
+pub fn import_file(path: &Path, then: impl FnOnce(CaptureResult) + 'static) {
+    let Some(source) = Source::open(path, file_title(path)) else { return };
+    let spool = crate::history::History::default_spool();
+    in_turn(move || import_named(source, &spool), then);
 }
 
 /// What a file is called in the history: its name.
@@ -30,19 +43,75 @@ fn file_title(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// [`import_file`] under a title of the caller's, into `spool`.
-fn import_named(path: &Path, title: &str, spool: &Path) -> Option<CaptureResult> {
-    if octosnap_core::history::is_gif(path) {
-        return import_gif(path, title, spool);
+/// A picture file, opened to be imported.
+struct Source {
+    file: File,
+    path: PathBuf,
+    /// The title its capture takes.
+    title: String,
+}
+
+impl Source {
+    fn open(path: &Path, title: String) -> Option<Self> {
+        match File::open(path) {
+            Ok(file) => Some(Self { file, path: path.to_path_buf(), title }),
+            Err(e) => {
+                warn!(path = %path.display(), "cannot open the file as an image: {e}");
+                None
+            }
+        }
     }
-    let texture = match gdk::Texture::from_filename(path) {
+}
+
+type Work = Box<dyn FnOnce() -> Option<CaptureResult> + Send>;
+type Then = Box<dyn FnOnce(CaptureResult)>;
+
+thread_local! {
+    /// The files waiting to be imported, the one asked for first at the front.
+    static WAITING: RefCell<VecDeque<(Work, Then)>> = const { RefCell::new(VecDeque::new()) };
+    static IMPORTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `work` on a worker and hands what it made to `then` back here, one file at a time
+/// in the order asked: files opened together land as they were named, and a folder of
+/// photographs is not decoded all at once.
+fn in_turn(
+    work: impl FnOnce() -> Option<CaptureResult> + Send + 'static,
+    then: impl FnOnce(CaptureResult) + 'static,
+) {
+    WAITING.with_borrow_mut(|waiting| waiting.push_back((Box::new(work), Box::new(then))));
+    if IMPORTING.replace(true) {
+        return;
+    }
+    glib::spawn_future_local(async {
+        let _busy = crate::busy::begin();
+        while let Some((work, then)) = WAITING.with_borrow_mut(VecDeque::pop_front) {
+            if let Ok(Some(capture)) = gio::spawn_blocking(work).await {
+                then(capture);
+            }
+        }
+        IMPORTING.set(false);
+    });
+}
+
+/// [`import_file`]'s work, into `spool`. Blocking.
+fn import_named(source: Source, spool: &Path) -> Option<CaptureResult> {
+    let Source { mut file, path, title } = source;
+    if octosnap_core::history::is_gif(&path) {
+        return import_gif(&mut file, &path, &title, spool);
+    }
+    let mut bytes = Vec::new();
+    let texture = file.read_to_end(&mut bytes).map_err(|e| e.to_string()).and_then(|_| {
+        gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).map_err(|e| e.to_string())
+    });
+    let texture = match texture {
         Ok(texture) => texture,
         Err(e) => {
             warn!(path = %path.display(), "cannot open the file as an image: {e}");
             return None;
         }
     };
-    import_texture(&texture, title, spool)
+    import_texture(&texture, &title, spool)
 }
 
 /// The clipboard's image as a capture, or `None` when it holds none.
@@ -58,6 +127,7 @@ fn import_named(path: &Path, title: &str, spool: &Path) -> Option<CaptureResult>
 /// copied after a picture read as nothing. GDK is the reader only when there is no shell
 /// to ask, or one from before D169 (its update waits for a logout, D161).
 pub async fn import_clipboard<B: ShellBridge>(bridge: Option<&B>) -> Option<CaptureResult> {
+    let _busy = crate::busy::begin();
     import_clipboard_into(bridge, &crate::history::History::default_spool()).await
 }
 
@@ -96,7 +166,8 @@ async fn through_shell<B: ShellBridge>(
         info!("the clipboard holds no image");
         return Ok(None);
     };
-    let capture = import_named(&image.path, image.name.as_deref().unwrap_or("Clipboard"), spool);
+    let title = image.name.clone().unwrap_or_else(|| "Clipboard".to_owned());
+    let capture = import_on_a_worker(&image.path, title, spool).await;
     if let Err(e) = std::fs::remove_file(&image.path) {
         warn!(path = %image.path.display(), "could not remove the clipboard's read: {e}");
     }
@@ -112,16 +183,27 @@ async fn through_gdk(spool: &Path) -> Option<CaptureResult> {
     let readable = clipboard.formats().union_deserialize_types();
     if readable.contains_type(gdk::Texture::static_type()) {
         match clipboard.read_texture_future().await {
-            Ok(Some(texture)) => return import_texture(&texture, "Clipboard", spool),
+            Ok(Some(texture)) => {
+                let spool = spool.to_path_buf();
+                let import = move || import_texture(&texture, "Clipboard", &spool);
+                return gio::spawn_blocking(import).await.ok().flatten();
+            }
             Ok(None) => {}
             Err(e) => warn!("could not read an image from the clipboard: {e}"),
         }
     }
     if let Some(path) = clipboard_file(&clipboard).await {
-        return import_named(&path, &file_title(&path), spool);
+        return import_on_a_worker(&path, file_title(&path), spool).await;
     }
     info!("the clipboard holds no image");
     None
+}
+
+/// The file at `path` imported into `spool` on a worker.
+async fn import_on_a_worker(path: &Path, title: String, spool: &Path) -> Option<CaptureResult> {
+    let source = Source::open(path, title)?;
+    let spool = spool.to_path_buf();
+    gio::spawn_blocking(move || import_named(source, &spool)).await.ok().flatten()
 }
 
 /// The first file on the clipboard, when it holds a list of them: a GIF OctoSnap copied
@@ -143,28 +225,38 @@ pub async fn clipboard_file(clipboard: &gdk::Clipboard) -> Option<std::path::Pat
 /// length read from its frames. `mode: Record`, so the flow names a save `.gif` and the
 /// card is a GIF card -- the badge, Trim, no Pin; `external` still says where it came from,
 /// and the history files it as a `File` like any opened picture.
-fn import_gif(path: &Path, title: &str, spool: &Path) -> Option<CaptureResult> {
-    let timeline = match octosnap_media::gif_edit::scan(path) {
-        Ok(timeline) if !timeline.is_empty() => timeline,
-        Ok(_) => {
-            warn!(path = %path.display(), "the GIF has no frames");
-            return None;
-        }
-        Err(e) => {
-            warn!(path = %path.display(), "cannot open the file as a GIF: {e}");
-            return None;
-        }
-    };
+fn import_gif(file: &mut File, path: &Path, title: &str, spool: &Path) -> Option<CaptureResult> {
     if let Err(e) = std::fs::create_dir_all(spool) {
         warn!(spool = %spool.display(), "could not create the spool: {e}");
         return None;
     }
     let id = octosnap_core::capture::fresh_id();
     let target = spool.join(format!("{id}.gif"));
-    if let Err(e) = std::fs::copy(path, &target) {
+    // Its permissions go with it, as a copy by name would take them.
+    let copied = File::create(&target).and_then(|mut out| {
+        std::io::copy(file, &mut out)?;
+        out.set_permissions(file.metadata()?.permissions())
+    });
+    if let Err(e) = copied {
         warn!(path = %path.display(), "could not copy the GIF into the spool: {e}");
+        let _ = std::fs::remove_file(&target);
         return None;
     }
+    let timeline = match octosnap_media::gif_edit::scan(&target) {
+        Ok(timeline) if !timeline.is_empty() => Some(timeline),
+        Ok(_) => {
+            warn!(path = %path.display(), "the GIF has no frames");
+            None
+        }
+        Err(e) => {
+            warn!(path = %path.display(), "cannot open the file as a GIF: {e}");
+            None
+        }
+    };
+    let Some(timeline) = timeline else {
+        let _ = std::fs::remove_file(&target);
+        return None;
+    };
     let capture = CaptureResult {
         meta_path: target.with_extension("json"),
         path: target,
@@ -252,16 +344,10 @@ fn import_texture(texture: &gdk::Texture, title: &str, spool: &Path) -> Option<C
     Some(capture)
 }
 
-/// The JSON twin beside a spool file, exactly as the extension writes one.
-pub(crate) fn write_twin(capture: &CaptureResult) {
-    match serde_json::to_vec_pretty(capture) {
-        Ok(bytes) => {
-            if let Err(e) = std::fs::write(&capture.meta_path, bytes) {
-                warn!(path = %capture.meta_path.display(), "could not write the twin: {e}");
-            }
-        }
-        Err(e) => warn!("could not serialise the twin: {e}"),
-    }
+/// The JSON twin beside a spool file, as the extension writes one: whole, or not at all. Why
+/// one was not written is in the log.
+pub(crate) fn write_twin(capture: &CaptureResult) -> bool {
+    crate::history::write_json(&capture.meta_path, capture)
 }
 
 #[cfg(test)]
@@ -312,6 +398,47 @@ mod tests {
         );
         assert_eq!(std::fs::read(&capture.path).expect("spool copy"), glib::base64_decode(GIF));
         assert!(!read.exists(), "the shell's read is removed once the spool has its copy");
+    }
+
+    /// Files land in the order they were asked for, however long each takes, and one that
+    /// is not a picture does not hold up the next.
+    #[test]
+    fn imports_finish_in_the_order_asked() {
+        let context = glib::MainContext::new();
+        let order = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let temp = tempfile::tempdir().expect("temp dir");
+        let spool = temp.path().join("spool");
+        context
+            .with_thread_default(|| {
+                for (name, ms) in [("slow", 60), ("broken", 0), ("quick", 0)] {
+                    let order = std::rc::Rc::clone(&order);
+                    let gif = temp.path().join(format!("{name}.gif"));
+                    let bytes = if name == "broken" {
+                        b"GIF89a".to_vec()
+                    } else {
+                        glib::base64_decode(GIF)
+                    };
+                    std::fs::write(&gif, bytes).expect("write");
+                    let source = Source::open(&gif, name.to_owned()).expect("open");
+                    // The name may go as soon as the file is open, as `pin -`'s does.
+                    std::fs::remove_file(&gif).expect("remove");
+                    let spool = spool.clone();
+                    let work = move || {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        import_named(source, &spool)
+                    };
+                    in_turn(work, move |capture| {
+                        order.borrow_mut().push(capture.source_window.title);
+                    });
+                }
+                while IMPORTING.get() {
+                    context.iteration(true);
+                }
+            })
+            .expect("this thread's context");
+        assert_eq!(*order.borrow(), ["slow", "quick"]);
+        let spooled = std::fs::read_dir(&spool).expect("spool").count();
+        assert_eq!(spooled, 4, "two GIFs and their twins, nothing of the broken one");
     }
 
     /// The shell said the clipboard holds no image: that is the answer, and GDK, which may

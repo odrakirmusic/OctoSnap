@@ -8,9 +8,16 @@
 //! covers. The words go into lines and the lines into paragraphs as a text capture's do
 //! ([`crate::shape`]). A selection is every word in reading order from one word to
 //! another, whichever of the two comes first, which is how a drag selects in a document.
+//!
+//! A line of Arabic is read from its right end wherever it was laid out from there, so its
+//! first word is the one furthest to the right, and a word's place says nothing about which
+//! words are next to it (D220).
 
+use std::ops::Range;
+
+use crate::rtl::Characters;
 use crate::shape::{self, Breaks, Line};
-use crate::{Bounds, Word, links};
+use crate::{Bounds, Word, direction, links};
 
 /// Where a word is: its line, and its place on the line. Ordered as the text is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -26,7 +33,7 @@ pub struct LiveWord {
     pub bounds: Bounds,
 }
 
-/// A line's words, left to right.
+/// A line's words, in the order they are read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveLine {
     pub words: Vec<LiveWord>,
@@ -55,10 +62,18 @@ impl Page {
     /// The text an engine read, in lines, paragraphs and words.
     #[must_use]
     pub fn new(boxes: &[Word]) -> Self {
-        let mut lines: Vec<LiveLine> = shape::rows_of(boxes)
+        let rows = shape::rows_of(boxes);
+        let mut lines: Vec<LiveLine> = direction::read(&rows)
             .into_iter()
-            .map(|row| {
-                let words: Vec<LiveWord> = row.iter().flat_map(|b| split(b)).collect();
+            .zip(&rows)
+            .map(|(read, row)| {
+                let words: Vec<LiveWord> = match read {
+                    Some(boxes) => boxes
+                        .iter()
+                        .flat_map(|(b, words)| words.iter().map(|word| placed(b, word)))
+                        .collect(),
+                    None => row.iter().flat_map(|b| split(b)).collect(),
+                };
                 let bounds = row.iter().fold(row[0].bounds, |all, b| all.union(b.bounds));
                 LiveLine { words, bounds, starts_paragraph: false }
             })
@@ -237,27 +252,47 @@ impl Page {
 
 /// A box's words, each with the part of the box its characters take.
 fn split(word: &Word) -> Vec<LiveWord> {
-    let b = word.bounds;
-    let chars = word.text.chars().count().max(1);
-    #[allow(clippy::cast_precision_loss)]
-    let per = f64::from(b.width) / chars as f64;
     let mut out = Vec::new();
     for piece in word.text.split_whitespace() {
         // `split_whitespace` gives slices of the text, so its offset is where it starts.
         let start = piece.as_ptr() as usize - word.text.as_ptr() as usize;
         let before = word.text[..start].chars().count();
         let through = before + piece.chars().count();
-        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-        let (left, right) = (
-            (f64::from(b.x) + per * before as f64).round() as i32,
-            (f64::from(b.x) + per * through as f64).round() as i32,
-        );
-        out.push(LiveWord {
-            text: piece.to_owned(),
-            bounds: Bounds::new(left, b.y, (right - left).max(1), b.height),
-        });
+        out.push(LiveWord { text: piece.to_owned(), bounds: part(word, before..through) });
     }
     out
+}
+
+/// A word of a box that was turned (D220), with the part of the box it takes.
+///
+/// A name in Latin letters parts what is read together. In a line that runs from right to
+/// left the first bracket of `(Firefox 128)` stands on the right of `128` and the last on
+/// the left of `Firefox`. Each word keeps its bracket and has the place of its letters, or
+/// the places of the two would lie on each other.
+fn placed(word: &Word, read: &Characters) -> LiveWord {
+    let mut characters = read.clone();
+    characters.sort_unstable();
+    let run = characters
+        .chunk_by(|(a, _), (b, _)| a + 1 == *b)
+        .max_by_key(|run| run.iter().filter(|(_, c)| c.is_alphanumeric()).count())
+        .unwrap_or_default();
+    let from = run.first().map_or(0, |(at, _)| *at);
+    let text = read.iter().map(|(_, c)| c).collect();
+    LiveWord { text, bounds: part(word, from..from + run.len()) }
+}
+
+/// The part of a box that some of its characters take, counted from the left.
+fn part(word: &Word, characters: Range<usize>) -> Bounds {
+    let b = word.bounds;
+    let chars = word.text.chars().count().max(1);
+    #[allow(clippy::cast_precision_loss)]
+    let per = f64::from(b.width) / chars as f64;
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let (left, right) = (
+        (f64::from(b.x) + per * characters.start as f64).round() as i32,
+        (f64::from(b.x) + per * characters.end as f64).round() as i32,
+    );
+    Bounds::new(left, b.y, (right - left).max(1), b.height)
 }
 
 fn line_text(line: &LiveLine) -> String {
@@ -400,6 +435,116 @@ mod tests {
             Some("https://example.org/a")
         );
         assert!(page.link_at(Pos { line: 1, word: 2 }).is_none());
+    }
+
+    /// Three lines of Arabic as the model says them, 10 px to a character: a label and an
+    /// address, a name in brackets, and a line whose first space the model left out.
+    fn arabic() -> Page {
+        Page::new(&[
+            word(".support@example.com :انلسار", 100, 10, 280),
+            word("زهاج (Firefox 128) حفصتم", 140, 40, 240),
+            word("Linux 6.8بلطتي", 240, 120, 140),
+        ])
+    }
+
+    /// Where each word of a line is, from its left end to its right one.
+    fn places(line: &LiveLine) -> Vec<(&str, i32, i32)> {
+        let place = |w: &LiveWord| (w.bounds.left(), w.bounds.right());
+        line.words.iter().map(|w| (w.text.as_str(), place(w).0, place(w).1)).collect()
+    }
+
+    #[test]
+    fn a_line_of_arabic_is_its_words_from_the_right_each_in_its_place() {
+        let page = arabic();
+        assert_eq!(
+            places(&page.lines[0]),
+            [("راسلنا:", 310, 380), ("support@example.com.", 100, 300)]
+        );
+        // The brackets stand at the far ends of the name, and no word's place is under
+        // another's.
+        assert_eq!(
+            places(&page.lines[1]),
+            [("متصفح", 330, 380), ("(Firefox", 200, 270), ("128)", 280, 310), ("جاهز", 140, 180)]
+        );
+        assert_eq!(
+            places(&page.lines[2]),
+            [("يتطلب", 330, 380), ("Linux", 240, 290), ("6.8", 300, 330)]
+        );
+    }
+
+    /// An Arabic word written against a Latin one with nothing between them is one word.
+    #[test]
+    fn letters_that_stand_together_are_one_word() {
+        let page = Page::new(&[word("حاتم Firefoxـلا", 0, 10, 150)]);
+        assert_eq!(places(&page.lines[0]), [("الـFirefox", 50, 150), ("متاح", 0, 40)]);
+    }
+
+    #[test]
+    fn a_selection_on_a_line_of_arabic_is_copied_as_it_is_read() {
+        let page = arabic();
+        let (first, last) = page.all().unwrap();
+        assert_eq!(
+            page.text(first, last, Breaks::Keep),
+            "راسلنا: support@example.com.\nمتصفح (Firefox 128) جاهز\n\nيتطلب Linux 6.8"
+        );
+        // From a point on `متصفح` at the right end of its line to one on `128`, and back.
+        let (from, to) = (page.at(350.0, 50.0).unwrap(), page.at(290.0, 50.0).unwrap());
+        assert_eq!((from.word, to.word), (0, 2));
+        assert_eq!(page.text(from, to, Breaks::Keep), "متصفح (Firefox 128)");
+        assert_eq!(page.text(to, from, Breaks::Keep), "متصفح (Firefox 128)");
+        // Past its left end is past its last word.
+        assert_eq!(page.nearest(0.0, 50.0), Some(Pos { line: 1, word: 3 }));
+    }
+
+    #[test]
+    fn an_address_on_a_line_of_arabic_is_a_link() {
+        let page = arabic();
+        assert_eq!(page.links.len(), 1);
+        assert_eq!(page.links[0].target, "mailto:support@example.com");
+        let on = page.at(150.0, 15.0).unwrap();
+        assert_eq!((page.links[0].from, page.links[0].to), (on, on));
+        assert!(page.link_at(page.at(350.0, 15.0).unwrap()).is_none());
+        // It goes with its word when a redaction covers it, and the label stays.
+        let shown = page.without(|w| w.text.contains('@'));
+        assert!(shown.links.is_empty());
+        assert_eq!(places(&shown.lines[0]), [("راسلنا:", 310, 380)]);
+    }
+
+    /// A space at an end of a box is part of it, and nothing to go by.
+    #[test]
+    fn white_space_around_a_line_of_arabic_changes_nothing_but_its_places() {
+        let page = Page::new(&[word("  # عومجملا ", 0, 10, 120)]);
+        assert_eq!(places(&page.lines[0]), [("#", 20, 30), ("المجموع", 40, 110)]);
+    }
+
+    /// The model left out the space after `زوروا`.
+    #[test]
+    fn an_address_that_touches_a_word_is_a_link() {
+        let page = Page::new(&[word("https://example.org/aاوروز", 0, 10, 260)]);
+        assert_eq!(
+            places(&page.lines[0]),
+            [("زوروا", 210, 260), ("https://example.org/a", 0, 210)]
+        );
+        assert_eq!(page.links.len(), 1);
+        assert_eq!(page.links[0].target, "https://example.org/a");
+        assert_eq!(page.links[0].from, Pos { line: 0, word: 1 });
+    }
+
+    /// The boxes of a table's row are read in the order of its header, and each word stays
+    /// where it is.
+    #[test]
+    fn a_table_in_arabic_is_selected_in_the_order_of_its_header() {
+        let page = Page::new(&[
+            word("مجحلا", 10, 10, 50),
+            word("مسالا", 210, 10, 50),
+            word("3 MB", 20, 40, 40),
+            word("photo.png", 170, 40, 90),
+        ]);
+        assert_eq!(places(&page.lines[0]), [("الاسم", 210, 260), ("الحجم", 10, 60)]);
+        assert_eq!(
+            places(&page.lines[1]),
+            [("photo.png", 170, 260), ("3", 20, 30), ("MB", 40, 60)]
+        );
     }
 
     #[test]

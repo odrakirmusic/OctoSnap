@@ -137,9 +137,11 @@ export const PetSprite = GObject.registerClass(
         }
 
         override vfunc_pick(context: Clutter.PickContext): void {
-            // Only the drawn pixels, and no children to pick: see the module comment.
+            // Only the drawn pixels, and no children to pick: see the module comment. And
+            // nothing while not reactive, which Clutter's own pick asks and `pick_box` does
+            // not: without the question here, `reactive = false` let no press through.
             const frame = this._frame;
-            if (frame === null) return;
+            if (frame === null || !this.reactive) return;
             const unit = this._unit;
             if (frame.boxes?.unit !== unit) {
                 frame.boxes = {

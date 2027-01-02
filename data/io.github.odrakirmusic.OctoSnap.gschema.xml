@@ -336,13 +336,13 @@
          Language], Keep line breaks [off], Detect links [on]".
 
          A *script*, not a language: a RapidOCR pack is one recognition model per script
-         and the thirty-odd languages spec/07 §2.1 promises are what those five models
-         between them can read. 'auto' is the default and is not a sixth model -- it is
-         §2.2's "script detection + model confidence", which tries the installed packs
-         and keeps the most confident read. -->
+         and the thirty-odd languages spec/07 §2.1 promises are what those six models
+         between them can read. 'auto' is the default and is not a seventh model: every
+         installed pack reads some of the text, one that finds words in letters of its own
+         is taken, and the Latin one if none does (D212). -->
     <key name="ocr-language" type="s">
       <default>'auto'</default>
-      <summary>The script to recognise text as (auto, latin, cyrillic, cjk, arabic, devanagari)</summary>
+      <summary>The script to recognise text as (auto, latin, cyrillic, cjk, korean, arabic, devanagari)</summary>
     </key>
     <key name="ocr-line-breaks" type="b">
       <default>false</default>

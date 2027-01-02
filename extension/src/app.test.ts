@@ -18,6 +18,8 @@ vi.mock('gi://GLib', () => {
     return { default: { Variant } };
 });
 vi.mock('gi://Gio', () => ({ default: {} }));
+// What is said of a capture the app did not take goes through the shell's message tray.
+vi.mock('./notice.js', () => ({ tellUndelivered: () => {} }));
 
 const { metaToDict } = await import('./app.js');
 import type { CaptureMeta } from './spool.js';

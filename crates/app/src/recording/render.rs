@@ -102,6 +102,8 @@ pub fn start(path: &Path) -> Option<Progress> {
         }
         *render.done.borrow_mut() = Some(result);
         RENDERS.with(|renders| renders.borrow_mut().remove(&out));
+        // The encoder's frames are free, and no window need have closed to say so.
+        crate::give_back::later();
     });
     Some(progress)
 }

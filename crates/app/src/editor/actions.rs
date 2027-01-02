@@ -17,7 +17,7 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk::gio;
@@ -28,6 +28,9 @@ use octosnap_scene::tool::Modifiers;
 use octosnap_scene::{Point, Rgba, Scene};
 use tracing::{info, warn};
 
+use super::export::Downloaded;
+use super::pending::Work;
+use super::saved::Asked;
 use super::window::{Closing, Editor};
 
 /// `spec/05` §6: "render … at `export_scale`". One document pixel per image pixel.
@@ -101,6 +104,34 @@ pub(crate) fn harness() -> bool {
 /// `0`, `false` or empty value cannot open the actions by being present.
 fn harness_switch(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|value| value == "1")
+}
+
+/// The control on screen under `root` that a user would call `name`: the one with that
+/// tooltip, or the number's field beside a label that reads so, which has no tooltip.
+fn control_named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+    if !root.is_mapped() {
+        return None;
+    }
+    if root.tooltip_text().is_some_and(|tip| tip == name) {
+        return Some(root.clone());
+    }
+    if root.downcast_ref::<gtk::Label>().is_some_and(|label| label.label() == name) {
+        let mut beside = root.next_sibling();
+        while let Some(widget) = beside {
+            if widget.is::<gtk::SpinButton>() {
+                return Some(widget);
+            }
+            beside = widget.next_sibling();
+        }
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if let Some(found) = control_named(&widget, name) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
 }
 
 impl Editor {
@@ -254,36 +285,6 @@ impl std::fmt::Debug for EditorActions {
 }
 
 impl Editor {
-    /// Where [`Self::export_png`] writes: `<stem>-annotated.png` beside the capture.
-    pub(super) fn export_path(&self) -> Option<PathBuf> {
-        let stem = self.capture.path.file_stem()?.to_string_lossy().into_owned();
-        Some(self.capture.path.with_file_name(format!("{stem}-annotated.png")))
-    }
-
-    /// Renders the document and writes it beside the capture in the spool.
-    ///
-    /// Beside the capture rather than in `/tmp`: the spool is the app's own cache, the
-    /// file has to outlive a drag that the user may take their time over, and
-    /// `spec/04` §7's history looks for captures there. One file per annotated capture,
-    /// overwritten on each export, so annotating for ten minutes leaves one.
-    pub(super) fn export_png(&self, scale: f64) -> Option<PathBuf> {
-        let started = std::time::Instant::now();
-        let texture = self.canvas.render_texture(scale)?;
-        let path = self.export_path()?;
-        if !Self::encode_png(&texture, &path) {
-            return None;
-        }
-        info!(
-            path = %path.display(),
-            width = texture.width(),
-            height = texture.height(),
-            scale,
-            total_ms = format!("{:.1}", started.elapsed().as_secs_f64() * 1000.0),
-            "exported"
-        );
-        Some(path)
-    }
-
     /// Encodes a rendered texture as a PNG, the way `spec/05` §6 asks for.
     ///
     /// > **Export** = render the same node tree offscreen with
@@ -294,84 +295,16 @@ impl Editor {
     /// caught: of a 4747 ms export of §11 item 1's 5K document with thirty objects,
     /// **4511 ms was that one call** — the render was 119 ms and the GPU read-back 113 ms.
     /// It compresses at maximum effort and offers no setting to turn that down, which is
-    /// the wrong trade for a screenshot: `Compression::Fast` on the same 14.7-megapixel
-    /// image is a file a few per cent larger, produced in a fraction of the time, and
-    /// nobody is archiving PNGs of their screen at maximum entropy density.
+    /// the wrong trade for a screenshot: nobody is archiving PNGs of their screen at
+    /// maximum entropy density. D54 took the other end, `Compression::Fast`, which only
+    /// looks for runs and can leave a picture of text more than twice the size it need be.
+    /// A picture that gains by it now gets a little more than that, and which one does is
+    /// decided by looking at it (`octosnap_stitch::write_png`, D223).
     ///
-    /// Downloaded as `R8g8b8a8`, which is **straight** RGBA rather than Cairo's
-    /// premultiplied ARGB32 — the same reason `Canvas::sample` asks for that format. PNG
-    /// stores straight alpha, so premultiplied bytes would darken every semi-transparent
-    /// pixel: a 55 % highlighter stroke and a filled rectangle with opacity are exactly
-    /// the objects that would come out wrong, and only against a light background.
-    ///
-    /// Row by row, because a downloaded texture's stride is padded to the GPU's liking
-    /// and is not `width * 4`.
+    /// The download and the writing are [`Downloaded`]'s, so an export can do them on
+    /// two threads.
     pub(crate) fn encode_png(texture: &gtk::gdk::Texture, path: &std::path::Path) -> bool {
-        let (width, height) = (texture.width(), texture.height());
-        let Ok((usable_w, usable_h)) =
-            usize::try_from(width).and_then(|w| usize::try_from(height).map(|h| (w, h)))
-        else {
-            warn!(width, height, "a texture with no size cannot be encoded");
-            return false;
-        };
-
-        let (bytes, stride) = {
-            let mut downloader = gtk::gdk::TextureDownloader::new(texture);
-            downloader.set_format(gtk::gdk::MemoryFormat::R8g8b8a8);
-            downloader.download_bytes()
-        };
-        let row_bytes = usable_w.saturating_mul(4);
-        if stride < row_bytes || bytes.len() < stride.saturating_mul(usable_h) {
-            warn!(stride, row_bytes, len = bytes.len(), "the download is short");
-            return false;
-        }
-
-        let file = match std::fs::File::create(path) {
-            Ok(file) => file,
-            Err(e) => {
-                warn!(path = %path.display(), "could not create the export: {e}");
-                return false;
-            }
-        };
-        let mut encoder = png::Encoder::new(
-            std::io::BufWriter::new(file),
-            width.unsigned_abs(),
-            height.unsigned_abs(),
-        );
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = match encoder.write_header() {
-            Ok(writer) => writer,
-            Err(e) => {
-                warn!(path = %path.display(), "could not write the PNG header: {e}");
-                return false;
-            }
-        };
-        let mut stream = match writer.stream_writer() {
-            Ok(stream) => stream,
-            Err(e) => {
-                warn!(path = %path.display(), "could not start the PNG stream: {e}");
-                return false;
-            }
-        };
-        use std::io::Write;
-        for row in 0..usable_h {
-            let start = row * stride;
-            let Some(line) = bytes.get(start..start + row_bytes) else {
-                warn!(row, "the download ended early");
-                return false;
-            };
-            if let Err(e) = stream.write_all(line) {
-                warn!(path = %path.display(), "could not write row {row}: {e}");
-                return false;
-            }
-        }
-        if let Err(e) = stream.finish() {
-            warn!(path = %path.display(), "could not finish the PNG: {e}");
-            return false;
-        }
-        true
+        Downloaded::of(texture).is_some_and(|pixels| pixels.write(path).is_some())
     }
 
     /// `spec/05` §7: "Print | Ctrl+P | GTK print dialog".
@@ -393,6 +326,8 @@ impl Editor {
 
     fn print(self: &Rc<Self>, pdf: Option<&std::path::Path>) -> bool {
         self.commit_text_edit();
+        // A paste still being written was asked for first, and belongs on the page.
+        self.settle(Work::Picture);
         let (wide, high) =
             self.canvas.scene().map_or((0.0, 0.0), |s| (s.canvas.width, s.canvas.height));
         let scale = print_scale(self.capture.scale, wide, high);
@@ -524,13 +459,12 @@ impl Editor {
     /// the user would measure.
     pub(super) fn rendered_capture(&self, scale: f64) -> Option<CaptureResult> {
         let path = self.export_png(scale)?;
-        self.described(path, scale)
+        Some(self.described(path, scale, &self.canvas.scene()?))
     }
 
-    /// The capture this editor was opened on, re-described for a render of the document
-    /// at `scale` that lives at `path`.
-    fn described(&self, path: PathBuf, scale: f64) -> Option<CaptureResult> {
-        let scene = self.canvas.scene()?;
+    /// The capture this editor was opened on, re-described for a render of `scene` at
+    /// `scale` that lives at `path`.
+    fn described(&self, path: PathBuf, scale: f64, scene: &Scene) -> CaptureResult {
         let base_scale = self.capture.scale.max(f64::EPSILON);
         // The rect stays **logical** whatever the export factor; what the factor changes
         // is the file's own scale. A pin opened on this capture is then the canvas's
@@ -548,14 +482,14 @@ impl Editor {
         // trashed with the capture's own twin path took that twin with it, while the
         // capture was still open here, and the history read the capture's rect for a
         // picture that had been cropped since.
-        Some(CaptureResult {
+        CaptureResult {
             meta_path: path.with_extension("json"),
             path,
             rect,
             scale: base_scale * scale,
             project: None,
             ..self.capture.clone()
-        })
+        }
     }
 
     /// [`Self::rendered_capture`] for something that keeps the picture and may open it
@@ -572,6 +506,8 @@ impl Editor {
         // `spec/05` §6's third budget: "export of a 5K image with 30 objects <= 400 ms".
         // Timed around the render *and* the encode, because that is what the budget
         // describes -- a caller waits for a file, not for a texture.
+        // A paste still being written was asked for first, and belongs in this.
+        self.settle(Work::Picture);
         let started = std::time::Instant::now();
         let Some(texture) = self.canvas.render_texture(scale) else {
             warn!("nothing to export");
@@ -600,71 +536,97 @@ impl Editor {
         true
     }
 
-    /// `spec/05` §8's project, written from this editor.
+    /// `spec/05` §8's project, written from this editor, and `then` once it is.
     ///
     /// The thumbnail is rendered here and passed in as bytes, which is the one thing the
     /// container cannot do for itself: §8 wants "a 256 px preview for file managers" and
     /// only a realised window has a renderer. Everything else about the format is in
     /// `octosnap_scene::project`, where it can be tested without a display.
     ///
+    /// **The writing is a worker's.** The archive copies the capture and every inserted
+    /// picture and then waits for the disk to have it, which on a busy or a slow disk is
+    /// long enough to see, and the window stood still for it. The document and the
+    /// thumbnail's pixels are taken now, so what is drawn while the file is written is not
+    /// in it and keeps the unsaved dot. A save already under way is finished first, a
+    /// close waits for this one ([`Self::settle_pending`]), and a save that fails says so
+    /// and leaves the file it would have replaced as it was (`project::write`).
+    ///
     /// `spec/05` §7 lists the project beside PNG/JPG/WebP in "Save as…", and saving one is
     /// **persisting the document** in §7's Close sense — more so than an export, since it
     /// is the only form that keeps the objects.
-    pub(super) fn save_project(self: &Rc<Self>, path: &std::path::Path) -> bool {
+    pub(super) fn save_project(
+        self: &Rc<Self>,
+        path: &std::path::Path,
+        then: impl FnOnce(&Editor) + 'static,
+    ) {
         self.commit_text_edit();
-        let Some(scene) = self.canvas.scene() else { return false };
+        self.settle(Work::Picture);
+        self.settle(Work::Project);
+        let Some(scene) = self.canvas.scene() else { return };
+        let asked = self.asked();
         let started = std::time::Instant::now();
-        let thumbnail = self.thumbnail_png();
+        let thumbnail = self.thumbnail_pixels();
         let created = glib::real_time().unsigned_abs() / 1_000_000;
-        // The picture the document is drawn on now, which a Cut Out has replaced with a
-        // file of its own (`ANN-31`): the capture this editor opened on still has the band
-        // that was cut, and the manifest describes the picture without it.
-        let base = std::path::Path::new(&scene.base.file);
-        match project::write(path, &scene, base, thumbnail.as_deref(), created) {
-            Ok(()) => {
-                info!(
-                    path = %path.display(),
-                    objects = scene.len(),
-                    thumbnail = thumbnail.is_some(),
-                    total_ms = format!("{:.1}", started.elapsed().as_secs_f64() * 1000.0),
-                    "project saved"
-                );
-                self.mark_saved(scene.clone());
-                *self.project.borrow_mut() = Some((scene, path.to_path_buf()));
-                true
+        let main_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let to = path.to_path_buf();
+        let document = scene.clone();
+        let write = move || {
+            // One project at a time: two editors saving to one name would otherwise share
+            // the file it is written through.
+            static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let thumbnail = thumbnail.as_ref().and_then(Downloaded::png);
+            // The picture the document is drawn on now, which a Cut Out has replaced with
+            // a file of its own (`ANN-31`): the capture this editor opened on still has
+            // the band that was cut, and the manifest describes the picture without it.
+            let base = std::path::Path::new(&document.base.file);
+            project::write(&to, &document, base, thumbnail.as_deref(), created)
+                .map(|()| thumbnail.is_some())
+                .map_err(|e| e.to_string())
+        };
+        let path = path.to_path_buf();
+        self.on_worker_then(Work::Project, write, move |editor, written| {
+            let written = written.unwrap_or_else(|| Err("the writer stopped".to_owned()));
+            match written {
+                Ok(thumbnail) => {
+                    info!(
+                        path = %path.display(),
+                        objects = scene.len(),
+                        thumbnail,
+                        main_ms = format!("{main_ms:.1}"),
+                        total_ms = format!("{:.1}", started.elapsed().as_secs_f64() * 1000.0),
+                        "project saved"
+                    );
+                    editor.mark_saved(asked, scene.clone());
+                    *editor.project.borrow_mut() = Some((scene, path));
+                    then(editor);
+                    true
+                }
+                Err(e) => {
+                    warn!(path = %path.display(), "could not write the project: {e}");
+                    crate::notify::action_failed(&editor.app, "Save as project", &e);
+                    false
+                }
             }
-            Err(e) => {
-                warn!(path = %path.display(), "could not write the project: {e}");
-                crate::notify::action_failed(&self.app, "Save as project", &e.to_string());
-                false
-            }
-        }
+        });
     }
 
-    /// `spec/05` §8's "thumbnail.png 256 px preview for file managers".
+    /// `spec/05` §8's "thumbnail.png 256 px preview for file managers", read back from the
+    /// renderer for the writer to encode.
     ///
     /// Rendered from the document at whatever scale makes its longest side 256, so a
     /// portrait capture and a landscape one both come out inside the box rather than one
     /// of them being stretched. `None` when the window has no renderer, which is the same
     /// condition every other export has and is not worth failing the save over — a project
     /// without a thumbnail is still a project.
-    fn thumbnail_png(&self) -> Option<Vec<u8>> {
+    fn thumbnail_pixels(&self) -> Option<Downloaded> {
         let scene = self.canvas.scene()?;
         let longest = scene.canvas.width.max(scene.canvas.height);
         if longest <= 0.0 {
             return None;
         }
         let scale = (f64::from(project::THUMBNAIL_SIZE) / longest).min(1.0);
-        let texture = self.canvas.render_texture(scale)?;
-        let path = std::env::temp_dir().join(format!("octosnap-thumb-{}.png", std::process::id()));
-        if !Self::encode_png(&texture, &path) {
-            return None;
-        }
-        let bytes = std::fs::read(&path).ok();
-        // Best effort: a leftover thumbnail in the temp directory is harmless, and failing
-        // the save because it could not be removed would not be.
-        let _ = std::fs::remove_file(&path);
-        bytes
+        Downloaded::of(&self.canvas.render_texture(scale)?)
     }
 
     /// The window's own action group (`win.`), for `spec/05` §11 item 2 and for the
@@ -726,9 +688,7 @@ impl Editor {
                 };
                 let path = std::path::PathBuf::from(path);
                 match super::vector::Vector::of(&path) {
-                    Some(format) => {
-                        editor.export_vector(&path, format);
-                    }
+                    Some(format) => editor.export_vector(&path, format, |_, _| {}),
                     None => warn!(path = %path.display(), "export-vector takes .svg or .pdf"),
                 }
             });
@@ -815,7 +775,7 @@ impl Editor {
                     warn!("save-project needs a path");
                     return;
                 };
-                editor.save_project(std::path::Path::new(&path));
+                editor.save_project(std::path::Path::new(&path), |_| {});
             });
         }
         self.window.add_action(&save_project);
@@ -1006,11 +966,40 @@ impl Editor {
         }
         self.window.add_action(&dump_objects);
 
+        // `find-control (name)`: where a control is in the window, for a harness to click
+        // it. The options row and the panels have dozens, and their places change with the
+        // tool, the font and the theme.
+        let find = gio::SimpleAction::new("find-control", Some(glib::VariantTy::STRING));
+        {
+            let editor = Rc::downgrade(self);
+            find.connect_activate(move |_, parameter| {
+                let Some(editor) = editor.upgrade() else { return };
+                let name = parameter.and_then(|p| p.get::<String>()).unwrap_or_default();
+                let root = editor.window.upcast_ref::<gtk::Widget>();
+                match control_named(root, &name).and_then(|control| control.compute_bounds(root)) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    Some(b) => info!(
+                        name,
+                        x = b.x() as i32,
+                        y = b.y() as i32,
+                        width = b.width() as i32,
+                        height = b.height() as i32,
+                        "control found"
+                    ),
+                    None => warn!(name, "no such control on screen"),
+                }
+            });
+        }
+        self.window.add_action(&find);
+
         // `close` and `final-close`: the window's two ways out (D108), for a harness that
         // cannot aim at the title bar's × or be sure which window has the keyboard. §11
         // item 10 opens and closes twenty editors with the second, which leaves no cards.
+        // `copy` is Ctrl+C, for a harness that has to draw or close while the picture is
+        // still being encoded: the next injected key arrives half a second later.
         for (name, run) in [
-            ("close", Editor::close_to_preview as fn(&Rc<Editor>)),
+            ("copy", Editor::copy_rendered as fn(&Rc<Editor>)),
+            ("close", Editor::close_to_preview),
             ("final-close", Editor::final_close),
         ] {
             let action = gio::SimpleAction::new(name, None);
@@ -1303,7 +1292,7 @@ impl Editor {
                 }
             });
         }
-        button.set_popover(Some(&gtk::Popover::builder().child(&list).build()));
+        self.hang_popover(&button, &gtk::Popover::builder().child(&list).build());
         {
             let button = button.clone();
             self.canvas.connect_zoom_changed(move |zoom| button.set_label(&zoom_label(zoom)));
@@ -1342,10 +1331,17 @@ impl Editor {
                 let path = editor.export_png(editor.export_scale())?;
                 let file = gio::File::for_path(&path);
                 // Order is the contract, as it is for a card: a file first, so a file
-                // manager gets a file, and the texture second for apps that want pixels.
+                // manager gets a file, and the picture second for apps that want pixels.
                 let mut providers = vec![gtk::gdk::ContentProvider::for_value(&file.to_value())];
-                if let Some(texture) = editor.canvas.render_texture(editor.export_scale()) {
-                    providers.push(gtk::gdk::ContentProvider::for_value(&texture.to_value()));
+                // The file's own bytes, as a card offers them (D200). A texture here was
+                // the document rendered a second time, and encoded back to a PNG by GTK
+                // when it was dropped.
+                match std::fs::read(&path) {
+                    Ok(bytes) => providers.push(gtk::gdk::ContentProvider::for_bytes(
+                        "image/png",
+                        &glib::Bytes::from_owned(bytes),
+                    )),
+                    Err(e) => warn!(path = %path.display(), "could not read the export: {e}"),
                 }
                 Some(gtk::gdk::ContentProvider::new_union(&providers))
             });
@@ -1363,23 +1359,47 @@ impl Editor {
     /// fix an arrow, copy again -- and the window is one click from gone either way.
     pub(super) fn copy_rendered(self: &Rc<Self>) {
         self.commit_text_edit();
-        let Some(capture) = self.rendered_capture(self.export_scale()) else {
-            crate::notify::action_failed(&self.app, "Copy", "the document could not be rendered");
-            return;
-        };
-        let Some(scene) = self.canvas.scene() else { return };
-        let editor = Rc::downgrade(self);
-        (self.actions.copy)(
-            capture,
-            Box::new(move |outcome| {
-                let Some(editor) = editor.upgrade() else { return };
-                if outcome.is_err() {
-                    return;
-                }
-                editor.mark_saved(scene);
-                editor.toast("Copied", None);
-            }),
-        );
+        let asked = self.asked();
+        self.output("Copy", move |editor, weak, capture, scene| {
+            (editor.actions.copy)(
+                capture,
+                Box::new(move |outcome| {
+                    let Some(editor) = weak.upgrade() else { return };
+                    if outcome.is_err() {
+                        return;
+                    }
+                    editor.mark_saved(asked, scene);
+                    editor.toast("Copied", None);
+                }),
+            );
+        });
+    }
+
+    /// The document at the export's scale, handed to `deliver` once its file is written:
+    /// the capture that describes the file, and the document it is a picture of, taken
+    /// when the output was asked for. `what` names the output if there is no render.
+    fn output(
+        self: &Rc<Self>,
+        what: &'static str,
+        deliver: impl FnOnce(&Editor, Weak<Editor>, CaptureResult, Scene) + 'static,
+    ) {
+        // A paste still being written was asked for first, and belongs in this.
+        self.settle(Work::Picture);
+        let scale = self.export_scale();
+        let scene = self.canvas.scene();
+        let weak = Rc::downgrade(self);
+        self.export_then(scale, move |editor, path| {
+            let (Some(path), Some(scene)) = (path, scene) else {
+                crate::notify::action_failed(
+                    &editor.app,
+                    what,
+                    "the document could not be rendered",
+                );
+                return;
+            };
+            let capture = editor.described(path, scale, &scene);
+            deliver(editor, weak, capture, scene);
+        });
     }
 
     /// `spec/05` §7: "Saves in place … or to the default folder with the template".
@@ -1391,22 +1411,19 @@ impl Editor {
     /// this path as the last saved.
     pub(super) fn save_rendered(self: &Rc<Self>) {
         self.commit_text_edit();
-        let Some(capture) = self.rendered_capture(self.export_scale()) else {
-            crate::notify::action_failed(&self.app, "Save", "the document could not be rendered");
-            return;
-        };
-        let Some(scene) = self.canvas.scene() else { return };
-        let editor = Rc::downgrade(self);
-        (self.actions.save)(
-            capture,
-            Box::new(move |outcome| {
-                let Some(editor) = editor.upgrade() else { return };
-                if let Ok(path) = outcome {
-                    editor.mark_saved_to(scene, path.as_deref());
-                    editor.toast_saved(path.as_deref());
-                }
-            }),
-        );
+        let asked = self.asked();
+        self.output("Save", move |editor, weak, capture, scene| {
+            (editor.actions.save)(
+                capture,
+                Box::new(move |outcome| {
+                    let Some(editor) = weak.upgrade() else { return };
+                    if let Ok(path) = outcome {
+                        editor.mark_saved_to(asked, scene, path.as_deref());
+                        editor.toast_saved(path.as_deref());
+                    }
+                }),
+            );
+        });
     }
 
     /// One "Saved as …" toast, with *Show in Files* when there is a file to show.
@@ -1547,54 +1564,48 @@ impl Editor {
                 }
             };
 
+            // Numbered as it starts, not as it ends: an SVG or a project can end after
+            // an output asked for later.
+            let asked = editor.asked();
             if let Some(format) = super::vector::Vector::of(&path) {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-                let scene = editor.canvas.scene();
-                if editor.export_vector(&path, format) {
-                    // The marks have left the editor, as a Copy's have; but the card a close
-                    // leaves behind does not take the file for its picture (D184).
-                    if let Some(scene) = scene {
-                        editor.mark_saved(scene);
+                editor.export_vector(&path, format, move |editor, written| {
+                    // The marks have left the editor, as a Copy's have; but the card a
+                    // close leaves behind does not take the file for its picture (D184).
+                    if let Some(scene) = written {
+                        editor.mark_saved(asked, scene);
+                        editor.toast(&format!("Saved as {}", name.unwrap_or_default()), None);
+                    } else {
+                        crate::notify::action_failed(
+                            &editor.app,
+                            "Save as",
+                            &format!("the {} could not be written", format.name()),
+                        );
                     }
-                    editor.toast(&format!("Saved as {}", name.unwrap_or_default()), None);
-                } else {
-                    crate::notify::action_failed(
-                        &editor.app,
-                        "Save as",
-                        &format!("the {} could not be written", format.name()),
-                    );
-                }
+                });
                 return;
             }
             if project::is_project(&path) {
-                if editor.save_project(&path) {
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                editor.save_project(&path, move |editor| {
                     editor
                         .toast(&format!("Saved the project as {}", name.unwrap_or_default()), None);
-                }
+                });
                 return;
             }
-            let Some(capture) = editor.rendered_capture(editor.export_scale()) else {
-                crate::notify::action_failed(
-                    &editor.app,
-                    "Save as",
-                    "the document could not be rendered",
+            editor.output("Save as", move |editor, weak, capture, scene| {
+                (editor.actions.save_as_path)(
+                    capture,
+                    path,
+                    Box::new(move |outcome| {
+                        let Some(editor) = weak.upgrade() else { return };
+                        if let Ok(path) = outcome {
+                            editor.mark_saved_to(asked, scene, path.as_deref());
+                            editor.toast_saved(path.as_deref());
+                        }
+                    }),
                 );
-                return;
-            };
-            let Some(scene) = editor.canvas.scene() else { return };
-            let weak = Rc::downgrade(&editor);
-            (editor.actions.save_as_path)(
-                capture,
-                path,
-                Box::new(move |outcome| {
-                    let Some(editor) = weak.upgrade() else { return };
-                    if let Ok(path) = outcome {
-                        editor.mark_saved_to(scene, path.as_deref());
-                        editor.toast_saved(path.as_deref());
-                    }
-                }),
-            );
+            });
         });
     }
 
@@ -1615,7 +1626,7 @@ impl Editor {
         if !(self.actions.pin)(capture) {
             return;
         }
-        self.mark_saved(scene);
+        self.mark_saved(self.asked(), scene);
         if keep {
             self.toast("Pinned", None);
         } else {
@@ -1625,22 +1636,27 @@ impl Editor {
         }
     }
 
+    /// The number of an output being asked for, to be handed back to [`Self::mark_saved`].
+    pub(super) fn asked(&self) -> Asked {
+        self.saved.borrow_mut().ask()
+    }
+
     /// Remembers that `scene` has left the editor, for the unsaved dot.
     ///
     /// The document that was rendered, taken when the action started, and not the one on
     /// the canvas when it ends: a save is written by a future -- an async copy, or a JPEG
     /// or WebP encoded on a worker (D164) -- and a mark made while it runs is not in the
     /// file (D168).
-    pub(super) fn mark_saved(&self, scene: Scene) {
-        self.saved.borrow_mut().mark(scene);
+    pub(super) fn mark_saved(&self, asked: Asked, scene: Scene) {
+        self.saved.borrow_mut().mark(asked, scene);
         self.refresh_unsaved();
     }
 
     /// [`Self::mark_saved`], and where to: a card the editor leaves behind for exactly
     /// this document is a card whose picture is already on disk, and offers Trash rather
     /// than a second Save (D47).
-    fn mark_saved_to(&self, scene: Scene, path: Option<&std::path::Path>) {
-        self.saved.borrow_mut().mark_to(scene, path);
+    fn mark_saved_to(&self, asked: Asked, scene: Scene, path: Option<&std::path::Path>) {
+        self.saved.borrow_mut().mark_to(asked, scene, path);
         self.refresh_unsaved();
     }
 
@@ -1712,6 +1728,17 @@ impl Editor {
             self.commit_text_edit();
         }
         self.cancel_crop();
+        // A picture being pasted lands, and a project being saved is written, while the
+        // window is here. Where that failed the window stays, once: closing over a save
+        // that did not happen would take the marks from where they can be saved again.
+        if !self.settle_pending() {
+            self.closing.set(Closing::ToPreview);
+            self.toast("Not everything could be written. Close again to close anyway.", None);
+            return false;
+        }
+        // A Copy or a Save still being encoded is delivered while the window is here, and
+        // the file it wrote is this document's if nothing was drawn since.
+        self.settle_export();
         let closing = self.closing.get();
         let returned = if closing == Closing::Pinned || self.untouched() {
             Returned::Unchanged
@@ -1746,6 +1773,34 @@ impl Editor {
         true
     }
 
+    /// Leaves the document in the spool as [`Self::hand_back`] would, when the app or the
+    /// session ends with the window open (D222). There is no card for it any more: the next
+    /// start files it in the history, as it does every capture that lost its card.
+    ///
+    /// Nothing is asked and nothing is shown. A document that a Save or its project holds as
+    /// it stands is on the disk already.
+    pub(super) fn keep_marks(self: &Rc<Self>) {
+        if self.handed_back.get() {
+            return;
+        }
+        if self.text_editing() {
+            self.commit_text_edit();
+        }
+        self.cancel_crop();
+        let Some(scene) = self.canvas.scene() else { return };
+        let held = self.saved.borrow().file_of(&scene).is_some()
+            || self.project.borrow().as_ref().is_some_and(|(saved, _)| *saved == scene);
+        if held || self.untouched_as(&scene) {
+            return;
+        }
+        if self.keep_document().is_some() {
+            self.handed_back.set(true);
+            info!("the app ends with this editor open: its picture goes into the history");
+        } else {
+            warn!("the app ends with this editor open, and its marks could not be kept");
+        }
+    }
+
     /// The document as a capture of its own, and the document itself (D108).
     ///
     /// The render goes into the spool beside every other capture rather than beside the
@@ -1764,13 +1819,25 @@ impl Editor {
         }
         let path = spool.join(format!("{}.png", octosnap_core::capture::fresh_id()));
         let scale = self.export_scale();
-        let texture = self.canvas.render_texture(scale)?;
-        if !Self::encode_png(&texture, &path) {
-            return None;
-        }
-        let render = finished(self.described(path, scale)?);
-        let depth = self.history.borrow().depth();
         let scene = self.canvas.scene()?;
+        // A Copy or a Save of the document as it stands has written this picture already,
+        // and a copy of that file is it.
+        let copied = self.exports.holding(&scene, scale).is_some_and(|export| {
+            std::fs::copy(&export, &path)
+                .inspect_err(|e| warn!("could not copy the export, rendering instead: {e}"))
+                .is_ok()
+                // Asked again: another editor on this capture may have put its own
+                // picture under the name while this one was being copied.
+                && self.exports.holding(&scene, scale).is_some()
+        });
+        if !copied {
+            let texture = self.canvas.render_texture(scale)?;
+            if !Self::encode_png(&texture, &path) {
+                return None;
+            }
+        }
+        let render = finished(self.described(path, scale, &scene));
+        let depth = self.history.borrow().depth();
         // The project only when it holds what this picture shows: Annotate on the card or
         // in the history opens it in place of the picture, and an older state would lose
         // the marks made since (D167).
@@ -1784,6 +1851,7 @@ impl Editor {
             path = %render.path.display(),
             depth,
             saved = saved_to.is_some(),
+            copied,
             "the document went back as a render"
         );
         Some(Document {

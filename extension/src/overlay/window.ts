@@ -24,12 +24,13 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import { OverlayRoot, type MonitorGeometry } from './root.js';
-import { createOverlayHost } from './host.js';
+import { type MonitorGeometry, OverlayRoot, monitorGeometries } from './root.js';
+import { createOverlayHost, untilMonitorsChange } from './host.js';
 import { HIGHLIGHT_MOVE, OVERLAY_CANCEL, OVERLAY_OPEN, easing, fadeIn, fadeOutAndDrop } from './motion.js';
 import { cycle, toPhysical, type Rect } from './selection.js';
 import { currentMonitor } from '../capture.js';
 import { isFloating } from '../cards.js';
+import { afterNextPaint } from '../later.js';
 import { error, info } from '../log.js';
 import { tellPets } from '../pets/events.js';
 import { setCursor } from '../shellCompat.js';
@@ -40,7 +41,7 @@ const HINT = 'Point at a window or press Tab · Click or Enter to capture · Esc
 const HIGHLIGHT_STYLE =
     'border: 2px solid rgba(255,255,255,0.95); ' +
     'background-color: rgba(120,170,255,0.14); ' +
-    'box-shadow: 0 0 0 1px rgba(0,0,0,0.35);';
+    'outline: 1px solid rgba(0,0,0,0.35);';
 
 /**
  * Window types that are never a capture target.
@@ -108,6 +109,8 @@ export class WindowPicker {
     #host: St.Widget | null = null;
     #highlight: St.Widget | null = null;
     #grab: Clutter.Grab | null = null;
+    /** Ends the watch on the monitors, which closes a picker they change under (`host.ts`). */
+    #unwatch: (() => void) | null = null;
     #resolve: ((value: WindowSelection | null) => void) | null = null;
     #settled = false;
     /** A cancelled picker leaves over `spec/09` §3's 100 ms; a chosen one goes at once. */
@@ -122,7 +125,8 @@ export class WindowPicker {
      */
     #underPointer: Candidate | null = null;
 
-    open(): Promise<WindowSelection | null> {
+    /** `onVisible` is `OverlayOptions.onVisible`: called once the picker has been painted. */
+    open(onVisible?: () => void): Promise<WindowSelection | null> {
         return new Promise(resolve => {
             this.#resolve = resolve;
             this.#candidates = capturableWindows();
@@ -133,14 +137,7 @@ export class WindowPicker {
                 return;
             }
 
-            const monitors: MonitorGeometry[] = Main.layoutManager.monitors.map((m, index) => ({
-                index,
-                x: m.x,
-                y: m.y,
-                width: m.width,
-                height: m.height,
-                scale: global.display.get_monitor_scale(index),
-            }));
+            const monitors = monitorGeometries();
 
             this.#host = createOverlayHost('octosnap-window-picker-host');
 
@@ -178,6 +175,12 @@ export class WindowPicker {
                 actionMode: Shell.ActionMode.SYSTEM_MODAL,
             });
             open.add(this);
+            // The windows' frames and the roots are the monitors' as they were (`host.ts`).
+            this.#unwatch = untilMonitorsChange(() => {
+                if (this.#settled) return;
+                info('the monitors changed under the window picker, which closes and takes nothing');
+                this.#settle(null);
+            });
             // As over an area selection: the pets step aside (`pets/crew.ts`).
             tellPets({ kind: 'overlay', open: true });
             primary.actor.grab_key_focus();
@@ -188,6 +191,7 @@ export class WindowPicker {
             this.#hover(x, y);
 
             info(`window picker open over ${this.#candidates.length} window(s)`);
+            if (onVisible !== undefined) afterNextPaint(onVisible);
         });
     }
 
@@ -303,7 +307,7 @@ export class WindowPicker {
         // On the window's monitor, and off every other: a Tab to a window on the next
         // monitor, or the pointer crossing to one, left the last window's name behind.
         const monitorIndex = found.window.get_monitor();
-        const scale = global.display.get_monitor_scale(monitorIndex);
+        const scale = this.#roots[monitorIndex]?.monitor.scale ?? 1;
         const title = found.window.get_title() ?? '';
         const [physicalWidth, physicalHeight] = toPhysical(found.buffer, scale);
         const hint =
@@ -333,6 +337,8 @@ export class WindowPicker {
     }
 
     destroy(): void {
+        this.#unwatch?.();
+        this.#unwatch = null;
         if (open.delete(this)) tellPets({ kind: 'overlay', open: false });
         if (this.#grab !== null) {
             try {

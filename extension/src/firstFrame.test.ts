@@ -50,7 +50,7 @@ function compositor(start: { drawn?: boolean; alive?: boolean } = {}) {
     const state = {
         drawn: start.drawn ?? false,
         alive: start.alive ?? true,
-        firstFrame: null as (() => void) | null,
+        shown: null as (() => void) | null,
         unmanaged: null as (() => void) | null,
         timer: null as { ms: number; then: () => void } | null,
         timerFired: false,
@@ -59,11 +59,11 @@ function compositor(start: { drawn?: boolean; alive?: boolean } = {}) {
     const window: FirstFrameWindow = {
         drawn: () => state.drawn,
         alive: () => state.alive,
-        onFirstFrame: then => {
-            state.firstFrame = then;
+        onShown: then => {
+            state.shown = then;
             return () => {
-                if (!state.alive) throw new Error('disconnected from the actor of a window that is gone');
-                state.firstFrame = null;
+                if (!state.alive) throw new Error('disconnected from a window that is gone');
+                state.shown = null;
             };
         },
         onUnmanaged: then => {
@@ -95,10 +95,10 @@ function compositor(start: { drawn?: boolean; alive?: boolean } = {}) {
         window,
         ends,
         answers,
-        /** Mutter has processed the first buffer and painted the window once. */
-        paint(): void {
+        /** Mutter has processed the first buffer and shows the window. */
+        show(): void {
             state.drawn = true;
-            state.firstFrame?.();
+            state.shown?.();
         },
         /** The next redraw: the laters run. */
         redraw(): void {
@@ -120,7 +120,7 @@ function compositor(start: { drawn?: boolean; alive?: boolean } = {}) {
         },
         /** Nothing is left connected or pending. */
         released(): boolean {
-            return state.firstFrame === null && state.unmanaged === null && state.timer === null;
+            return state.shown === null && state.unmanaged === null && state.timer === null;
         },
     };
 }
@@ -139,12 +139,12 @@ describe('waitForFirstFrame', () => {
         expect(c.answers).toEqual(['gone']);
     });
 
-    it('places a window when it first draws, outside that frame', () => {
+    it('places a window once it is shown, but not from inside that', () => {
         const c = compositor();
         waitForFirstFrame(c.window, c.ends, WAIT_MS);
         expect(c.state.timer?.ms).toBe(WAIT_MS);
-        c.paint();
-        // Not from inside the frame that painted it (D36).
+        c.show();
+        // Not from inside Mutter's own work on it (D36).
         expect(c.answers).toEqual([]);
         expect(c.released()).toBe(true);
         c.redraw();
@@ -158,7 +158,7 @@ describe('waitForFirstFrame', () => {
         expect(c.answers).toEqual(['late']);
         expect(c.released()).toBe(true);
         // Drawing afterwards changes nothing: the wait is over and it was not placed.
-        c.paint();
+        c.show();
         c.redraw();
         expect(c.answers).toEqual(['late']);
     });
@@ -178,7 +178,7 @@ describe('waitForFirstFrame', () => {
     it('answers gone for a window that drew and closed before the later ran', () => {
         const c = compositor();
         waitForFirstFrame(c.window, c.ends, WAIT_MS);
-        c.paint();
+        c.show();
         c.unmanage();
         c.redraw();
         expect(c.answers).toEqual(['gone']);
@@ -192,18 +192,18 @@ describe('waitForFirstFrame', () => {
         abandon?.();
         expect(c.answers).toEqual(['stopped']);
         expect(c.released()).toBe(true);
-        c.paint();
+        c.show();
         c.redraw();
         c.timeUp();
         expect(c.answers).toEqual(['stopped']);
     });
 
-    it('answers stopped for an abandon between the first frame and its later, and never places', () => {
-        // `disable()` between the first frame and its later: the later still runs, but an
+    it('answers stopped for an abandon between the window being shown and its later, and never places', () => {
+        // `disable()` between the two: the later still runs, but an
         // extension that has been turned off must not place the window or answer twice.
         const c = compositor();
         const abandon = waitForFirstFrame(c.window, c.ends, WAIT_MS);
-        c.paint();
+        c.show();
         expect(c.state.laters).toHaveLength(1);
         abandon?.();
         expect(c.answers).toEqual(['stopped']);
@@ -216,7 +216,7 @@ describe('waitForFirstFrame', () => {
     it('lets an abandon after the later has answered change nothing', () => {
         const c = compositor();
         const abandon = waitForFirstFrame(c.window, c.ends, WAIT_MS);
-        c.paint();
+        c.show();
         c.redraw();
         abandon?.();
         expect(c.answers).toEqual(['drawn']);

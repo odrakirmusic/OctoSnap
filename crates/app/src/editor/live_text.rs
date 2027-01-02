@@ -20,6 +20,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use octosnap_ocr::live::{Page, Pos};
+use octosnap_ocr::{Script, Word};
 use octosnap_scene::{Bounds, Orientation, Point, Visible};
 use tracing::{debug, info, warn};
 
@@ -38,14 +39,54 @@ pub struct LiveText {
     on: Cell<bool>,
     /// A read is under way.
     reading: Cell<bool>,
-    /// The picture's words, once read, and the stored picture they were read from (its
-    /// file). Kept when the mode is left, so coming back to it does not read the picture
-    /// again, unless a cut has written it anew since (D188).
-    page: RefCell<Option<(String, Page)>>,
+    /// The picture's words, once read, and what they were read from. Kept when the mode is
+    /// left, so coming back to it does not read the picture again, unless a cut has written
+    /// it anew since (D188), or it would be read otherwise now.
+    page: RefCell<Option<(Origin, Page)>>,
     /// The words the export shows (D188), and what they were worked out from.
     shown: RefCell<Option<(Mask, Rc<Page>)>>,
     /// The selected words: from the press, to where the drag is.
     selection: Cell<Option<(Pos, Pos)>>,
+    /// What was last read of the picture, for this and for Redact Sensitive Info: a read
+    /// takes a second or two and a copy of the whole picture.
+    read: RefCell<Option<(Origin, Rc<Vec<Word>>)>>,
+}
+
+/// Where [`Editor::with_words`] has the words from.
+enum Source {
+    Kept(Rc<Vec<Word>>),
+    /// A copy of the picture to read: its width, height and RGBA rows.
+    Picture(usize, usize, Vec<u8>),
+}
+
+/// What words were read from, and all that decides which words those are: with any of it
+/// changed, the picture is read again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Origin {
+    /// The stored picture, which a Cut Out replaces with another.
+    file: String,
+    script: Option<Script>,
+    /// The language packs there were ([`crate::ocr::packs_version`]). One installed since
+    /// may read what the others could not, and Redact Sensitive Info would miss it.
+    packs: u64,
+}
+
+impl Origin {
+    /// Whether the document is still drawn on the picture that was read.
+    pub(super) fn is_of(&self, scene: &octosnap_scene::Scene) -> bool {
+        scene.base.file == self.file
+    }
+
+    /// The script it was read for, where Settings names one.
+    pub(super) fn script(&self) -> Option<Script> {
+        self.script
+    }
+
+    /// What a read of `file` would be from now.
+    fn now(file: String) -> Self {
+        let script = crate::settings::ocr_config().script;
+        Self { file, script, packs: crate::ocr::packs_version() }
+    }
 }
 
 /// What the words the export shows were worked out from: the stored picture, where it is
@@ -132,32 +173,67 @@ impl Editor {
         self.set_tool(octosnap_scene::Tool::Select);
         self.deselect();
         self.live.on.set(true);
-        let file = self.canvas.scene().map(|scene| scene.base.file);
-        let read = self.live.page.borrow().as_ref().map(|(file, _)| file.clone());
-        if read.is_some() && read == file {
+        let now = self.canvas.scene().map(|scene| Origin::now(scene.base.file));
+        let read = self.live.page.borrow().as_ref().map(|(from, _)| from.clone());
+        if read.is_some() && read == now {
             self.show_live_marks();
             return;
         }
         self.read_live_text();
     }
 
+    /// The words of the picture the document is drawn on, handed to `then` with what they
+    /// were read from, on a later turn of the loop: the last read's where it was from the
+    /// same, and otherwise read now, on a worker. A read that fails is not kept. False, and
+    /// `then` is dropped, when there is no picture to read.
+    pub(super) fn with_words(
+        self: &Rc<Self>,
+        then: impl FnOnce(&Rc<Self>, Origin, Result<Rc<Vec<Word>>, String>) + 'static,
+    ) -> bool {
+        let Some(from) = self.canvas.scene().map(|scene| Origin::now(scene.base.file)) else {
+            return false;
+        };
+        let kept = self
+            .live
+            .read
+            .borrow()
+            .as_ref()
+            .filter(|(kept, _)| *kept == from)
+            .map(|(_, words)| Rc::clone(words));
+        // The picture is copied for a read, and only for one.
+        let source = match kept {
+            Some(words) => Source::Kept(words),
+            None => {
+                let Some(pixels) = self.canvas.base_pixels() else { return false };
+                Source::Picture(pixels.width, pixels.height, pixels.rgba.clone())
+            }
+        };
+        let editor = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let read = match source {
+                Source::Kept(words) => Ok(words),
+                Source::Picture(width, height, rgba) => {
+                    crate::ocr::words(width, height, rgba, from.script).await.map(|words| {
+                        debug!(words = words.len(), "the picture's words were read");
+                        Rc::new(words)
+                    })
+                }
+            };
+            let Some(editor) = editor.upgrade() else { return };
+            if let Ok(words) = &read {
+                *editor.live.read.borrow_mut() = Some((from.clone(), Rc::clone(words)));
+            }
+            then(&editor, from, read);
+        });
+        true
+    }
+
     fn read_live_text(self: &Rc<Self>) {
         if self.live.reading.replace(true) {
             return;
         }
-        let (Some(pixels), Some(file)) =
-            (self.canvas.base_pixels(), self.canvas.scene().map(|scene| scene.base.file))
-        else {
-            self.live.reading.set(false);
-            return;
-        };
-        let script = crate::settings::ocr_config().script;
-        let (width, height, rgba) = (pixels.width, pixels.height, pixels.rgba.clone());
         let started = std::time::Instant::now();
-        let editor = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let read = crate::ocr::words(width, height, rgba, script).await;
-            let Some(editor) = editor.upgrade() else { return };
+        let asked = self.with_words(move |editor, from, read| {
             editor.live.reading.set(false);
             let ms = started.elapsed().as_millis();
             match read {
@@ -173,7 +249,7 @@ impl Editor {
                         "live text"
                     );
                     let empty = page.is_empty();
-                    *editor.live.page.borrow_mut() = Some((file, page));
+                    *editor.live.page.borrow_mut() = Some((from, page));
                     *editor.live.shown.borrow_mut() = None;
                     if empty {
                         editor.toast("No text in the picture", None);
@@ -189,6 +265,9 @@ impl Editor {
                 }
             }
         });
+        if !asked {
+            self.live.reading.set(false);
+        }
     }
 
     /// The words faintly, the selection strongly, and the links underlined.
@@ -252,7 +331,7 @@ impl Editor {
         }
         let shown = {
             let read = self.live.page.borrow();
-            let (_, page) = read.as_ref().filter(|(file, _)| *file == base.file)?;
+            let (_, page) = read.as_ref().filter(|(from, _)| from.file == base.file)?;
             let place = |x: i32, y: i32| {
                 let stored = Point::new(f64::from(x) / per_unit, f64::from(y) / per_unit);
                 base.orientation.place(stored, base.width, base.height)

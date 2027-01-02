@@ -30,6 +30,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gdk, glib};
@@ -41,6 +42,7 @@ use tracing::debug;
 
 use super::canvas::GripLook;
 use super::cursor::Hover;
+use super::pending::Work;
 use super::window::Editor;
 
 /// How far a press may travel and still be a click, in **widget** pixels -- GTK's own
@@ -66,6 +68,8 @@ thread_local! {
     /// thread, which is the only thread this is ever touched from.
     static OBJECTS: RefCell<octosnap_scene::clipboard::Clipboard> =
         const { RefCell::new(octosnap_scene::clipboard::Clipboard::new()) };
+    /// When they were last copied or pasted.
+    static OBJECTS_USED: Cell<Option<Instant>> = const { Cell::new(None) };
     /// The desktop clipboard's formats when it last changed. The compositor offers the
     /// same selection again each time one of the app's windows gets the keyboard back from
     /// another application, and that is not a copy.
@@ -86,6 +90,19 @@ pub fn forget_copied_objects(why: &str) {
     if had {
         tracing::info!(why, "the copied objects gave way to the desktop clipboard");
     }
+}
+
+/// How long copied objects are likely to be pasted into the next editor.
+const PASTED_WITHIN: Duration = Duration::from_secs(10 * 60);
+
+/// Whether objects were copied or pasted so lately that another editor may be about to get
+/// them. They are in this process and nowhere else, so a restart for an update would take
+/// them (D218). Not for as long as there are any: they stay until something else is copied,
+/// and the update would never come.
+#[must_use]
+pub fn has_objects_to_paste() -> bool {
+    OBJECTS_USED.get().is_some_and(|used| used.elapsed() < PASTED_WITHIN)
+        && !OBJECTS.with_borrow(octosnap_scene::clipboard::Clipboard::is_empty)
 }
 
 /// Watches the desktop clipboard for a copy made in another application, once per process.
@@ -370,6 +387,15 @@ impl Editor {
             let editor = Rc::downgrade(self);
             drag.connect_drag_begin(move |gesture, x, y| {
                 let Some(editor) = editor.upgrade() else { return };
+                // The keyboard goes with the press. Left on the button last used, it kept
+                // the arrows from the mark just selected for as long as the window showed
+                // it there (`Editor::arrows_are_free`), and left in a number's field it sent
+                // them there. A field that loses it takes the number typed into it, as it
+                // does for a click on any other control. Not from an open label, whose end
+                // `begin_gesture` decides.
+                if !editor.text_editing() {
+                    editor.canvas.grab_focus();
+                }
                 editor.begin_gesture(x, y, modifiers_of(gesture), pressure_of(gesture));
             });
         }
@@ -1220,6 +1246,7 @@ impl Editor {
     pub(super) fn copy_objects(&self, ids: &[ObjectId]) -> usize {
         let Some(scene) = self.canvas.scene() else { return 0 };
         let count = OBJECTS.with_borrow_mut(|clipboard| clipboard.copy(&scene, ids));
+        OBJECTS_USED.set(Some(Instant::now()));
         tracing::info!(count, "copied objects");
         count
     }
@@ -1229,6 +1256,7 @@ impl Editor {
     pub(super) fn cut_objects(&self, ids: &[ObjectId]) -> usize {
         let Some(scene) = self.canvas.scene() else { return 0 };
         let count = OBJECTS.with_borrow_mut(|clipboard| clipboard.cut(&scene, ids));
+        OBJECTS_USED.set(Some(Instant::now()));
         tracing::info!(count, "cut objects");
         count
     }
@@ -1255,6 +1283,7 @@ impl Editor {
         if pasted.is_empty() {
             return false;
         }
+        OBJECTS_USED.set(Some(Instant::now()));
         // A pasted badge is another badge: it takes the next number (`ANN-10`).
         counters::appended(&scene, &mut pasted);
         let ids: Vec<ObjectId> = pasted.iter().map(|object| object.id).collect();
@@ -1559,6 +1588,8 @@ impl Editor {
     }
 
     pub(super) fn undo(self: &Rc<Self>) {
+        // A paste still being written is the last thing asked for, and the undo takes it.
+        self.settle(Work::Picture);
         self.cancel_preview();
         let Some(mut scene) = self.canvas.scene() else { return };
         if self.history.borrow_mut().undo(&mut scene) {
@@ -1573,6 +1604,7 @@ impl Editor {
     }
 
     pub(super) fn redo(self: &Rc<Self>) {
+        self.settle(Work::Picture);
         self.cancel_preview();
         let Some(mut scene) = self.canvas.scene() else { return };
         if self.history.borrow_mut().redo(&mut scene) {

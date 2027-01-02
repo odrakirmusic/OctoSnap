@@ -13,10 +13,11 @@
 //! - `Spawn` with the latest-version flag starts the new release, which takes the app's bus
 //!   name from this one (`--gapplication-replace`), and this one quits.
 //!
-//! The restart waits until no window of the app is open and nothing is being recorded,
-//! scrolled or written, so an update never takes a capture or an editor with it. The new
-//! release then finds the extension it carries newer than the one GNOME Shell runs, and
-//! writes it at the end of the session, as D161 does for any update.
+//! The restart waits until nothing of the app is open, on the screen or hidden, and nothing
+//! it was asked for is under way ([`held_by`], D218), so an update never takes a capture or
+//! an editor's work with it. The new release then finds the extension it carries newer than
+//! the one GNOME Shell runs, and writes it at the end of the session, as D161 does for any
+//! update.
 //!
 //! The app makes no network request for any of it: the portal looks, twice an hour. A
 //! native build, and a Flatpak installed from a file that names no repository, have no
@@ -24,13 +25,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use octosnap_shell::ShellBridge as _;
 use tracing::{debug, info, warn};
+
+use crate::busy;
 
 const PORTAL: &str = "org.freedesktop.portal.Flatpak";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/Flatpak";
@@ -39,8 +42,14 @@ const MONITOR: &str = "org.freedesktop.portal.Flatpak.UpdateMonitor";
 const SPAWN_LATEST_VERSION: u32 = 2;
 /// The notification's id, so a later state replaces or withdraws it.
 const NOTIFICATION: &str = "update";
-/// How often an installed update looks for a moment with nothing open to restart in.
+/// How often an installed update looks for a moment to restart in.
 const IDLE_POLL: Duration = Duration::from_secs(5);
+/// How long nothing must have been open by then. Captures come in bursts, and what follows
+/// one is not all known here: the notification of a text capture, say, has a button that
+/// shows the text for as long as this process holds it.
+const QUIET: Duration = Duration::from_secs(30);
+/// How long a new release may take to start, which is a quarter of a second as a rule.
+const TAKEOVER_WITHIN: Duration = Duration::from_secs(60);
 
 /// Where the app stands with updates.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +92,9 @@ impl State {
             Self::Current => "Flatpak looks for a newer release twice an hour".to_owned(),
             Self::Available { .. } => "A new release is ready to install".to_owned(),
             Self::Installing { percent } => format!("Installing\u{2026} {percent} %"),
-            Self::Installed => "Installed. OctoSnap starts the new release once its windows are closed".to_owned(),
+            Self::Installed => "Installed. The new release starts once OctoSnap\u{2019}s windows, cards and pins, \
+                 hidden ones too, have been closed for a while"
+                .to_owned(),
             Self::Deferred => "Installed. The new release starts at the next login".to_owned(),
             Self::Failed(Failure::NotAllowed) => "OctoSnap was not allowed to update itself. Software or \u{201c}flatpak update\u{201d} can, \
                  and \u{201c}flatpak permission-reset io.github.odrakirmusic.OctoSnap\u{201d} lets it ask again"
@@ -177,10 +188,23 @@ struct Updates {
     /// The commit the last install was of, so that a refusal of it is not offered again
     /// at the next poll.
     attempted: RefCell<Option<String>>,
-    restarting: Cell<bool>,
+    restart: Cell<Restart>,
     spawn: RefCell<Spawned>,
-    /// This run's marker, once it is handed to the new release (`diagnostics::hand_over`).
-    handed_over: RefCell<Option<String>>,
+}
+
+/// Where the restart into an installed release stands.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Restart {
+    #[default]
+    NotDue,
+    /// Until nothing has been open for a while.
+    Waiting,
+    /// The new release is starting, and gets the app's name as soon as it asks for it.
+    Starting,
+    /// It is starting, and will not get the name: something has begun here since.
+    Refused,
+    /// It started and ended, or could not start. The next login starts it.
+    GivenUp,
 }
 
 /// The new release's `flatpak run`, as `Spawn` and `SpawnExited` say. Either may come
@@ -227,11 +251,16 @@ pub fn start(app: &adw::Application) {
         signals: RefCell::default(),
         watchers: RefCell::default(),
         attempted: RefCell::default(),
-        restarting: Cell::new(false),
+        restart: Cell::default(),
         spawn: RefCell::default(),
-        handed_over: RefCell::default(),
     });
     UPDATES.with(|u| *u.borrow_mut() = Some(Rc::clone(&updates)));
+    // Whatever comes up in a window: Settings, an editor, a card, a pin.
+    gtk::Window::toplevels().connect_items_changed(|_, _, _, added| {
+        if added > 0 {
+            something_begins();
+        }
+    });
     // An item an earlier process left in the top bar, which crashed before it said
     // otherwise, goes until there is something to offer again.
     tell_extension(false);
@@ -243,11 +272,16 @@ pub fn start(app: &adw::Application) {
     });
 }
 
-/// Whether this run was handed to a new release, which then owns the run marker: the
-/// shutdown leaves it be.
-#[must_use]
-pub fn handed_over() -> bool {
-    updates().is_some_and(|u| u.handed_over.borrow().is_some())
+/// Something begins here that would go with this process: a capture, a recording, a copy. A
+/// new release that is starting just then does not get the app's name, and starts again
+/// later (D218).
+///
+/// To be called before the work itself. What comes with the first capture of a run can hold
+/// the main loop for longer than the new release takes to start.
+pub fn something_begins() {
+    if let Some(updates) = updates() {
+        updates.keep_the_name();
+    }
 }
 
 /// `app.update`: Settings' button, the notification's and the top bar's.
@@ -415,13 +449,28 @@ impl Updates {
     }
 
     fn restart_when_idle(self: &Rc<Self>) {
-        if self.restarting.replace(true) {
+        if self.restart.get() != Restart::NotDue {
             return;
         }
+        self.restart.set(Restart::Waiting);
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local(IDLE_POLL, move || {
+        let mut was_held_by = Vec::new();
+        let mut quiet_since = None;
+        // Low, so that it looks once nothing else is due: an editor that closes hands its
+        // capture to a card a turn of the loop later, and in between neither is open.
+        glib::timeout_add_local_full(IDLE_POLL, glib::Priority::LOW, move || {
             let Some(updates) = weak.upgrade() else { return glib::ControlFlow::Break };
-            if !idle() {
+            let held_by = held_by();
+            let nothing = held_by.is_empty();
+            if held_by != was_held_by {
+                info!(?held_by, "the new release waits");
+                was_held_by = held_by;
+            }
+            if !nothing {
+                quiet_since = None;
+                return glib::ControlFlow::Continue;
+            }
+            if quiet_since.get_or_insert_with(Instant::now).elapsed() < QUIET {
                 return glib::ControlFlow::Continue;
             }
             glib::spawn_future_local(async move { updates.restart().await });
@@ -429,11 +478,26 @@ impl Updates {
         });
     }
 
+    /// [`Self::restart_when_idle`] after a start that was not to be.
+    fn wait_again(self: &Rc<Self>) {
+        self.spawn.take();
+        self.restart.set(Restart::NotDue);
+        self.restart_when_idle();
+    }
+
     /// Starts the newest release in this one's place. It takes the bus name, which quits
     /// this process (`connect_name_lost` in `main.rs`). A release that ends before it has
-    /// leaves this one running, and is not started again: the next login starts it.
+    /// leaves this one running, and is not started again: the next login starts it. Unless
+    /// it was this one that kept the name ([`something_begins`]).
     async fn restart(self: &Rc<Self>) {
         let Some(connection) = self.app.dbus_connection() else { return };
+        // The loop has turned since the look that led here.
+        if !held_by().is_empty() {
+            self.wait_again();
+            return;
+        }
+        self.restart.set(Restart::Starting);
+        allow_replacement(&connection, true);
         let exe = std::env::current_exe()
             .map_or_else(|_| "/app/bin/octosnap-app".into(), |p| p.to_string_lossy().into_owned());
         // The new release writes where this one does. The portal also numbers the
@@ -468,11 +532,9 @@ impl Updates {
             },
         );
         self.spawn.borrow_mut().subscription = Some(subscription);
-        // The new release starts while this one still runs, and would keep this run's log
-        // as a crash's: update-test.sh found every restart filing one.
-        *self.handed_over.borrow_mut() = Some(
-            crate::diagnostics::hand_over(&crate::diagnostics::directory()).unwrap_or_default(),
-        );
+        // The release that starts can be an older one that was gone back to, which looks for a
+        // crash before it asks for the name: update-test.sh found every restart filing one.
+        crate::diagnostics::end_run();
         info!("starting the new release in this one's place");
         match connection
             .call_with_unix_fd_list_future(
@@ -493,21 +555,46 @@ impl Updates {
                 info!(?pid, "the new release is starting, and takes the name from this one");
                 self.spawn.borrow_mut().pid = pid;
                 self.spawn_ended();
+                let weak = Rc::downgrade(self);
+                glib::timeout_add_local_once(TAKEOVER_WITHIN, move || {
+                    let Some(updates) = weak.upgrade() else { return };
+                    if updates.restart.get() == Restart::Starting
+                        && updates.spawn.borrow().pid == pid
+                    {
+                        warn!("the new release has not taken over; the next login starts it");
+                        updates.give_up();
+                    }
+                });
             }
             Err(e) => {
                 warn!("could not start the new release: {}", e.message());
-                self.take_back();
-                self.set(State::Deferred);
+                self.give_up();
             }
         }
     }
 
-    /// This run is in progress again, when no new release took the marker meanwhile.
-    fn take_back(&self) {
-        let marker = self.handed_over.borrow().clone().unwrap_or_default();
-        if crate::diagnostics::take_back(&crate::diagnostics::directory(), &marker) {
-            *self.handed_over.borrow_mut() = None;
+    /// This release runs on, and keeps the name from one that comes after all.
+    fn give_up(self: &Rc<Self>) {
+        self.restart.set(Restart::GivenUp);
+        self.go_on();
+        self.set(State::Deferred);
+    }
+
+    /// See [`something_begins`].
+    fn keep_the_name(&self) {
+        if self.restart.get() == Restart::Starting {
+            info!("something begins here, so the new release does not take over yet");
+            self.restart.set(Restart::Refused);
+            self.go_on();
         }
+    }
+
+    /// This run goes on, with the name and its marker.
+    fn go_on(&self) {
+        if let Some(connection) = self.app.dbus_connection() {
+            allow_replacement(&connection, false);
+        }
+        crate::diagnostics::resume_run();
     }
 
     /// The new release ended while this one still had the name: it did not take over.
@@ -518,15 +605,50 @@ impl Updates {
                 spawn.exited.iter().find(|(exited, _)| *exited == pid).map(|(_, status)| *status)
             })
         };
-        if let Some(status) = status {
-            warn!(
-                status,
-                "the new release ended before it took over; this one runs on, and the next login starts it"
-            );
-            self.take_back();
-            self.set(State::Deferred);
+        let Some(status) = status else { return };
+        match self.restart.get() {
+            Restart::Refused => {
+                info!(status, "the new release ended without the name, and starts again later");
+                self.wait_again();
+            }
+            Restart::Starting => {
+                warn!(
+                    status,
+                    "the new release ended before it took over; this one runs on, and the next login starts it"
+                );
+                self.give_up();
+            }
+            Restart::NotDue | Restart::Waiting | Restart::GivenUp => {}
         }
     }
+}
+
+/// Whether a process that asks for the app's name with `--gapplication-replace` gets it, as
+/// it does from the start in a Flatpak (`main.rs`). A name asked for again by its owner stays
+/// its owner's, and the bus takes the new flags.
+fn allow_replacement(connection: &gio::DBusConnection, allow: bool) {
+    let mut flags = gio::BusNameOwnerFlags::DO_NOT_QUEUE;
+    flags.set(gio::BusNameOwnerFlags::ALLOW_REPLACEMENT, allow);
+    connection.call(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "RequestName",
+        Some(&(octosnap_core::protocol::APP_BUS_NAME, flags.bits()).to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        5000,
+        gio::Cancellable::NONE,
+        move |answer| {
+            if let Err(e) = answer {
+                warn!(
+                    allow,
+                    "the bus did not take whether the name can be taken over: {}",
+                    e.message()
+                );
+            }
+        },
+    );
 }
 
 /// `CreateUpdateMonitor`'s `(a{sv})`: no options. Built as a tuple of the dictionary
@@ -565,22 +687,44 @@ fn spawn_parameters(exe: &str, log: Option<String>, fds: &[(u32, i32)]) -> glib:
     ])
 }
 
-/// Nothing a restart would take with it: no window shown, the Settings dialog among them,
-/// which has none of the app's windows for a parent, and no recording, scrolling capture or
-/// GIF being written.
-fn idle() -> bool {
+/// What a restart would take with it (D218), or nothing. Each is asked of what holds it and
+/// not of the screen: cards and pins can be hidden, and most work has no window.
+fn held_by() -> Vec<&'static str> {
+    a_window_is_shown().then_some("a window").into_iter().chain(out_of_sight()).collect()
+}
+
+/// Whether any window of the process is on the screen: an editor, the history, a pill, or
+/// Settings, which has none of the app's windows for a parent.
+pub fn a_window_is_shown() -> bool {
     // The model's item type is GObject, not GtkWindow: iterating it as windows fails gio's
     // type assertion and aborts, which update-test.sh found at the first restart.
-    let shown = gtk::Window::toplevels()
+    gtk::Window::toplevels()
         .iter::<glib::Object>()
         .filter_map(Result::ok)
         .filter_map(|object| object.downcast::<gtk::Window>().ok())
-        .any(|window| window.is_visible());
-    let recording = crate::recorder().is_some_and(|r| r.is_recording());
-    let scrolling = crate::scroller().is_some_and(|s| s.is_scrolling());
-    let writing = !crate::recording::render::rendering().is_empty();
-    debug!(shown, recording, scrolling, writing, "is the app idle for the restart");
-    !(shown || recording || scrolling || writing)
+        .any(|window| window.is_visible())
+}
+
+/// [`held_by`], but for the windows.
+fn out_of_sight() -> impl Iterator<Item = &'static str> {
+    [
+        // On the screen or hidden, and with them a delete that can still be undone.
+        ("a card", crate::overlay().is_some_and(|overlay| overlay.holds_anything())),
+        ("a pin", crate::pins().is_some_and(|pins| pins.count() > 0)),
+        // From the countdown in front of it.
+        ("a recording", crate::recorder().is_some_and(|recorder| recorder.is_in_use())),
+        ("a scrolling capture", crate::scroller().is_some_and(|scroller| scroller.is_scrolling())),
+        ("a GIF being written", !crate::recording::render::rendering().is_empty()),
+        // Or work that has ended since the last look.
+        ("work", busy::is_busy() || busy::ended_within(IDLE_POLL)),
+        // What it ends in comes to whichever process has the name by then.
+        ("a selection", crate::notify::is_selecting()),
+        ("a text capture without its pack", crate::capture_flow().is_some_and(|f| f.is_waiting())),
+        ("a file dragged out", crate::history().is_some_and(|history| history.lends())),
+        ("copied objects", crate::editor::tools::has_objects_to_paste()),
+    ]
+    .into_iter()
+    .filter_map(|(what, held)| held.then_some(what))
 }
 
 /// The top bar's Update OctoSnap item. An extension from before D170 has no such method,
@@ -620,6 +764,20 @@ mod tests {
         // Software installed b; the repository already has c. The restart offers c.
         assert_eq!(found("a", "b", "c").state(), State::Installed);
         assert_eq!(found("a", "b", "b").state(), State::Installed);
+    }
+
+    /// D218: what no window shows was not seen, and went with the restart.
+    #[test]
+    fn a_restart_waits_for_work_that_no_window_shows() {
+        let held_by = || out_of_sight().collect::<Vec<_>>();
+        assert!(held_by().is_empty());
+        crate::notify::selecting(true);
+        assert_eq!(held_by(), ["a selection"]);
+        crate::notify::selecting(false);
+        let copy = busy::begin();
+        assert_eq!(held_by(), ["work"]);
+        drop(copy);
+        assert_eq!(held_by(), ["work"], "it has ended since the last look");
     }
 
     #[test]

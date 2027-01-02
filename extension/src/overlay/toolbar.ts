@@ -48,6 +48,7 @@ import {
 import { icon } from '../icons.js';
 import { info } from '../log.js';
 import { setCursor } from '../shellCompat.js';
+import { interfaceScale } from '../units.js';
 
 /** `spec/03` §4: two dark translucent pills, ~44 pt tall, radius ~14. */
 const PILL_STYLE =
@@ -141,6 +142,9 @@ export const RATIOS: readonly { label: string; value: number | null }[] = [
     { label: '16:10', value: 16 / 10 },
 ];
 
+/** How long the toolbar stays put before the log is told where its buttons are. */
+const CONTROLS_SETTLE_MS = 200;
+
 /** An actor's box on the stage as the log writes it: `x,y wxh`, whole logical pixels. */
 function boxOf(actor: Clutter.Actor): string {
     const [x, y] = actor.get_transformed_position();
@@ -193,6 +197,8 @@ export class Toolbar {
     readonly actor: St.BoxLayout;
 
     #handlers: ToolbarHandlers;
+    /** What a length set here is multiplied by, to keep up with the styles (D226). */
+    readonly #interface = interfaceScale();
     #monitor: ToolbarMonitor;
     #scale: number;
     /** The overlay's host, which takes the keyboard back when a field lets it go. */
@@ -232,9 +238,11 @@ export class Toolbar {
     #cursor: St.Button | null = null;
     /** The last selection placed against, so a row appearing can re-place the toolbar. */
     #lastSelection: Rect | null = null;
-    /** Where the list buttons were last said to be, and the wait for a layout to say it. */
+    /** Where the list buttons were last said to be, and the wait to say it. */
     #controlsSaid = '';
-    #controlsIdle = 0;
+    #controlsWait = 0;
+    /** When the toolbar was last placed, on GLib's monotonic clock. */
+    #placedAt = 0;
 
     constructor(
         parent: Clutter.Actor,
@@ -272,7 +280,7 @@ export class Toolbar {
         const pills = new St.BoxLayout({ style: `spacing: ${GAP}px;` });
         pills.add_child(this.#buildModePill(activeMode));
 
-        const right = new St.BoxLayout({ style: PILL_STYLE, height: PILL_HEIGHT });
+        const right = new St.BoxLayout({ style: PILL_STYLE, height: PILL_HEIGHT * this.#interface });
         this.#width = this.#buildField('width');
         this.#height = this.#buildField('height');
         this.#lock = this.#buildLock();
@@ -300,7 +308,7 @@ export class Toolbar {
     #buildRecordBar(): St.BoxLayout {
         const bar = new St.BoxLayout({
             style: PILL_STYLE,
-            height: PILL_HEIGHT,
+            height: PILL_HEIGHT * this.#interface,
             x_align: Clutter.ActorAlign.CENTER,
         });
 
@@ -432,7 +440,7 @@ export class Toolbar {
     }
 
     #buildModePill(activeMode: ToolbarMode): St.BoxLayout {
-        const pill = new St.BoxLayout({ style: PILL_STYLE, height: PILL_HEIGHT });
+        const pill = new St.BoxLayout({ style: PILL_STYLE, height: PILL_HEIGHT * this.#interface });
 
         for (const mode of TOOLBAR_MODES) {
             // Icon above label, which is what the photograph shows.
@@ -649,14 +657,20 @@ export class Toolbar {
     }
 
     /**
-     * Where the buttons that open a list are, once the toolbar is laid out where it was
-     * just put: a line for the log, and only when it changed. The harnesses press them
-     * from it (`popups-test.sh`).
+     * Where the buttons that open a list are, once the toolbar has stayed where it was put:
+     * a line for the log, and only when it changed. The harnesses press them from it
+     * (`popups-test.sh`). It used to be said from an idle, which a drag reached between any
+     * two of its frames, so every frame of the drag wrote a line, and a few seconds of one
+     * filled the log a report is made from.
      */
     #sayControlsSoon(): void {
-        if (this.#controlsIdle !== 0) return;
-        this.#controlsIdle = GLib.idle_add(GLib.PRIORITY_LOW, () => {
-            this.#controlsIdle = 0;
+        this.#placedAt = GLib.get_monotonic_time();
+        if (this.#controlsWait !== 0) return;
+        this.#controlsWait = GLib.timeout_add(GLib.PRIORITY_LOW, CONTROLS_SETTLE_MS, () => {
+            // Placed again since: another wait, rather than a timer restarted every frame.
+            if (GLib.get_monotonic_time() - this.#placedAt < CONTROLS_SETTLE_MS * 1000)
+                return GLib.SOURCE_CONTINUE;
+            this.#controlsWait = 0;
             const named: [string, St.Widget | null][] = [
                 ['ratio', this.#ratio],
                 ['fps', this.#fps],
@@ -684,16 +698,17 @@ export class Toolbar {
         const anchor = this.#menuAnchor;
         if (menu === null || anchor === null) return;
         const m = this.#monitor;
+        const gap = GAP * this.#interface;
         const [, width] = menu.get_preferred_width(-1);
         const [, height] = menu.get_preferred_height(-1);
         const [bx, by] = anchor.get_transformed_position();
         const [, bh] = anchor.get_transformed_size();
 
-        let y = by - height - GAP;
-        if (y < m.y + GAP) y = by + bh + GAP;
+        let y = by - height - gap;
+        if (y < m.y + gap) y = by + bh + gap;
         menu.set_position(
-            clamp(Math.round(bx), m.x + GAP, m.x + m.width - width - GAP),
-            clamp(Math.round(y), m.y + GAP, m.y + m.height - height - GAP),
+            clamp(Math.round(bx), m.x + gap, m.x + m.width - width - gap),
+            clamp(Math.round(y), m.y + gap, m.y + m.height - height - gap),
         );
     }
 
@@ -792,20 +807,21 @@ export class Toolbar {
         const [, width] = this.actor.get_preferred_width(-1);
         const [, height] = this.actor.get_preferred_height(-1);
         const m = this.#monitor;
+        const gap = GAP * this.#interface;
 
         // **Stage coordinates, clamped to the selection's own monitor.** These used to be
         // local to the root the toolbar was built on, and clamped to *that* monitor's
         // width -- so a selection on a second screen pinned the toolbar to the first
         // screen's right edge and it never arrived. `docs/decisions.md` D28.
         let x = Math.round(selection.x + (selection.width - width) / 2);
-        x = clamp(x, m.x + GAP, m.x + m.width - width - GAP);
+        x = clamp(x, m.x + gap, m.x + m.width - width - gap);
 
-        let y = selection.y + selection.height + GAP;
-        if (y + height > m.y + m.height - GAP) {
+        let y = selection.y + selection.height + gap;
+        if (y + height > m.y + m.height - gap) {
             // No room underneath: inside the selection, against its bottom edge.
-            y = selection.y + selection.height - height - GAP;
+            y = selection.y + selection.height - height - gap;
         }
-        y = clamp(y, m.y + GAP, m.y + m.height - height - GAP);
+        y = clamp(y, m.y + gap, m.y + m.height - height - gap);
 
         this.actor.set_position(x, y);
         this.#placeMenu();
@@ -862,8 +878,8 @@ export class Toolbar {
     destroy(): void {
         // A field focused as the overlay closes loses focus with it; that is not an edit.
         this.#quiet = true;
-        if (this.#controlsIdle !== 0) GLib.source_remove(this.#controlsIdle);
-        this.#controlsIdle = 0;
+        if (this.#controlsWait !== 0) GLib.source_remove(this.#controlsWait);
+        this.#controlsWait = 0;
         this.#modeButtons.clear();
         // The menu is a sibling of the toolbar, not a child, so destroying the toolbar
         // would leave it on screen with nothing to close it.

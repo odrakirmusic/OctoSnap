@@ -107,7 +107,7 @@ impl Editor {
                 }
             });
         }
-        button.set_popover(Some(&gtk::Popover::builder().child(&list).build()));
+        self.hang_popover(&button, &gtk::Popover::builder().child(&list).build());
         button.upcast()
     }
 
@@ -186,6 +186,7 @@ impl Editor {
             } else {
                 "changes-allow-symbolic"
             });
+            crate::icons::hold(lock);
         });
         let percent = gtk::SpinButton::with_range(1.0, 1000.0, 1.0);
         percent.set_value(100.0);
@@ -298,6 +299,7 @@ impl Editor {
             });
         }
         dialog.present(Some(&self.window));
+        crate::icons::hold(&dialog);
     }
 }
 

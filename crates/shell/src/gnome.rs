@@ -300,9 +300,13 @@ impl ShellBridge for GnomeExtensionBridge {
         let options = glib::VariantDict::new(None);
         options.insert("animate_ms", animate_ms);
         match *placement {
-            Placement::At { x, y } => {
+            Placement::At { x, y, size } => {
                 options.insert("x", x);
                 options.insert("y", y);
+                if let Some(size) = size {
+                    options.insert("width", size.width);
+                    options.insert("height", size.height);
+                }
             }
             Placement::Stacked { edge, offset, inset, monitor, size } => {
                 options.insert("edge", edge.as_wire());
@@ -444,6 +448,12 @@ impl ShellBridge for GnomeExtensionBridge {
                 detail: format!("expected (s), got {}", reply.type_()),
             }
         })
+    }
+
+    async fn touch_scroll_assist(&self, handle: &str) -> Result<(), BridgeError> {
+        let params = glib::Variant::tuple_from_iter([glib::Variant::from(handle)]);
+        self.call("TouchScrollAssist", Some(params), "()").await?;
+        Ok(())
     }
 
     async fn end_scroll_assist(&self, handle: &str) -> Result<(), BridgeError> {

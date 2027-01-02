@@ -43,6 +43,7 @@ import type { CaptureModeName, CaptureOptions } from '../flow.js';
 import { error, info } from '../log.js';
 import { createOverlayHost } from '../overlay/host.js';
 import type { Settings } from '../settings.js';
+import { interfaceScale, pictureScale } from '../units.js';
 import { lickReach, puffAt } from './acts.js';
 import { type PetKind, onPetsChanged, petKinds, petSpec } from './art/index.js';
 import type { Temperament } from './brain.js';
@@ -75,6 +76,8 @@ export interface CrewHooks {
     pins(): readonly Meta.Window[];
     /** Where a scrolling capture is: no controls, controls waiting for Start, or running. */
     scrolling(): 'none' | 'ready' | 'running';
+    /** `null` once the pet packs have been read, else a promise for it (`PetPacks.whenRead`). */
+    packsRead(): Promise<void> | null;
 }
 
 /** How long a press has to be held before it picks the pet up, when the pointer is still. */
@@ -175,6 +178,13 @@ export class Crew {
     #unlisten: (() => void) | null = null;
     #idleWatch = 0;
     #activeWatch = 0;
+    /**
+     * From the pets dozing off until the user is back. The idle watch fires once, and pets
+     * are woken or set down after it -- by monitors that go to sleep, a reaction, a fall
+     * that ends, a fullscreen window that closes -- so without this each of them breathed
+     * and blinked, and kept the clock going, until the user had come back and left again.
+     */
+    #dozing = false;
     /** The system dialogs, and each one's `notify::visible`. */
     #dialogs = new Map<Clutter.Actor, number>();
     /** Screen-sharing and recording sessions that are not OctoSnap's, and their `stopped`. */
@@ -202,6 +212,9 @@ export class Crew {
      * a setting read is three calls into GObject, and a step made three of them.
      */
     #look: { size: PetSize; temperament: Temperament } | null = null;
+
+    /** Between `enable` and `destroy`, for a wait that outlives the crew. */
+    #enabled = false;
 
     constructor(settings: Settings, hooks: CrewHooks) {
         this.#settings = settings;
@@ -233,10 +246,12 @@ export class Crew {
             raw.connect('changed::pet-hide-sharing', () => this.#syncHiding()),
         );
         this.#unwatchPacks = onPetsChanged(() => this.#syncKinds());
+        this.#enabled = true;
         this.#sync();
     }
 
     destroy(): void {
+        this.#enabled = false;
         for (const id of this.#settingSignals) this.#settings.raw.disconnect(id);
         this.#settingSignals = [];
         this.#unwatchPacks?.();
@@ -250,8 +265,24 @@ export class Crew {
 
     #sync(): void {
         const wanted = this.#settings.petsEnabled;
-        if (wanted && !this.#running) this.#start();
+        if (wanted && !this.#running) this.#startWithPacks();
         else if (!wanted && this.#running) this.#stop();
+    }
+
+    /**
+     * Out once the pet packs have been read, so a pack's pet comes out with the rest. The
+     * packs are read for the first time here, when the pets are first wanted.
+     */
+    #startWithPacks(): void {
+        const reading = this.#hooks.packsRead();
+        if (reading === null) {
+            this.#start();
+            return;
+        }
+        void reading.then(() => {
+            // Turned off again, or the extension with them, while the folders were read.
+            if (this.#enabled && this.#settings.petsEnabled && !this.#running) this.#start();
+        });
     }
 
     #start(): void {
@@ -412,7 +443,7 @@ export class Crew {
             return;
         }
         // The widest pet's width and a half again, at this size on this monitor.
-        const unit = artPixel(size, primary.scale) / primary.scale;
+        const unit = artPixel(size, primary.scale) / (primary.viewScale ?? primary.scale);
         const step = Math.max(...petKinds().map(k => petSpec(k)?.width ?? 0)) * unit * 1.5;
         pet.place(world, size, primary.work.x + primary.work.width - step * (count - i) + step / 2, primary.work.y + primary.work.height / 2);
     }
@@ -525,10 +556,13 @@ export class Crew {
         const layout = Main.layoutManager;
         this.#monitors = layout.monitors.map((m, i) => {
             const work = layout.getWorkAreaForMonitor(i);
+            const rect = { x: m.x, y: m.y, width: m.width, height: m.height };
+            const scale = global.display.get_monitor_scale(i);
             return {
-                rect: { x: m.x, y: m.y, width: m.width, height: m.height },
+                rect,
                 work: { x: work.x, y: work.y, width: work.width, height: work.height },
-                scale: global.display.get_monitor_scale(i),
+                scale,
+                viewScale: pictureScale(rect) ?? scale,
             };
         });
         this.#host?.set_size(global.stage.width, global.stage.height);
@@ -560,6 +594,7 @@ export class Crew {
             size: this.#look.size,
             temperament: this.#look.temperament,
             quiet: this.#recording !== null,
+            dozing: this.#dozing,
             avoid: this.#recording ?? this.#scrolling,
             crowded: (pet, x, y = pet.body.y) => {
                 const avoid = this.#recording ?? this.#scrolling;
@@ -660,12 +695,17 @@ export class Crew {
     }
 
     /**
-     * Pets take the pointer only on their own pixels (`PetSprite`), and not at all while
-     * a scrolling capture runs: its scroll assist scrolls under the pointer, and a pet
-     * there would take the scroll the page was meant to get.
+     * Pets take the pointer only on their own pixels (`PetSprite`), only while they show,
+     * and not at all while a scrolling capture runs: its scroll assist scrolls under the
+     * pointer, and a pet there would take the scroll the page was meant to get. A hidden
+     * pet is only faded out, and a faded actor is still picked: behind a fullscreen window
+     * it took every press on the pixels it would have had, and the window got none. The
+     * pet in the hand keeps the pointer until it is let go, hidden or not, since its grab
+     * has to hear the release.
      */
     #reactive(): void {
-        for (const pet of this.#pets.values()) pet.sprite.reactive = this.#scrolling === null;
+        for (const pet of this.#pets.values())
+            pet.sprite.reactive = this.#scrolling === null && (pet.visible || this.#drag?.pet === pet);
     }
 
     #press(pet: Pet, event: Clutter.Event): boolean {
@@ -713,7 +753,8 @@ export class Crew {
             return Clutter.EVENT_STOP;
         }
         const [x, y] = event.get_coords();
-        if (!drag.lifted && Math.hypot(x - drag.from.x, y - drag.from.y) > DRAG_SLOP) this.#lift(drag);
+        const moved = Math.hypot(x - drag.from.x, y - drag.from.y);
+        if (!drag.lifted && moved > DRAG_SLOP * interfaceScale()) this.#lift(drag);
         if (!drag.lifted) return Clutter.EVENT_STOP;
         const t = now();
         drag.trail.push([t, x, y]);
@@ -754,6 +795,8 @@ export class Crew {
             drag.pet.wake(t, s);
             drag.pet.queue('heart', t, s);
         }
+        // Hidden while it was held, it gives the pointer up now.
+        this.#reactive();
         this.#schedule(t);
     }
 
@@ -895,6 +938,8 @@ export class Crew {
         if (this.#activeWatch !== 0) idle.remove_watch(this.#activeWatch);
         this.#idleWatch = 0;
         this.#activeWatch = 0;
+        // Nothing would say the user is back any more.
+        this.#dozing = false;
         this.#unlisten?.();
         this.#unlisten = null;
     }
@@ -933,6 +978,7 @@ export class Crew {
             set('fullscreen', index >= 0 && global.display.get_monitor_in_fullscreen(index));
             set('capture', this.#overlays > 0);
         }
+        this.#reactive();
         this.#schedule(t);
     }
 
@@ -940,6 +986,7 @@ export class Crew {
 
     #doze(): void {
         if (!this.#running) return;
+        this.#dozing = true;
         const t = now();
         const s = this.#surroundings();
         for (const pet of this.#pets.values()) if (pet.free) pet.sleep(t, s);
@@ -956,6 +1003,7 @@ export class Crew {
 
     #wakeAll(): void {
         if (!this.#running) return;
+        this.#dozing = false;
         const t = now();
         const s = this.#surroundings();
         for (const pet of this.#pets.values()) pet.wake(t, s);
@@ -1076,6 +1124,8 @@ export class Crew {
             case 'overlay':
                 break;
         }
+        // Some of these hide pets, or bring them back.
+        this.#reactive();
     }
 
     /**

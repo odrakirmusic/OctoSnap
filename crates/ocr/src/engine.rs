@@ -2,31 +2,33 @@
 
 //! The engine behind a trait, and the front door that uses one.
 //!
-//! `spec/07` §2.2 names RapidOCR -- PaddleOCR's detection and recognition models on ONNX
-//! Runtime -- as the default, with Tesseract 5 as the alternative, and the owner settled it
-//! on RapidOCR (`docs/decisions.md` D82). The trait exists anyway: everything around the
-//! inference is the same either way, and a [`Reader`] over [`Null`] is how the result
-//! window, the notification and the two shortcuts are tested without ~15 MB of native
-//! library and a model download in the loop.
+//! `spec/07` §2.2 names RapidOCR -- PaddleOCR's detection and recognition models -- as the
+//! default, with Tesseract 5 as the alternative, and the owner settled it on RapidOCR
+//! (`docs/decisions.md` D82). The trait exists anyway: everything around the inference is
+//! the same either way, and a [`Reader`] over [`Null`] is how the result window, the
+//! notification and the two shortcuts are tested without a model download in the loop.
 
 use crate::{Breaks, Code, Gray, OcrError, Shaped, Word};
 
 /// A script a pack can be downloaded for, per `spec/07` §2.1's "30+ languages".
 ///
 /// Scripts and not languages: a RapidOCR pack is one recognition model per *script*, and
-/// the thirty-odd languages are what those five models between them can read.
+/// the thirty-odd languages are what those six models between them can read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Script {
     Latin,
     Cyrillic,
+    /// Chinese and Japanese. Its model knows two of Korean's eleven thousand syllables, so
+    /// Korean has a pack of its own (D219).
     Cjk,
+    Korean,
     Arabic,
     Devanagari,
 }
 
 impl Script {
-    pub const ALL: [Self; 5] =
-        [Self::Latin, Self::Cyrillic, Self::Cjk, Self::Arabic, Self::Devanagari];
+    pub const ALL: [Self; 6] =
+        [Self::Latin, Self::Cyrillic, Self::Cjk, Self::Korean, Self::Arabic, Self::Devanagari];
 
     /// The name to show in the language-packs list.
     #[must_use]
@@ -34,7 +36,8 @@ impl Script {
         match self {
             Self::Latin => "Latin",
             Self::Cyrillic => "Cyrillic",
-            Self::Cjk => "Chinese, Japanese and Korean",
+            Self::Cjk => "Chinese and Japanese",
+            Self::Korean => "Korean",
             Self::Arabic => "Arabic",
             Self::Devanagari => "Devanagari",
         }
@@ -47,6 +50,7 @@ impl Script {
             Self::Latin => "latin",
             Self::Cyrillic => "cyrillic",
             Self::Cjk => "cjk",
+            Self::Korean => "korean",
             Self::Arabic => "arabic",
             Self::Devanagari => "devanagari",
         }
@@ -55,6 +59,43 @@ impl Script {
     #[must_use]
     pub fn from_tag(tag: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|script| script.tag() == tag)
+    }
+
+    /// Whether `letter` is one of this script's own.
+    #[must_use]
+    pub fn writes(self, letter: char) -> bool {
+        match self {
+            Self::Latin => {
+                letter.is_alphabetic()
+                    && matches!(letter, '\0'..='\u{24f}' | '\u{1e00}'..='\u{1eff}')
+            }
+            Self::Cyrillic => {
+                matches!(letter, '\u{400}'..='\u{52f}' | '\u{1c80}'..='\u{1c8f}' | '\u{a640}'..='\u{a69f}')
+            }
+            Self::Cjk => matches!(
+                letter,
+                '\u{2e80}'..='\u{2fdf}'
+                    | '\u{3005}'..='\u{3007}'
+                    | '\u{3041}'..='\u{312f}'
+                    | '\u{31a0}'..='\u{31ff}'
+                    | '\u{3400}'..='\u{9fff}'
+                    | '\u{f900}'..='\u{faff}'
+                    | '\u{20000}'..='\u{323af}'
+            ),
+            Self::Korean => {
+                matches!(letter, '\u{1100}'..='\u{11ff}' | '\u{3131}'..='\u{318e}' | '\u{ac00}'..='\u{d7a3}')
+            }
+            Self::Arabic => matches!(
+                letter,
+                '\u{610}'..='\u{61a}'
+                    | '\u{620}'..='\u{6ff}'
+                    | '\u{750}'..='\u{77f}'
+                    | '\u{870}'..='\u{8ff}'
+                    | '\u{fb50}'..='\u{fdff}'
+                    | '\u{fe70}'..='\u{fefc}'
+            ),
+            Self::Devanagari => matches!(letter, '\u{900}'..='\u{97f}' | '\u{a8e0}'..='\u{a8ff}'),
+        }
     }
 }
 
@@ -66,6 +107,17 @@ pub struct Pack {
     /// to state rather than something discovered on the way.
     pub bytes: u64,
     pub installed: bool,
+}
+
+/// Whether somebody is waiting for a read, which decides how many threads it runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    /// A person asked for it and is looking at the screen.
+    Waited,
+    /// Nobody asked: the history's reader, going through captures. One thread, so that it
+    /// takes no more than one core from whatever the person is doing, and in the end less
+    /// of the processor: four threads share the work with a good deal of waiting (D212).
+    Background,
 }
 
 /// Something that turns pixels into boxes of text.
@@ -82,7 +134,12 @@ pub trait Engine: std::fmt::Debug + Send + Sync {
     ///
     /// # Errors
     /// If the model for the script is missing, or the inference fails.
-    fn read(&self, image: &Gray, script: Option<Script>) -> Result<Vec<Word>, OcrError>;
+    fn read(&self, image: &Gray, script: Option<Script>, pace: Pace)
+    -> Result<Vec<Word>, OcrError>;
+
+    /// Opens what a read in `script` that somebody waits for will need, ahead of it. What
+    /// cannot be opened is left for the read to find out and say.
+    fn get_ready(&self, _script: Option<Script>) {}
 }
 
 /// So an application can hold one engine behind `Arc<dyn Engine>` and hand a clone to
@@ -92,8 +149,17 @@ impl<E: Engine + ?Sized> Engine for std::sync::Arc<E> {
         (**self).packs()
     }
 
-    fn read(&self, image: &Gray, script: Option<Script>) -> Result<Vec<Word>, OcrError> {
-        (**self).read(image, script)
+    fn read(
+        &self,
+        image: &Gray,
+        script: Option<Script>,
+        pace: Pace,
+    ) -> Result<Vec<Word>, OcrError> {
+        (**self).read(image, script, pace)
+    }
+
+    fn get_ready(&self, script: Option<Script>) {
+        (**self).get_ready(script);
     }
 }
 
@@ -111,7 +177,12 @@ impl Engine for Null {
         Vec::new()
     }
 
-    fn read(&self, _image: &Gray, _script: Option<Script>) -> Result<Vec<Word>, OcrError> {
+    fn read(
+        &self,
+        _image: &Gray,
+        _script: Option<Script>,
+        _pace: Pace,
+    ) -> Result<Vec<Word>, OcrError> {
         Ok(Vec::new())
     }
 }
@@ -127,7 +198,12 @@ impl Engine for Fixed {
         vec![Pack { script: Script::Latin, bytes: 0, installed: true }]
     }
 
-    fn read(&self, _image: &Gray, _script: Option<Script>) -> Result<Vec<Word>, OcrError> {
+    fn read(
+        &self,
+        _image: &Gray,
+        _script: Option<Script>,
+        _pace: Pace,
+    ) -> Result<Vec<Word>, OcrError> {
         Ok(self.0.clone())
     }
 }
@@ -173,7 +249,8 @@ impl Read {
     }
 }
 
-/// Pixels in, `spec/07` §2.1's paragraphs out: the whole of this crate in one call.
+/// Pixels in, `spec/07` §2.1's paragraphs out: the whole of this crate in one call, for
+/// somebody who is waiting for it.
 #[derive(Debug)]
 pub struct Reader<E: Engine> {
     engine: E,
@@ -208,13 +285,14 @@ impl<E: Engine> Reader<E> {
     /// # Errors
     /// If the engine fails.
     pub fn read(&self, image: &Gray, script: Option<Script>) -> Result<Shaped, OcrError> {
-        Ok(crate::shape(self.engine.read(image, script)?))
+        Ok(crate::shape(self.engine.read(image, script, Pace::Waited)?))
     }
 
     /// `spec/07` §2.1's order: a code if the capture has one, text otherwise.
     ///
-    /// The code is looked for first because it is cheap -- no model, no pack, a few
-    /// milliseconds -- and because when there is one the text is not the answer.
+    /// The code is looked for first because when there is one the text is not the answer,
+    /// and because looking needs no model and no pack: 30 ms for a 1920x1200 capture, and
+    /// 100 to 200 for a 3840x2160 one.
     ///
     /// # Errors
     /// If the engine fails. A capture with a code in it never reaches the engine, so it
@@ -277,7 +355,7 @@ mod tests {
             fn packs(&self) -> Vec<Pack> {
                 Vec::new()
             }
-            fn read(&self, _: &Gray, _: Option<Script>) -> Result<Vec<Word>, OcrError> {
+            fn read(&self, _: &Gray, _: Option<Script>, _: Pace) -> Result<Vec<Word>, OcrError> {
                 Err(OcrError::Missing("the model"))
             }
         }
@@ -306,5 +384,28 @@ mod tests {
         let reader = Reader::new(Null);
         assert!(reader.read_rgba(2, 2, &[0; 8], None).is_err());
         assert!(reader.read_rgba(2, 2, &[0; 16], None).is_ok());
+    }
+
+    /// Every script knows the letters of the languages its pack is for, and no other's.
+    #[test]
+    fn a_script_writes_its_own_letters_and_no_others() {
+        let words = [
+            (Script::Latin, "Zürich żółć Ünal ångström Việt"),
+            (Script::Cyrillic, "Київ объём Ћуприја"),
+            (Script::Cjk, "漢字 かな カタカナ 々 注音ㄅ"),
+            (Script::Korean, "한국어 ㄱㅎ"),
+            (Script::Arabic, "نعم گفت اردو پنجابی مُدَرّس"),
+            (Script::Devanagari, "हिन्दी मराठी"),
+        ];
+        for (own, text) in words {
+            for letter in text.chars().filter(|c| !c.is_whitespace()) {
+                for script in Script::ALL {
+                    assert_eq!(script.writes(letter), script == own, "{letter} {script:?}");
+                }
+            }
+        }
+        for script in Script::ALL {
+            assert!(!"0123456789 .,:;!?()-/%€$#@،؛؟。、".chars().any(|c| script.writes(c)));
+        }
     }
 }

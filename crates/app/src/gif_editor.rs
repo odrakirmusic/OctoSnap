@@ -14,11 +14,17 @@
 //! textures in a bounded cache.** A frame-difference GIF cannot be read backwards -- frame
 //! *n* only exists as the sum of every frame before it -- so a naive step back re-composes
 //! from zero, which on a 150-frame recording is a fifth of a second of nothing happening.
-//! The cache turns every frame the editor has already shown into a texture it can put back
-//! instantly, which is what makes stepping, scrubbing and looping feel like a video player
-//! rather than a slideshow. Playback is scheduled on a **deadline** rather than "this
-//! frame's delay from now", so the time spent decoding does not accumulate into a GIF that
-//! plays slower than it was recorded.
+//! The cache turns a frame the editor has already shown into a texture it can put back
+//! instantly, which is what makes stepping, scrubbing and looping a GIF feel like a video
+//! player rather than a slideshow. A reel's frames are each a PNG of their own and need it
+//! far less, so a reel too long to be kept whole has little of it kept ([`cache_bytes`]).
+//! **A GIF's frame that is not in the cache is composed on a worker** (D215, [`Worker`]):
+//! a jump back composes every frame before it, and on the main loop that froze the window
+//! for as long. A reel's is read where it is wanted.
+//! Playback is scheduled on
+//! a **deadline** rather than "this frame's delay from now", so the time spent decoding does
+//! not accumulate into a GIF that plays slower than it was recorded, and it holds while the
+//! window is out of sight.
 //!
 //! Outputs are rendered on the way out, like the annotation editor's: the kept range is
 //! re-encoded through gifski into `<stem>-trim.gif` beside the original in the spool -- the
@@ -26,7 +32,8 @@
 //! history janitor clears after a day -- and that file goes through the capture flow, so
 //! the filename template and `last saved` hold and the original is never touched. A whole
 //! range at the source's own settings *is* the original, so a look without an edit costs no
-//! re-encode and loses no quality.
+//! re-encode and loses no quality. A trim is encoded once for a range and its settings,
+//! and every output after the first takes that file.
 //!
 //! **A recording is read from its reel** (D113): the frames it was taken as, losslessly, at
 //! the rate it was taken, each one a PNG of its own. Its GIF has not been written when the
@@ -40,13 +47,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::gdk;
 use octosnap_core::CaptureResult;
 use octosnap_media::encoder::Progress;
-use octosnap_media::gif_edit::{self, Frames, Timeline, TrimOptions};
+use octosnap_media::gif_edit::{self, Composer, Frames, GifEditError, Timeline, TrimOptions};
 use octosnap_media::reel;
 use octosnap_media::text;
 use tracing::{debug, info, warn};
@@ -61,15 +70,27 @@ const STRIP_HEIGHT: i32 = 48;
 /// aspect instead of being cropped to a sliver -- a filmstrip of twenty-four vertical
 /// slices of a 16:10 recording tells you nothing about any of them.
 const STRIP_THUMBS: std::ops::RangeInclusive<usize> = 4..=40;
+/// How long the strip's width has to stand still before its thumbnails are made again.
+const FILM_SETTLE: Duration = Duration::from_millis(150);
 /// How close to a handle a press counts as grabbing it rather than scrubbing, in pixels.
 const HANDLE_GRAB: f64 = 14.0;
 /// How often the export bar reads the encoder's counter. Fast enough to look continuous,
 /// slow enough that a short render does not rewrite its label forty times a frame.
 const PROGRESS_TICK: Duration = Duration::from_millis(80);
-/// How many bytes of composed frames the editor keeps as textures. A 10 s 800x450
-/// recording is 216 MB of frames, so a cap is not optional; this holds every frame of the
-/// GIFs `spec/06` §9 item 6 budgets for, and the most recent ones of anything longer.
+/// The most bytes of composed frames the editor keeps as textures. A 10 s 800x450 recording
+/// is 216 MB of frames, so a cap is not optional; this holds every frame of the GIFs
+/// `spec/06` §9 item 6 budgets for, and the most recent ones of a longer GIF. A reel that
+/// fits in it is kept whole too, so a loop of it decodes each frame once.
 const CACHE_BYTES: usize = 192 * 1024 * 1024;
+/// What is kept of a reel that does not fit in [`CACHE_BYTES`]: the most recent frames, for
+/// stepping back and scrubbing. Its loop would not be helped by more, because the oldest
+/// frame is dropped first and is the next a loop asks for; and any frame of a reel is one
+/// PNG, read in 4 to 6 ms (D113), where a GIF's is composed from the first (D215).
+const REEL_RECENT_BYTES: usize = 32 * 1024 * 1024;
+
+/// How long a GIF's second decoder is brought on at a time ([`Composer::park_for`]), which
+/// is the longest a frame asked for meanwhile waits for it.
+const PARK_STEP: Duration = Duration::from_millis(8);
 
 /// The GIF editor's keys in the shortcuts dialog's words (`SYS-12`, D179). The window takes
 /// them in `GifEditor::wire_keys`'s `match`, which this follows: a key added there belongs
@@ -109,6 +130,9 @@ struct Marks {
     end: usize,
 }
 
+/// A trim an output wrote: the range, the settings, and the capture it is.
+type Rendered = (Marks, TrimOptions, CaptureResult);
+
 /// What a press on the filmstrip is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Grab {
@@ -119,18 +143,22 @@ enum Grab {
 
 /// The composed frames the editor has shown, as textures, oldest dropped first.
 ///
-/// Keyed by frame index, so a frame is composed at most once however often it is shown.
+/// Keyed by frame index, so a frame that is still here is not composed again.
 #[derive(Debug, Default)]
 struct FrameCache {
     textures: HashMap<usize, gdk::MemoryTexture>,
     order: VecDeque<usize>,
     bytes: usize,
     each: usize,
+    /// The most [`Self::bytes`] may be ([`cache_bytes`]).
+    most: usize,
 }
 
 impl FrameCache {
-    fn new(width: u32, height: u32) -> Self {
-        Self { each: (width as usize * height as usize * 4).max(1), ..Self::default() }
+    /// For `frames` frames of `width` x `height`, read from a reel or from a GIF.
+    fn new(width: u32, height: u32, frames: usize, reel: bool) -> Self {
+        let each = (width as usize * height as usize * 4).max(1);
+        Self { each, most: cache_bytes(each, frames, reel), ..Self::default() }
     }
 
     fn get(&self, index: usize) -> Option<gdk::MemoryTexture> {
@@ -142,12 +170,124 @@ impl FrameCache {
             self.order.push_back(index);
             self.bytes += self.each;
         }
-        while self.bytes > CACHE_BYTES && self.order.len() > 1 {
+        while self.bytes > self.most && self.order.len() > 1 {
             let Some(oldest) = self.order.pop_front() else { break };
             if self.textures.remove(&oldest).is_some() {
                 self.bytes = self.bytes.saturating_sub(self.each);
             }
         }
+    }
+}
+
+/// The cache's size for `frames` frames of `each` bytes: [`CACHE_BYTES`], but little for a
+/// reel too long to fit in it, whose frames are each read on their own.
+fn cache_bytes(each: usize, frames: usize, reel: bool) -> usize {
+    if reel && each.saturating_mul(frames) > CACHE_BYTES { REEL_RECENT_BYTES } else { CACHE_BYTES }
+}
+
+/// What the preview's frames are read from.
+enum Reader {
+    /// A reel's frame is a PNG of its own, read where it is wanted.
+    Reel(RefCell<Frames>),
+    /// A GIF's is composed from the first, on a worker ([`Worker`]).
+    Gif(RefCell<Worker>),
+}
+
+/// A GIF's decoder, and what is asked of it (D215).
+///
+/// The decoder goes to a worker with one frame to compose and comes back with it, so that
+/// a step back in a long GIF, which composes every frame before the one wanted, does not
+/// hold the window. Meanwhile only the newest frame asked for is kept waiting.
+///
+/// While it plays, the worker composes the next tick's frame ahead of it, so that the tick
+/// finds it in the cache and shows it on its deadline, with the playhead. A frame that
+/// came after its tick was a second draw of the window for every frame played, and half as
+/// much processor time again over a 1280 x 720 GIF.
+///
+/// A GIF whose frames take longer to compose than they are shown plays slower, every frame
+/// in turn: a tick whose frame is not on screen yet holds the playhead ([`Asks::tick`]).
+/// Going on without it, as a drag does, would ask for a frame further on each time, each
+/// longer to reach than the last, and the picture would stand still for longer and longer.
+struct Worker {
+    /// `None` while a worker has it.
+    composer: Option<Box<Composer>>,
+    asks: Asks,
+    /// The frame the next tick shows.
+    ahead: Option<usize>,
+}
+
+/// What a worker composed: the asking it took with it, and that frame's pixels. A frame
+/// composed ahead of its tick is nobody's asking yet, and is numbered nought.
+type Answered = (Ask, Result<Option<Vec<u8>>, GifEditError>);
+
+/// Which frame is waited for, and which asking the picture on screen answers.
+///
+/// Askings are numbered in turn, and a picture goes up only if it answers a later one
+/// than the picture there: a frame composed for an earlier asking never takes the place
+/// of what was asked for after it.
+#[derive(Debug, Default)]
+struct Asks {
+    asked: u64,
+    shown: u64,
+    waiting: Option<Ask>,
+    /// Playback has stopped ticking until the picture asked for last is there.
+    held: bool,
+}
+
+/// Frame `index`, as asked for the `number`th time of asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ask {
+    index: usize,
+    number: u64,
+}
+
+impl Asks {
+    /// Asks for frame `index`, which takes the place of anything still waiting.
+    fn ask(&mut self, index: usize) -> Ask {
+        self.asked += 1;
+        let ask = Ask { index, number: self.asked };
+        self.waiting = Some(ask);
+        ask
+    }
+
+    /// The asking waiting, taken for the worker.
+    fn take(&mut self) -> Option<Ask> {
+        self.waiting.take()
+    }
+
+    /// Whether a tick of playback goes on to the next frame. Not while the picture of the
+    /// frame the playhead is on is still to come: playback is held then, until
+    /// [`Self::resume`] says it is there.
+    fn tick(&mut self) -> bool {
+        self.held = self.shown < self.asked;
+        !self.held
+    }
+
+    /// Whether held playback goes on now, which it says once.
+    fn resume(&mut self) -> bool {
+        let there = self.held && self.shown >= self.asked;
+        self.held &= !there;
+        there
+    }
+
+    /// Playback starts afresh or stops: nothing is held any longer.
+    fn release(&mut self) {
+        self.held = false;
+    }
+
+    /// Frame `index` is there to show, composed for the asking `number`. True if it is to
+    /// go up: it answers whatever is still waiting for that frame as well.
+    fn answer(&mut self, index: usize, number: u64) -> bool {
+        let number =
+            self.waiting.filter(|w| w.index == index).map_or(number, |w| w.number.max(number));
+        if number <= self.shown {
+            return false;
+        }
+        self.shown = number;
+        if self.waiting.is_some_and(|w| w.number <= number) {
+            self.waiting = None;
+        }
+        true
     }
 }
 
@@ -161,7 +301,7 @@ pub struct GifEditor {
     /// for a GIF the defaults. Writing the whole range with these is "unchanged".
     initial: TrimOptions,
     timeline: Timeline,
-    frames: RefCell<Frames>,
+    reader: Reader,
     cache: RefCell<FrameCache>,
     marks: Cell<Marks>,
     /// The frame the canvas shows.
@@ -174,10 +314,14 @@ pub struct GifEditor {
     rendering: Cell<bool>,
     /// What the press on the filmstrip is moving, while one is down.
     grab: Cell<Option<Grab>>,
-    /// How many thumbnails the strip currently holds, and which filling is the live one:
-    /// a resize that changes the count leaves an older worker's frames on the way.
+    /// How many thumbnails the strip currently holds, how many its width last asked for,
+    /// and how many times that has changed: the strip is filled once it stands still.
     thumbs_shown: Cell<usize>,
-    thumbs_run: Cell<u64>,
+    thumbs_wanted: Cell<usize>,
+    resizes: Cell<u64>,
+    /// Which filling is the live one. Shared with its worker, which stops when another has
+    /// taken its place.
+    thumbs_run: Arc<AtomicU64>,
     /// How the kept range is written out: `spec/08` §5's three GIF settings, here so a
     /// recording taken at the wrong ones can still be fixed.
     options: Cell<TrimOptions>,
@@ -209,7 +353,7 @@ pub struct GifEditor {
     /// A close asked for while an output was rendering, carried out when it is done.
     pending_close: Cell<bool>,
     /// The last trim an output wrote, and the range and settings it was written at.
-    rendered: RefCell<Option<(Marks, TrimOptions, CaptureResult)>>,
+    rendered: RefCell<Option<Rendered>>,
 }
 
 impl std::fmt::Debug for GifEditor {
@@ -236,7 +380,28 @@ impl GifEditor {
         if timeline.is_empty() {
             return Err("the GIF has no frames".to_owned());
         }
-        let frames = gif_edit::Frames::open(&source).map_err(|e| e.to_string())?;
+        let is_reel = reel::is_reel(&source);
+        let mut cache = FrameCache::new(timeline.width, timeline.height, timeline.len(), is_reel);
+        let reader = if is_reel {
+            Reader::Reel(RefCell::new(Frames::open(&source).map_err(|e| e.to_string())?))
+        } else {
+            let mut composer = Composer::open(&source).map_err(|e| e.to_string())?;
+            // The first frame here and now, so that the window never opens blank: it is
+            // one frame's work, where any other is every frame before it as well.
+            match composer.compose(0) {
+                Ok(Some(pixels)) => {
+                    let pixels = glib::Bytes::from(pixels);
+                    cache.put(0, texture_of(composer.width(), composer.height(), &pixels));
+                }
+                Ok(None) => {}
+                Err(e) => warn!(file = %source.display(), "could not read the first frame: {e}"),
+            }
+            Reader::Gif(RefCell::new(Worker {
+                composer: Some(Box::new(composer)),
+                asks: Asks::default(),
+                ahead: None,
+            }))
+        };
         // A reel says what its GIF is written at: the quality the recording asked for, and
         // after a trim the rate and size it was left at. A GIF says none of that, and gets
         // the settings' quality -- 80, where a recording taken at 100 used to open at 80
@@ -372,9 +537,9 @@ impl GifEditor {
             capture: capture.clone(),
             source,
             initial,
-            cache: RefCell::new(FrameCache::new(timeline.width, timeline.height)),
+            cache: RefCell::new(cache),
             timeline,
-            frames: RefCell::new(frames),
+            reader,
             marks: Cell::new(Marks { start: 0, end: count }),
             shown: Cell::new(0),
             playing: Cell::new(false),
@@ -382,7 +547,9 @@ impl GifEditor {
             rendering: Cell::new(false),
             grab: Cell::new(None),
             thumbs_shown: Cell::new(0),
-            thumbs_run: Cell::new(0),
+            thumbs_wanted: Cell::new(0),
+            resizes: Cell::new(0),
+            thumbs_run: Arc::default(),
             options: Cell::new(initial),
             picture,
             strip,
@@ -413,9 +580,11 @@ impl GifEditor {
         editor.wire(&step_back, &step_forward, &set_start, &set_end, &reset);
         editor.wire_strip();
         editor.wire_keys();
+        editor.wire_visibility();
         editor.refresh_export();
 
-        // The first frame before the window shows, so it never opens blank.
+        // The first frame before the window shows, so it never opens blank: from the cache
+        // for a GIF, and read here for a reel.
         editor.seek_to(0);
         editor.refresh_marks();
         editor.window.present();
@@ -662,6 +831,24 @@ impl GifEditor {
         fits.clamp(*STRIP_THUMBS.start(), *STRIP_THUMBS.end()).min(self.timeline.len().max(1))
     }
 
+    /// Fills the strip once its width has stood still for [`FILM_SETTLE`]. A window dragged
+    /// wider passes a new count every few dozen pixels, and each filling is up to forty
+    /// frames read at full size; until then the thumbnails there are stretch with the strip.
+    fn fill_thumbs_when_still(self: &Rc<Self>) {
+        let resize = self.resizes.get() + 1;
+        self.resizes.set(resize);
+        // The first filling has an empty strip to fill and nothing to wait for.
+        let wait = if self.thumbs_shown.get() == 0 { Duration::ZERO } else { FILM_SETTLE };
+        let editor = Rc::downgrade(self);
+        glib::timeout_add_local_once(wait, move || {
+            let Some(editor) = editor.upgrade() else { return };
+            let wanted = editor.thumbs_wanted.get();
+            if editor.resizes.get() == resize && wanted != editor.thumbs_shown.get() {
+                editor.fill_thumbs(wanted);
+            }
+        });
+    }
+
     /// Lays `count` empty places out and starts the worker that fills them.
     ///
     /// On a worker because composing a 150-frame GIF takes a fifth of a second, and the
@@ -669,8 +856,7 @@ impl GifEditor {
     /// than the editor opening a moment late.
     fn fill_thumbs(self: &Rc<Self>, count: usize) {
         self.thumbs_shown.set(count);
-        let run = self.thumbs_run.get() + 1;
-        self.thumbs_run.set(run);
+        let run = self.thumbs_run.fetch_add(1, Ordering::Relaxed) + 1;
         while let Some(child) = self.thumbs.first_child() {
             self.thumbs.remove(&child);
         }
@@ -689,13 +875,17 @@ impl GifEditor {
         let height = u32::try_from(STRIP_HEIGHT).unwrap_or(48);
         let width = ((u64::from(w) * u64::from(height) / u64::from(h)) as u32).clamp(8, 480);
         let editor = Rc::downgrade(self);
+        let latest = Arc::clone(&self.thumbs_run);
         glib::spawn_future_local(async move {
-            let decoded =
-                gio::spawn_blocking(move || thumbnails(&path, frames, count, width, height)).await;
+            let decoded = gio::spawn_blocking(move || {
+                let superseded = || latest.load(Ordering::Relaxed) != run;
+                thumbnails(&path, frames, count, width, height, &superseded)
+            })
+            .await;
             let Some(editor) = editor.upgrade() else { return };
             // A resize asked for a different number while this one was decoding: its
             // frames are the wrong ones for the places now in the strip.
-            if editor.thumbs_run.get() != run {
+            if editor.thumbs_run.load(Ordering::Relaxed) != run {
                 return;
             }
             let Ok(thumbs) = decoded else {
@@ -809,6 +999,8 @@ impl GifEditor {
             drag.connect_drag_end(move |_, _, _| {
                 if let Some(editor) = editor.upgrade() {
                     editor.grab.set(None);
+                    // The loop's start has stopped moving.
+                    editor.pump();
                 }
             });
         }
@@ -827,6 +1019,11 @@ impl GifEditor {
         let editor = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, state| {
             let Some(editor) = editor.upgrade() else { return glib::Propagation::Proceed };
+            // The shortcuts dialog's, over the window: Esc and Ctrl+W close it and not the
+            // editor beneath it (D224).
+            if editor.window.visible_dialog().is_some() {
+                return glib::Propagation::Proceed;
+            }
             let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
             let typing =
@@ -886,17 +1083,11 @@ impl GifEditor {
         height: f64,
     ) {
         // The strip's width is not known until it is drawn, and it changes with the
-        // window. Refilling from an idle rather than from here: a draw callback must not
-        // add and remove the widgets underneath it.
+        // window. Refilling from the main loop rather than from here: a draw callback must
+        // not add and remove the widgets underneath it.
         let wanted = self.wanted_thumbs(width);
-        if wanted != self.thumbs_shown.get() {
-            self.thumbs_shown.set(wanted);
-            let editor = Rc::downgrade(self);
-            glib::idle_add_local_once(move || {
-                if let Some(editor) = editor.upgrade() {
-                    editor.fill_thumbs(wanted);
-                }
-            });
+        if wanted != self.thumbs_wanted.replace(wanted) {
+            self.fill_thumbs_when_still();
         }
         let marks = self.marks.get();
         let (start, end) = (self.x_of(marks.start, width), self.x_of(marks.end, width));
@@ -939,7 +1130,7 @@ impl GifEditor {
     }
 
     /// A press or a drag at `x`: the grabbed handle follows it, or the playhead does.
-    fn drag_to(&self, x: f64, width: f64) {
+    fn drag_to(self: &Rc<Self>, x: f64, width: f64) {
         let frame = self.frame_at(x, width);
         match self.grab.get() {
             Some(Grab::Start) => {
@@ -969,40 +1160,159 @@ impl GifEditor {
 
     // --- looking ------------------------------------------------------------------
 
-    /// Shows frame `index`: from the cache if it has been composed before, otherwise the
-    /// reader composes it and the cache keeps it.
-    fn seek_to(&self, index: usize) {
+    /// Shows frame `index`: from the cache if it has been composed before, else read.
+    ///
+    /// A reel's is read here. A GIF's is composed on a worker: the labels and the playhead
+    /// move now, and the picture follows when it comes back.
+    fn seek_to(self: &Rc<Self>, index: usize) {
         let index = index.min(self.timeline.len().saturating_sub(1));
-        if let Some(texture) = self.cache.borrow().get(index) {
-            self.picture.set_paintable(Some(&texture));
-            self.after_seek(index);
-            return;
-        }
-        let texture = {
-            let mut frames = self.frames.borrow_mut();
-            match frames.seek(index) {
-                Ok(Some(_)) => {
-                    let (w, h) = (frames.width(), frames.height());
-                    let bytes = glib::Bytes::from(frames.bytes());
-                    Some(gdk::MemoryTexture::new(
-                        w as i32,
-                        h as i32,
-                        gdk::MemoryFormat::R8g8b8a8,
-                        &bytes,
-                        w as usize * 4,
-                    ))
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    warn!(file = %self.source.display(), "could not read frame {index}: {e}");
-                    None
+        let cached = self.cache.borrow().get(index);
+        match &self.reader {
+            Reader::Reel(frames) => {
+                let texture = match cached {
+                    Some(texture) => texture,
+                    None => {
+                        let Some(texture) = self.read_reel(frames, index) else { return };
+                        self.cache.borrow_mut().put(index, texture.clone());
+                        texture
+                    }
+                };
+                self.picture.set_paintable(Some(&texture));
+                self.after_seek(index);
+            }
+            Reader::Gif(worker) => {
+                let ask = worker.borrow_mut().asks.ask(index);
+                self.after_seek(index);
+                match cached {
+                    Some(texture) => {
+                        if worker.borrow_mut().asks.answer(index, ask.number) {
+                            self.picture.set_paintable(Some(&texture));
+                        }
+                    }
+                    None => self.pump(),
                 }
             }
+        }
+    }
+
+    /// Frame `index` of a reel, or `None` if it cannot be read.
+    fn read_reel(&self, frames: &RefCell<Frames>, index: usize) -> Option<gdk::MemoryTexture> {
+        let mut frames = frames.borrow_mut();
+        match frames.seek(index) {
+            Ok(Some(_)) => {
+                let pixels = glib::Bytes::from(frames.bytes());
+                Some(texture_of(frames.width(), frames.height(), &pixels))
+            }
+            Ok(None) => None,
+            Err(e) => {
+                warn!(file = %self.source.display(), "could not read frame {index}: {e}");
+                None
+            }
+        }
+    }
+
+    /// Has a GIF's worker compose the frame the next tick shows ([`Worker`]).
+    fn compose_ahead(self: &Rc<Self>) {
+        let Reader::Gif(worker) = &self.reader else { return };
+        worker.borrow_mut().ahead = Some(self.frame_after(self.shown.get()));
+        self.pump();
+    }
+
+    /// Sends a GIF's decoder to a worker with the next thing it has to do, if it is here
+    /// and there is one: the frame waited for, else the frame playback shows next, else a
+    /// step of the second decoder towards the loop's start.
+    fn pump(self: &Rc<Self>) {
+        let Reader::Gif(worker) = &self.reader else { return };
+        let (mut composer, ask) = {
+            let mut worker = worker.borrow_mut();
+            let Some(mut composer) = worker.composer.take() else { return };
+            // While a handle is dragged the loop's start is still moving.
+            let held = self.grab.get().is_some();
+            if !held {
+                composer.park_before(self.park_at());
+            }
+            let ask = worker.asks.take().or_else(|| {
+                let wanted = |&index: &usize| {
+                    self.playing.get() && !self.cache.borrow().textures.contains_key(&index)
+                };
+                worker.ahead.take().filter(wanted).map(|index| Ask { index, number: 0 })
+            });
+            if ask.is_none() && (held || !composer.parking()) {
+                worker.composer = Some(composer);
+                return;
+            }
+            (composer, ask)
         };
-        let Some(texture) = texture else { return };
-        self.picture.set_paintable(Some(&texture));
-        self.cache.borrow_mut().put(index, texture);
-        self.after_seek(index);
+        let editor = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let worked = gio::spawn_blocking(move || {
+                let composed = match ask {
+                    Some(ask) => {
+                        let pixels = composer.compose(ask.index).map(|p| p.map(<[u8]>::to_vec));
+                        Some((ask, pixels))
+                    }
+                    None => {
+                        if let Err(e) = composer.park_for(PARK_STEP) {
+                            warn!("the loop's start could not be got ready: {e}");
+                        }
+                        None
+                    }
+                };
+                (composer, composed)
+            })
+            .await;
+            let Some(editor) = editor.upgrade() else { return };
+            match worked {
+                Ok((composer, composed)) => editor.composed(composer, composed),
+                Err(_) => warn!("the GIF's decoder did not come back"),
+            }
+        });
+    }
+
+    /// The worker is back: what it composed is kept, and shown if nothing asked for since
+    /// is on screen already.
+    fn composed(self: &Rc<Self>, composer: Box<Composer>, composed: Option<Answered>) {
+        let Reader::Gif(worker) = &self.reader else { return };
+        match composed {
+            Some((ask, Ok(Some(pixels)))) => {
+                let pixels = glib::Bytes::from_owned(pixels);
+                let texture = texture_of(composer.width(), composer.height(), &pixels);
+                self.cache.borrow_mut().put(ask.index, texture.clone());
+                if worker.borrow_mut().asks.answer(ask.index, ask.number) {
+                    self.picture.set_paintable(Some(&texture));
+                }
+            }
+            Some((ask, failed)) => {
+                match failed {
+                    // Said once already, when the frame was first found to be damaged.
+                    Err(e @ GifEditError::Damaged { .. }) => debug!("{e}"),
+                    Err(e) => {
+                        let file = self.source.display();
+                        warn!(%file, "could not read frame {}: {e}", ask.index);
+                    }
+                    Ok(_) => {}
+                }
+                // No picture is coming: the asking is answered, so that playback does not
+                // wait for one.
+                worker.borrow_mut().asks.answer(ask.index, ask.number);
+            }
+            None => {}
+        }
+        worker.borrow_mut().composer = Some(composer);
+        self.pump();
+        let resume = self.playing.get() && worker.borrow_mut().asks.resume();
+        if resume {
+            self.start_ticking();
+        }
+    }
+
+    /// Where a GIF's second decoder is to stand: before the start of a trimmed loop, unless
+    /// every frame of the loop is in the cache and none of it will be composed again.
+    fn park_at(&self) -> Option<usize> {
+        let marks = self.marks.get();
+        let cache = self.cache.borrow();
+        let kept = || (marks.start..marks.end).all(|i| cache.textures.contains_key(&i));
+        (marks.start > 0 && !kept()).then_some(marks.start)
     }
 
     /// The labels and the strip, after the canvas changed.
@@ -1018,13 +1328,13 @@ impl GifEditor {
         self.strip.queue_draw();
     }
 
-    fn step(&self, by: i64) {
+    fn step(self: &Rc<Self>, by: i64) {
         self.pause();
         let next = (self.shown.get() as i64 + by).clamp(0, self.timeline.len() as i64 - 1);
         self.seek_to(next as usize);
     }
 
-    fn jump(&self, index: usize) {
+    fn jump(self: &Rc<Self>, index: usize) {
         self.pause();
         self.seek_to(index);
     }
@@ -1046,11 +1356,37 @@ impl GifEditor {
         }
         self.playing.set(true);
         self.play_button.set_icon_name("media-playback-pause-symbolic");
+        crate::icons::hold(&self.play_button);
         self.play_button.set_tooltip_text(Some("Pause (Space)"));
+        self.start_ticking();
+    }
+
+    /// Ticks from the frame shown, a delay from now, and ends any ticks already going.
+    fn start_ticking(self: &Rc<Self>) {
         let run = self.run.get() + 1;
         self.run.set(run);
+        if let Reader::Gif(worker) = &self.reader {
+            worker.borrow_mut().asks.release();
+        }
         let deadline = Instant::now() + Duration::from_millis(self.delay_of(self.shown.get()));
         self.schedule_tick(run, deadline);
+        self.compose_ahead();
+    }
+
+    /// Playback holds while the window is minimised or on another workspace, where nobody
+    /// sees it: the ticks end there ([`Self::schedule_tick`]) and start again from the same
+    /// frame when it is seen. Play stays on, and so does its button (D215).
+    fn wire_visibility(self: &Rc<Self>) {
+        let editor = Rc::downgrade(self);
+        self.window.connect_suspended_notify(move |window| {
+            if !window.is_suspended()
+                && let Some(editor) = editor.upgrade()
+                && editor.playing.get()
+            {
+                debug!(frame = editor.shown.get(), "seen again: playback goes on");
+                editor.start_ticking();
+            }
+        });
     }
 
     fn pause(&self) {
@@ -1058,12 +1394,21 @@ impl GifEditor {
             return;
         }
         self.run.set(self.run.get() + 1);
+        if let Reader::Gif(worker) = &self.reader {
+            worker.borrow_mut().asks.release();
+        }
         self.play_button.set_icon_name("media-playback-start-symbolic");
         self.play_button.set_tooltip_text(Some("Play (Space)"));
     }
 
     fn delay_of(&self, index: usize) -> u64 {
         self.timeline.frames.get(index).map_or(100, |f| f.delay_ms.max(20))
+    }
+
+    /// The frame playback shows after `index`: the next one kept, round to the start.
+    fn frame_after(&self, index: usize) -> usize {
+        let marks = self.marks.get();
+        if index + 1 >= marks.end { marks.start } else { index + 1 }
     }
 
     /// The next frame at its **deadline**, not "its delay from now".
@@ -1073,7 +1418,8 @@ impl GifEditor {
     /// visibly wrongly on a loop. Counting from the deadline spends the decode out of the
     /// frame's own time instead. A run that has fallen more than a frame behind (a stalled
     /// decode, a laptop waking up) starts counting again from now rather than racing to
-    /// catch up.
+    /// catch up. A GIF's frame that is still being composed when the next is due ends the
+    /// ticks, and [`Self::composed`] starts them again once it is shown, a delay from then.
     fn schedule_tick(self: &Rc<Self>, run: u64, deadline: Instant) {
         let now = Instant::now();
         let wait = deadline.saturating_duration_since(now);
@@ -1083,12 +1429,18 @@ impl GifEditor {
             if !editor.playing.get() || editor.run.get() != run {
                 return;
             }
-            let marks = editor.marks.get();
-            let mut next = editor.shown.get() + 1;
-            if next >= marks.end {
-                next = marks.start;
+            if editor.window.is_suspended() {
+                debug!(frame = editor.shown.get(), "out of sight: playback holds");
+                return;
             }
+            if let Reader::Gif(worker) = &editor.reader
+                && !worker.borrow_mut().asks.tick()
+            {
+                return;
+            }
+            let next = editor.frame_after(editor.shown.get());
             editor.seek_to(next);
+            editor.compose_ahead();
             let next_deadline = deadline + Duration::from_millis(editor.delay_of(next));
             let floor = Instant::now() + Duration::from_millis(2);
             editor.schedule_tick(run, next_deadline.max(floor));
@@ -1126,7 +1478,7 @@ impl GifEditor {
         self.marks.get() == Marks { start: 0, end: self.timeline.len() }
     }
 
-    fn refresh_marks(&self) {
+    fn refresh_marks(self: &Rc<Self>) {
         let marks = self.marks.get();
         let length = self.timeline.duration_of(marks.start..marks.end);
         let frames = marks.end - marks.start;
@@ -1143,6 +1495,7 @@ impl GifEditor {
         });
         self.strip.queue_draw();
         debug!(start = marks.start, end = marks.end, "marks");
+        self.pump();
     }
 
     /// The source's own frame rate, as the label that says what "unchanged" means
@@ -1184,20 +1537,26 @@ impl GifEditor {
             render::ensure(&self.capture.path).await?;
             return Ok(self.capture.clone());
         }
+        if let Some(capture) = self.rendered_now() {
+            debug!(path = %capture.path.display(), "the trim already written is used again");
+            return Ok(capture);
+        }
         let (marks, options) = (self.marks.get(), self.options.get());
         let capture = self.render_to(trimmed_path(&self.capture.path), progress).await?;
         *self.rendered.borrow_mut() = Some((marks, options, capture.clone()));
         Ok(capture)
     }
 
-    /// The trim an output already wrote of exactly this range at these settings, linked
-    /// to `out` rather than encoded again: Copy then × is the usual way out, and gifski
-    /// takes seconds over a trim.
+    /// The trim an output already wrote of exactly this range at these settings, while
+    /// its file is there. gifski takes seconds over a trim, up to a minute at full size, so
+    /// a second Save, a Copy after it or the close takes what the first wrote.
+    fn rendered_now(&self) -> Option<CaptureResult> {
+        written_before(self.rendered.borrow().as_ref(), self.marks.get(), self.options.get())
+    }
+
+    /// [`Self::rendered_now`], linked to `out`: Copy then × is the usual way out.
     fn reuse_render(&self, out: &std::path::Path) -> Option<CaptureResult> {
-        let (marks, options, capture) = self.rendered.borrow().clone()?;
-        if marks != self.marks.get() || options != self.options.get() || !capture.path.is_file() {
-            return None;
-        }
+        let capture = self.rendered_now()?;
         if std::fs::hard_link(&capture.path, out).is_err() {
             std::fs::copy(&capture.path, out).ok()?;
         }
@@ -1446,7 +1805,7 @@ impl GifEditor {
         }
         self.set_rendering(true);
         let progress = Progress::new();
-        if !self.unchanged() {
+        if !self.unchanged() && self.rendered_now().is_none() {
             // A 10 s GIF re-encodes in a few seconds -- gifski quantises every frame to
             // its own palette and diffs it against the last -- and the three buttons are
             // grey for all of it. The bar is what says the window has not hung.
@@ -1454,6 +1813,7 @@ impl GifEditor {
         }
         let editor = Rc::clone(self);
         glib::spawn_future_local(async move {
+            let _busy = crate::busy::begin();
             match editor.render(&progress).await {
                 Ok(capture) => {
                     let weak = Rc::downgrade(&editor);
@@ -1504,6 +1864,7 @@ impl GifEditor {
         }
         let editor = Rc::clone(self);
         glib::spawn_future_local(async move {
+            let _busy = crate::busy::begin();
             let dialog = gtk::FileDialog::builder()
                 .title("Save GIF")
                 .initial_name(file_name(&trimmed_path(&editor.capture.path)))
@@ -1551,6 +1912,29 @@ impl GifEditor {
     }
 }
 
+/// `rendered`, when it is what would be written now: the same range at the same settings,
+/// with its file still there. The history janitor clears a trim in the spool after a day.
+fn written_before(
+    rendered: Option<&Rendered>,
+    marks: Marks,
+    options: TrimOptions,
+) -> Option<CaptureResult> {
+    rendered
+        .filter(|(at, with, capture)| *at == marks && *with == options && capture.path.is_file())
+        .map(|(_, _, capture)| capture.clone())
+}
+
+/// Composed pixels, RGBA row after row, as a texture.
+fn texture_of(width: u32, height: u32, pixels: &glib::Bytes) -> gdk::MemoryTexture {
+    gdk::MemoryTexture::new(
+        width as i32,
+        height as i32,
+        gdk::MemoryFormat::R8g8b8a8,
+        pixels,
+        width as usize * 4,
+    )
+}
+
 /// The frame rates a trim offers besides the GIF's own: the Recording page's
 /// (`prefs::GIF_FPS_VALUES`, without its "match the screen"), and 5, not worth recording at
 /// but worth thinning a reel to. Only those below the GIF's own rate, since a trim can take
@@ -1583,20 +1967,22 @@ fn scaled(width: u32, height: u32, percent: u8) -> (u32, u32) {
 ///
 /// One pass over the GIF, taking the frames the strip wants as they come: a
 /// frame-difference GIF has to be composed in order anyway, so asking for them in order
-/// costs one decode rather than `count` of them.
+/// costs one decode rather than `count` of them. `superseded` is asked before each frame, and
+/// the pass ends there when its thumbnails are no longer wanted.
 fn thumbnails(
     path: &std::path::Path,
     frames: usize,
     count: usize,
     width: u32,
     height: u32,
+    superseded: &dyn Fn() -> bool,
 ) -> Vec<Vec<u8>> {
     let Ok(mut reader) = Frames::open(path) else { return Vec::new() };
     let (source_w, source_h) = (reader.width() as usize, reader.height() as usize);
     let wanted: Vec<usize> = (0..count).map(|i| i * frames.max(1) / count.max(1)).collect();
     let mut out = Vec::with_capacity(count);
     let mut next = 0;
-    while next < wanted.len() {
+    while next < wanted.len() && !superseded() {
         match reader.seek(wanted[next]) {
             Ok(Some(_)) => {}
             _ => break,
@@ -1727,6 +2113,157 @@ mod tests {
         assert_eq!(tenths(600_900), "10:00.9");
     }
 
+    /// A trim is encoded once for a range and its settings; anything else, or a file that
+    /// has gone, is encoded again.
+    #[test]
+    fn a_trim_already_written_is_used_again_only_as_it_stands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("01ABC-trim.gif");
+        std::fs::write(&path, b"x").unwrap();
+        let capture = CaptureResult {
+            meta_path: path.with_extension("json"),
+            path: path.clone(),
+            mode: octosnap_core::CaptureMode::Record,
+            rect: octosnap_core::Rect::new(0, 0, 10, 10),
+            scale: 1.0,
+            display: String::new(),
+            cursor_rect: None,
+            source_window: octosnap_core::SourceWindow::default(),
+            window_alpha: false,
+            timestamp: 0,
+            confirmed_at: None,
+            animation_ms: 0,
+            requested_action: None,
+            modifiers: 0,
+            duration_ms: Some(500),
+            external: false,
+            linebreaks: None,
+            project: None,
+        };
+        let (marks, options) = (Marks { start: 2, end: 9 }, TrimOptions::default());
+        let rendered = Some((marks, options, capture.clone()));
+        let found = |marks, options| written_before(rendered.as_ref(), marks, options);
+        assert_eq!(found(marks, options), Some(capture));
+        assert_eq!(found(Marks { start: 3, end: 9 }, options), None, "another range");
+        assert_eq!(found(Marks { start: 2, end: 8 }, options), None);
+        let smaller = TrimOptions { scale_percent: Some(50), ..options };
+        assert_eq!(found(marks, smaller), None, "other settings");
+        assert_eq!(found(marks, TrimOptions { quality: 90, ..options }), None);
+        assert_eq!(written_before(None, marks, options), None, "nothing written yet");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(found(marks, options), None, "the file has gone");
+    }
+
+    /// A drag asks for frame after frame faster than they are composed: only the newest
+    /// waits, and it is what ends up on screen.
+    #[test]
+    fn only_the_newest_frame_asked_for_is_waited_for() {
+        let mut asks = Asks::default();
+        let first = asks.ask(40);
+        assert_eq!(asks.take(), Some(first), "off to the worker");
+        for index in [30, 20, 10, 5] {
+            asks.ask(index);
+        }
+        // The first comes back late: newer than what is on screen, so it goes up, and
+        // what is waited for stays so.
+        assert!(asks.answer(first.index, first.number));
+        let last = asks.take().expect("the newest");
+        assert_eq!(last.index, 5, "and none of those in between");
+        assert!(asks.answer(last.index, last.number));
+        assert_eq!(asks.take(), None);
+    }
+
+    /// A frame composed for an earlier asking never takes the place of a later one, such
+    /// as one that was in the cache.
+    #[test]
+    fn a_late_answer_never_replaces_a_newer_one() {
+        let mut asks = Asks::default();
+        let slow = asks.ask(40);
+        asks.take();
+        let cached = asks.ask(2);
+        assert!(asks.answer(cached.index, cached.number), "straight from the cache");
+        assert_eq!(asks.take(), None, "which leaves nothing to compose");
+        assert!(!asks.answer(slow.index, slow.number), "the slow one is too late");
+
+        // Asked again for the frame the worker is on: its answer is the answer.
+        let going = asks.ask(50);
+        asks.take();
+        asks.ask(7);
+        asks.ask(50);
+        assert!(asks.answer(going.index, going.number));
+        assert_eq!(asks.take(), None, "nothing left to compose");
+    }
+
+    /// A frame composed ahead of its tick is only kept, unless it has been asked for by
+    /// the time it is there.
+    #[test]
+    fn a_frame_composed_ahead_goes_up_only_once_asked_for() {
+        let mut asks = Asks::default();
+        assert!(!asks.answer(3, 0), "nobody has asked for it");
+        let shown = asks.ask(3);
+        assert!(asks.answer(3, shown.number));
+        assert!(!asks.answer(4, 0), "kept for its tick");
+        let tick = asks.ask(5);
+        assert!(asks.answer(tick.index, 0), "the tick came while it was being composed");
+        assert_eq!(asks.take(), None);
+    }
+
+    /// A composer slower than the frames are shown: playback goes at its pace, every frame
+    /// in turn, rather than asking for one further on each time.
+    #[test]
+    fn playback_waits_for_a_frame_slower_to_compose_than_to_show() {
+        // In beats: each frame is shown for two and takes five to compose.
+        let (delay, compose) = (2, 5);
+        let mut asks = Asks::default();
+        let mut playhead = 0;
+        let mut due = Some(delay);
+        let mut composing: Option<(Ask, u32)> = None;
+        let mut seen = Vec::new();
+        for now in 1..=100 {
+            if let Some((ask, done)) = composing
+                && done == now
+            {
+                composing = None;
+                if asks.answer(ask.index, ask.number) {
+                    seen.push(ask.index);
+                }
+                if asks.resume() {
+                    due = Some(now + delay);
+                }
+            }
+            if due == Some(now) {
+                due = asks.tick().then(|| {
+                    playhead += 1;
+                    asks.ask(playhead);
+                    now + delay
+                });
+            }
+            if composing.is_none() {
+                composing = asks.take().map(|ask| (ask, now + compose));
+            }
+        }
+        assert!(seen.len() >= 10, "it goes on: {seen:?}");
+        assert_eq!(seen, (1..=seen.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn held_playback_goes_on_once_and_not_after_it_was_stopped() {
+        let mut asks = Asks::default();
+        let slow = asks.ask(1);
+        assert!(!asks.tick(), "its picture is still to come");
+        assert!(!asks.resume());
+        assert!(asks.answer(slow.index, slow.number));
+        assert!(asks.resume());
+        assert!(!asks.resume(), "once");
+        assert!(asks.tick(), "and the next tick goes on");
+
+        let next = asks.ask(2);
+        assert!(!asks.tick());
+        asks.release();
+        assert!(asks.answer(next.index, next.number));
+        assert!(!asks.resume(), "paused meanwhile");
+    }
+
     #[test]
     fn a_trim_lands_beside_the_original_and_never_on_an_earlier_trim() {
         let dir = std::env::temp_dir().join(format!("octosnap-gif-editor-{}", std::process::id()));
@@ -1747,6 +2284,46 @@ mod tests {
         assert_eq!(scaled(801, 451, 33), (264, 149));
         // Never zero, whatever the percentage and however small the GIF.
         assert_eq!(scaled(2, 1, 10), (1, 1));
+    }
+
+    /// A GIF's frames are composed from the first, so what is composed is kept; a reel's are
+    /// each a file of their own, so one that cannot be kept whole has little kept.
+    #[test]
+    fn a_reel_is_cached_whole_when_it_fits_and_a_little_when_it_does_not() {
+        let hd = 1280 * 800 * 4;
+        assert_eq!(cache_bytes(hd, 16, true), CACHE_BYTES, "a second of it");
+        // Three seconds at 15 fps is 176 MiB: cached whole, its loop decodes nothing.
+        assert_eq!(cache_bytes(hd, 45, true), CACHE_BYTES, "three seconds of it");
+        assert_eq!(cache_bytes(hd, 49, true), CACHE_BYTES, "the last that fits");
+        assert_eq!(cache_bytes(hd, 50, true), REEL_RECENT_BYTES, "the first that does not");
+        assert_eq!(cache_bytes(hd, 150, true), REEL_RECENT_BYTES, "ten seconds of it");
+        assert_eq!(cache_bytes(hd, 150, false), CACHE_BYTES);
+        assert_eq!(cache_bytes(320 * 200 * 4, 150, true), CACHE_BYTES, "small frames");
+        assert!(REEL_RECENT_BYTES / hd >= 8, "enough to step back over");
+    }
+
+    /// A pass whose thumbnails another has taken over ends at the next frame.
+    #[test]
+    fn a_superseded_filmstrip_pass_stops() {
+        // Three frames of one black pixel.
+        let frame: &[u8] = &[
+            0x21, 0xf9, 4, 0, 10, 0, 0, 0, // a tenth of a second
+            0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, // one pixel
+            2, 2, 0x44, 0x01, 0, // its index, compressed
+        ];
+        let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff".to_vec();
+        for _ in 0..3 {
+            gif.extend_from_slice(frame);
+        }
+        gif.push(0x3b);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("three.gif");
+        std::fs::write(&path, gif).unwrap();
+
+        assert_eq!(thumbnails(&path, 3, 3, 1, 1, &|| false).len(), 3);
+        let asked = Cell::new(0);
+        let after_one = || asked.replace(asked.get() + 1) >= 1;
+        assert_eq!(thumbnails(&path, 3, 3, 1, 1, &after_one).len(), 1);
     }
 
     #[test]

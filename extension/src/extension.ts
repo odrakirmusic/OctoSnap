@@ -15,6 +15,7 @@ import { type RecordOptions, runRecording } from './record.js';
 import { type ScrollCaptureOptions, runScrollingCapture } from './scroll.js';
 import { RecordingCoordinator } from './recording.js';
 import { Settings } from './settings.js';
+import { letGo } from './settingsObjects.js';
 import { EXTENSION_VERSION } from './protocol.js';
 import { error, forgetLog, info, setVerbose } from './log.js';
 import { activeCountdown } from './overlay/countdown.js';
@@ -22,6 +23,7 @@ import { closeOverlays } from './overlay/engine.js';
 import { closeWindowPickers } from './overlay/window.js';
 import { forgetRedrawWaits } from './later.js';
 import { forgetIcons } from './icons.js';
+import { allowNotices, forgetNotices } from './notice.js';
 import { Crew } from './pets/crew.js';
 import { PetPacks } from './pets/packs.js';
 import { forgetPetEvents, tellPets } from './pets/events.js';
@@ -36,9 +38,6 @@ import { forgetPetEvents, tellPets } from './pets/events.js';
  * decision, from `area-shortcuts-respect-actions` (`spec/08` §6). The extension only says
  * which one was pressed.
  */
-/** How long the pets wait for the pet packs' first reading before coming out without them. */
-const PACKS_WAIT_MS = 2000;
-
 const SHORTCUTS: readonly {
     key: string;
     mode: CaptureModeName;
@@ -111,8 +110,6 @@ export default class OctoSnapExtension extends Extension {
     #crew: Crew | null = null;
     /** `spec/14` §14's pet packs, read before the pets come out (D196). */
     #packs: PetPacks | null = null;
-    /** The wait for the packs' first reading, before the pets come out anyway. */
-    #packsWait = 0;
     /** One overlay at a time: the gate `ShellService` asks too (`gate.ts`). */
     #gate = new OverlayGate();
     /** `changed::debug-log` on the settings, which `disable` disconnects. */
@@ -143,6 +140,7 @@ export default class OctoSnapExtension extends Extension {
         this.#settings = settings;
         // First of all, so that enable's own lines follow it too.
         setVerbose(settings.debugLog);
+        allowNotices();
         this.#debugLogChanged = settings.raw.connect('changed::debug-log', () => setVerbose(settings.debugLog));
 
         // First, because the service, the captures and the recorder all reach for it;
@@ -172,10 +170,11 @@ export default class OctoSnapExtension extends Extension {
         const recording = new RecordingCoordinator({ settings, desktopIcons, panel: indicator });
         this.#recording = recording;
 
-        // The pet packs, first read now, so the pets of packs come out with the rest
-        // rather than as Omni first (`spec/14` §14).
+        // The pet packs (`spec/14` §14): watched from now, and read when the pets or Settings
+        // first want them.
         const packs = new PetPacks();
         this.#packs = packs;
+        packs.start();
 
         // A gate of this enabling's own: a capture still finishing from the last one gives
         // back the gate it took, not this one.
@@ -224,29 +223,14 @@ export default class OctoSnapExtension extends Extension {
             activate: (action, parameter) => activateApp(action, parameter),
             pins: () => this.#service?.pinWindows() ?? [],
             scrolling: () => this.#service?.scrolling ?? 'none',
+            packsRead: () => packs.whenRead(),
         });
         this.#crew = crew;
-        // Out once the packs are read, or after two seconds without them: a folder that
-        // will not answer must not keep the five in.
-        const start = () => {
-            if (this.#packsWait !== 0) GLib.source_remove(this.#packsWait);
-            this.#packsWait = 0;
-            stopWaiting();
-            if (this.#crew !== crew) return;
-            try {
-                crew.enable();
-            } catch (e) {
-                error('the pets could not start', e);
-            }
-        };
-        const stopWaiting = packs.onChange(start);
-        this.#packsWait = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PACKS_WAIT_MS, () => {
-            this.#packsWait = 0;
-            info('the pet packs took too long: the pets come out without them for now');
-            start();
-            return GLib.SOURCE_REMOVE;
-        });
-        packs.start();
+        try {
+            crew.enable();
+        } catch (e) {
+            error('the pets could not start', e);
+        }
 
         info(`enabled, version ${EXTENSION_VERSION}`);
     }
@@ -255,16 +239,15 @@ export default class OctoSnapExtension extends Extension {
         // A capture still on screen goes first, as Esc would take it but without the fade:
         // its grab, its actors and a countdown's timer (D135). Its flow hears a cancel and
         // unwinds after this returns, into objects that are already gone, which a cancel
-        // does not touch. One that had hidden its chrome to read the screen is dropped
-        // instead: the extension turning off is no moment to read it (`later.ts`).
+        // does not touch. One already confirmed, and waiting to read the live screen, is
+        // dropped instead: the extension turning off is no moment to read it (`later.ts`).
+        // One cut from a frozen screen has its pixels from before, and goes on to its file.
         closeOverlays();
         closeWindowPickers();
         activeCountdown()?.destroy();
-        forgetRedrawWaits();
+        const dropped = forgetRedrawWaits();
 
         // First of the rest: the pets hold a grab while one is dragged, and a menu's modal.
-        if (this.#packsWait !== 0) GLib.source_remove(this.#packsWait);
-        this.#packsWait = 0;
         this.#crew?.destroy();
         this.#crew = null;
         forgetPetEvents();
@@ -294,10 +277,18 @@ export default class OctoSnapExtension extends Extension {
         // Dropped last: the service, the indicator and the recorder all hold a reference.
         if (this.#debugLogChanged !== 0) this.#settings?.raw.disconnect(this.#debugLogChanged);
         this.#debugLogChanged = 0;
+        // Once nothing has the gate: a capture that goes on to its file still reads them, and so
+        // can an overlay's as it hears the cancel. One dropped above reads nothing any more.
+        const own = this.#settings?.raw;
+        if (own !== undefined) {
+            if (dropped) letGo(own);
+            else this.#gate.whenFree(() => letGo(own));
+        }
         this.#settings = null;
 
         info('disabled');
         // Nothing of the extension's stays in module scope once it is off (D135).
+        forgetNotices();
         forgetIcons();
         forgetLog();
     }

@@ -33,16 +33,26 @@ pub fn terms_of(words: &[String]) -> Vec<String> {
 /// title. No terms match nothing: a blank query is not a search.
 #[must_use]
 pub fn matches(terms: &[String], entry: &Entry, text: &str) -> bool {
+    matches_lowered(terms, entry, &text.to_lowercase())
+}
+
+/// [`matches`] for a text already lower-cased by [`str::to_lowercase`], as the terms are.
+/// A search is made again at each letter typed, and lower-casing every capture's text each
+/// time was 9 to 10 ms of the main loop over a thousand captures of 3 kB, more on a busy
+/// machine, so the history keeps the texts it searches that way (D216).
+#[must_use]
+pub fn matches_lowered(terms: &[String], entry: &Entry, text: &str) -> bool {
     if terms.is_empty() {
         return false;
     }
     let fields = [
-        text.to_lowercase(),
         entry.source.app_name.to_lowercase(),
         entry.source.app_id.to_lowercase(),
         entry.source.title.to_lowercase(),
     ];
-    terms.iter().all(|term| fields.iter().any(|field| field.contains(term.as_str())))
+    terms.iter().all(|term| {
+        text.contains(term.as_str()) || fields.iter().any(|field| field.contains(term.as_str()))
+    })
 }
 
 /// The line of `text` where a term is first found, for a result's description: at most

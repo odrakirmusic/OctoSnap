@@ -18,8 +18,9 @@ workspace = true
 [dependencies]
 adw = { version = "0.9", package = "libadwaita", features = ["v1_9"] }
 # `ANN-33`'s SVG and PDF export (D184): the cairo GTK already links, with the two surfaces
-# it is built with turned on. No crate the lockfile did not already have.
-cairo-rs = { version = "0.22.9", features = ["svg", "pdf"] }
+# it is built with turned on, and its PNG writer, which encodes an SVG's picture on a worker
+# (D214). No crate the lockfile did not already have.
+cairo-rs = { version = "0.22.9", features = ["svg", "pdf", "png"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 # The after-capture plan's copy runs beside its save and card rather than before them
 # (D200): `future::join`. The media crate and the CLI already take it, so nothing new.
@@ -49,11 +50,12 @@ octosnap-shell = { version = "0.1.0", path = "../shell" }
 octosnap-stitch = { version = "0.1.0", path = "../stitch" }
 octosnap-media = { version = "0.1.0", path = "../media" }
 octosnap-ocr = { version = "0.1.0", path = "../ocr" }
+octosnap-sys = { version = "0.1.0", path = "../sys" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 thiserror = "2.0.20"
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = "0.3.23"
 # `spec/10` §10: "the only network calls are user-configured providers and OCR pack
 # downloads". This is the second of those, and it is a blocking client on purpose --
 # the download runs on `gio::spawn_blocking` beside the models it is fetching for. Not

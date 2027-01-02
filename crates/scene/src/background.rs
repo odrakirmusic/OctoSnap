@@ -1489,7 +1489,11 @@ mod tests {
         let mut scene = Scene::new(crate::scene::Base::new("base.png", 400.0, 300.0, 1.0));
         let mut commands = vec![Command::CanvasChange { before: scene.canvas, after: canvas }];
         commands.extend(crate::crop::fill(&scene, canvas, Some(GREY), 0));
-        let geometry = Geometry::Image { bounds: pasted, file: "assets/pasted.png".into() };
+        let geometry = Geometry::Image {
+            bounds: pasted,
+            file: "assets/pasted.png".into(),
+            orientation: Default::default(),
+        };
         commands.push(Command::Add(Object::new(1, 0, Style::default(), geometry)));
         assert!(crate::History::new().apply(&mut scene, Command::Batch(commands)));
         scene

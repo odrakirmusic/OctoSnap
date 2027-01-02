@@ -74,6 +74,8 @@ pub fn run(app: &adw::Application) {
         let _ = watched.api_enabled();
     }
 
+    crate::monitor::follow(&connection);
+
     let bridge = GnomeExtensionBridge::from_connection(connection.clone());
     let app = app.clone();
 
@@ -157,6 +159,7 @@ fn settle_again(app: &adw::Application, connection: &gio::DBusConnection) {
 async fn report_monitors(bridge: &GnomeExtensionBridge) {
     match bridge.monitors().await {
         Ok(monitors) => {
+            crate::monitor::keep(&monitors);
             info!(count = monitors.len(), "monitors reported by the extension");
             for m in &monitors {
                 let (pw, ph) = m.geometry.to_physical(m.scale);

@@ -30,7 +30,7 @@ use octosnap_core::selection::clamp_to_monitor;
 use octosnap_core::{CaptureMode, CaptureResult, Rect, ScrollDirection, SourceWindow};
 use octosnap_media::gif::StreamSource;
 use octosnap_media::live::Live;
-use octosnap_shell::{Placement, ShellBridge};
+use octosnap_shell::{BridgeError, Placement, ShellBridge};
 use octosnap_stitch::{Direction, End, Frame, Limits, Next, Stitcher};
 use tracing::{debug, info, warn};
 
@@ -53,11 +53,10 @@ const WATCH_POLL: Duration = Duration::from_millis(120);
 
 /// How often the preview strip is redrawn, at most.
 ///
-/// [P]. Composing it means copying the whole canvas -- 12 ms at 1920x4800 and growing --
-/// so redrawing it for every frame would spend more on showing the capture than on making
-/// it, and a live view stitches up to [`LIVE_RATE`] frames a second. Four redraws a second
-/// reads as continuous. It was "every third accepted frame", which was the same thing at
-/// the pace grabs came in.
+/// [P]. Cutting and shrinking it is 15 to 24 ms for a capture 1920 wide, however long
+/// (D215), on the worker the next frame is waiting for, and a live view stitches up to
+/// [`LIVE_RATE`] frames a second. Four redraws a second reads as continuous. It was "every
+/// third accepted frame", which was the same thing at the pace grabs came in.
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The most frames a second a live view is asked for (D106).
@@ -266,6 +265,7 @@ async fn run_with<B: ShellBridge, S: Stream>(
             handle: &handle,
             taken: Cell::new(0),
             touched: Cell::new(Instant::now()),
+            older: Cell::new(false),
         },
         None => Source::Grabs { bridge, handle: &handle },
     };
@@ -289,6 +289,9 @@ enum Source<'a, B, S> {
         taken: Cell<u64>,
         /// When the scroll session was last shown a sign of life.
         touched: Cell<Instant>,
+        /// Set once the extension says it has no `TouchScrollAssist`: it is from before
+        /// that call, and only a grab keeps its session alive.
+        older: Cell<bool>,
     },
 }
 
@@ -344,10 +347,10 @@ impl<B: ShellBridge, S: Stream> Source<'_, B, S> {
                 }
                 Ok(Some(frame))
             }
-            Self::Live { stream, bridge, handle, taken, touched } => {
+            Self::Live { stream, bridge, handle, taken, touched, older } => {
                 if touched.get().elapsed() >= KEEPALIVE {
                     touched.set(Instant::now());
-                    keep_alive(*bridge, handle).await;
+                    keep_alive(*bridge, handle, older).await;
                 }
                 let deadline = Instant::now() + WATCH_POLL;
                 while stream.serial() == taken.get() {
@@ -366,8 +369,22 @@ impl<B: ShellBridge, S: Stream> Source<'_, B, S> {
     }
 }
 
-/// A grab thrown away, as the scroll session's sign of life (see [`KEEPALIVE`]).
-async fn keep_alive<B: ShellBridge>(bridge: &B, handle: &str) {
+/// The scroll session's sign of life (see [`KEEPALIVE`]): a call that says only that.
+///
+/// An extension from before it answers that it has no such method, which `older` remembers
+/// for the rest of the capture, and is sent a grab thrown away instead: a repaint, a
+/// readback and a PNG of the selection, while the user is scrolling.
+async fn keep_alive<B: ShellBridge>(bridge: &B, handle: &str, older: &Cell<bool>) {
+    if !older.get() {
+        match bridge.touch_scroll_assist(handle).await {
+            Ok(()) => return,
+            Err(BridgeError::Unsupported { .. }) => older.set(true),
+            Err(e) => {
+                debug!("the scroll session's keep-alive was refused: {e}");
+                return;
+            }
+        }
+    }
     match bridge.grab_frame(handle).await {
         Ok(path) => {
             if let Err(e) = std::fs::remove_file(&path) {
@@ -399,8 +416,7 @@ async fn drive<B: ShellBridge, S: Stream>(
     let scale = scale_of(&first, rect, options.direction);
     let hint = ((f64::from(step) * scale).round() as u32).max(1);
     debug!(scale, hint, width = first.width(), height = first.height(), "the first frame");
-    let mut settled = first.clone();
-    let (next_stitcher, _, preview) =
+    let (next_stitcher, _, mut settled, preview) =
         push(stitcher, first, hint, true).await.map_err(|(_, message)| message)?;
     stitcher = next_stitcher;
     progress(report(&stitcher), preview);
@@ -436,7 +452,6 @@ async fn drive<B: ShellBridge, S: Stream>(
                 break;
             }
         };
-        settled = frame.clone();
         keep(kept.as_deref(), offered + 1, &frame).await;
         let wanted = shown.elapsed() >= PREVIEW_INTERVAL;
         // Nothing here knows how far the page went, and the step is a poor guess: a user
@@ -448,18 +463,20 @@ async fn drive<B: ShellBridge, S: Stream>(
         // of the step let an hour grid's false one through and clipped the search below
         // the answer (D94, found again by its test).
         let expected = if stitcher.growth() > 0 { stitcher.growth() } else { hint };
-        let (next_stitcher, next, preview) = match push(stitcher, frame, expected, wanted).await {
-            Ok(pushed) => pushed,
-            Err((Some(kept), message)) => {
-                warn!("the capture was cut short; keeping what was stitched: {message}");
-                stitcher = *kept;
-                cut = Some(message);
-                break;
-            }
-            // The worker died with the stitcher in it: there is nothing left to keep.
-            Err((None, message)) => return Err(message),
-        };
+        let (next_stitcher, next, seen, preview) =
+            match push(stitcher, frame, expected, wanted).await {
+                Ok(pushed) => pushed,
+                Err((Some(kept), message)) => {
+                    warn!("the capture was cut short; keeping what was stitched: {message}");
+                    stitcher = *kept;
+                    cut = Some(message);
+                    break;
+                }
+                // The worker died with the stitcher in it: there is nothing left to keep.
+                Err((None, message)) => return Err(message),
+            };
         stitcher = next_stitcher;
+        settled = seen;
         offered += 1;
         if preview.is_some() {
             shown = Instant::now();
@@ -525,9 +542,9 @@ async fn drive<B: ShellBridge, S: Stream>(
             "not one frame of this capture could be placed"
         );
     }
-    // Off the main loop: composing copies the whole canvas and turns it the user's way up,
-    // which on a capture near the size limit is hundreds of megabytes and seconds of a
-    // frozen app with the pill already gone.
+    // Off the main loop: finishing turns the whole canvas the user's way up, which on a
+    // capture near the size limit is hundreds of megabytes and, turned on its side, seconds
+    // of a frozen app with the pill already gone.
     let frame = gio::spawn_blocking(move || stitcher.finish())
         .await
         .map_err(|_| "the stitcher did not come back".to_owned())?
@@ -628,28 +645,31 @@ async fn keep(dir: Option<&Path>, index: u32, frame: &Frame) {
 /// A push that fails hands the stitcher back with the error, so the caller can keep what
 /// it holds: `Stitcher::push` refuses a frame of the wrong size before it changes
 /// anything. Only a worker that died has no stitcher to give back.
+///
+/// A push that goes through hands back a copy of the frame too, which the loop holds to
+/// tell the next one from. Made here because copying it took 1.7 to 4.5 ms of the main
+/// loop for every frame scrolled (D215).
 async fn push(
     mut stitcher: Stitcher,
     frame: Frame,
     hint: u32,
     preview: bool,
-) -> Result<(Stitcher, Next, Option<Frame>), (Option<Box<Stitcher>>, String)> {
+) -> Result<(Stitcher, Next, Frame, Option<Frame>), (Option<Box<Stitcher>>, String)> {
     let joined = gio::spawn_blocking(move || {
+        let seen = frame.clone();
         let next = stitcher.push(frame, hint);
         // Composed here too, on the same trip: the canvas is already warm in this
-        // thread's cache and the main loop never sees either copy. The end shown is the
-        // end that grew, which a capture driven by hand can turn round (D112).
-        let thumb = preview
-            .then(|| stitcher.composed())
-            .flatten()
-            .map(|canvas| canvas.strip(PREVIEW_BOX.0, PREVIEW_BOX.1, stitcher.growing()));
-        (stitcher, next, thumb)
+        // thread's cache and the main loop never sees it. Only the rows the strip shows
+        // are gathered, at the end that grew, which a capture driven by hand can turn
+        // round (D112).
+        let thumb = preview.then(|| stitcher.preview(PREVIEW_BOX.0, PREVIEW_BOX.1)).flatten();
+        (stitcher, next, seen, thumb)
     })
     .await
     .map_err(|_| (None, "the stitcher did not come back".to_owned()))?;
-    let (stitcher, next, thumb) = joined;
+    let (stitcher, next, seen, thumb) = joined;
     match next {
-        Ok(next) => Ok((stitcher, next, thumb)),
+        Ok(next) => Ok((stitcher, next, seen, thumb)),
         Err(e) => Err((Some(Box::new(stitcher)), e.to_string())),
     }
 }
@@ -865,6 +885,7 @@ impl Scroller {
         // and every later capture refused.
         self.starting.set(true);
         let starting = crate::recording::Raised(&self.starting);
+        crate::update::something_begins();
         let display = self.display_for(request.rect).await;
         let (pill, in_shot) = self.build_pill(request).await;
         drop(starting);
@@ -966,6 +987,9 @@ impl Scroller {
         let bridge = self.flow.bridge().clone();
         let app = self.app.clone();
         glib::spawn_future_local(async move {
+            // The pill goes before this is over: its Cancel leaves the stream to stop, and
+            // its Done a capture to file.
+            let _busy = crate::busy::begin();
             let shown = Rc::downgrade(&pill);
             let report = move |progress: Progress, preview: Option<Frame>| {
                 // A pill in the shot is in every frame, and one that redraws itself is a
@@ -1173,7 +1197,7 @@ impl Scroller {
         let mut settle_inside = inside_only(&candidates, size);
         while let Some(&(x, y)) = candidates.get(next) {
             next += 1;
-            let placement = Placement::At { x, y };
+            let placement = Placement::At { x, y, size: None };
             let landed = match bridge.place_window(path, "scroller", &placement, 0).await {
                 Ok(landed) => landed,
                 Err(e) => {
@@ -1883,6 +1907,41 @@ mod tests {
         let path = dir.path().join("shot.png");
         write_whole(&typed(40, 30, 0), &path).expect("written");
         assert!(path.exists());
+    }
+
+    #[test]
+    fn a_keep_alive_grabs_nothing() {
+        let bridge = NullBridge::default();
+        let older = Cell::new(false);
+        run_on(async {
+            keep_alive(&bridge, "h", &older).await;
+            keep_alive(&bridge, "h", &older).await;
+        });
+        assert_eq!(bridge.scroll_touches(), ["h", "h"]);
+        assert_eq!(bridge.scroll_grabs(), 0, "not one frame was grabbed");
+        assert!(!older.get());
+    }
+
+    /// An app newer than the extension the session loaded at login, which is how every
+    /// update is until the next logout (D161).
+    #[test]
+    fn an_extension_without_the_keep_alive_is_sent_a_grab_and_not_asked_again() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let frame = ruled(dir.path(), "k.png", 0, 26);
+        let bridge =
+            NullBridge::default().with_scroll_frames(vec![frame.clone()]).without_scroll_touch();
+        let older = Cell::new(false);
+        run_on(async {
+            keep_alive(&bridge, "h", &older).await;
+            keep_alive(&bridge, "h", &older).await;
+        });
+        assert_eq!(bridge.scroll_touches(), ["h"], "asked once");
+        assert_eq!(bridge.scroll_grabs(), 2, "the first one is kept alive too");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("the temp dir")
+            .map(|entry| entry.expect("an entry").path())
+            .collect();
+        assert_eq!(left, [frame], "the grabbed frames are thrown away");
     }
 
     #[test]

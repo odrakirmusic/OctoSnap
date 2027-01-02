@@ -30,4 +30,17 @@ describe('OverlayGate', () => {
         second?.();
         expect(gate.held).toBe(false);
     });
+
+    it('tells who waits for it, once, as it is given back', () => {
+        const gate = new OverlayGate();
+        const told: string[] = [];
+        gate.whenFree(() => told.push('at once'));
+        const release = gate.take();
+        gate.whenFree(() => told.push('as it is given back'));
+        expect(told).toEqual(['at once']);
+        release?.();
+        release?.();
+        gate.take()?.();
+        expect(told).toEqual(['at once', 'as it is given back']);
+    });
 });

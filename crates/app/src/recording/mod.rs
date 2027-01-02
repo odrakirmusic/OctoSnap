@@ -34,7 +34,7 @@ use tracing::{info, warn};
 use octosnap_core::capture::fresh_id;
 use octosnap_core::{CaptureMode, CaptureResult, Rect, SourceWindow};
 use octosnap_media::gif::{GifPlan, GifSettings, StreamSource};
-use octosnap_media::recorder::{Options, Recording, Targeting};
+use octosnap_media::recorder::{Options, RecordError, Recording, Targeting};
 use octosnap_shell::{Cue, Placement, RecordingState, ShellBridge};
 
 use crate::settings::Settings;
@@ -45,9 +45,6 @@ use controls::Pill;
 /// finaliser are woken. Half a second is smooth enough for a clock that shows seconds and
 /// far short of `spec/10` §6's UI budget.
 const TICK: Duration = Duration::from_millis(500);
-/// The gap the controls pill is asked to sit below the recorded rectangle. The extension
-/// clamps it into the work area (`spec/10` §3.1); this is only the request.
-const PILL_GAP: i32 = 8;
 /// How long an armed recording waits to be begun before it gives its session back.
 /// `rec-countdown` tops out at ten seconds; this is that with room for a slow arm.
 const ARMED_FOR: Duration = Duration::from_secs(20);
@@ -59,6 +56,10 @@ const ARMED_FOR: Duration = Duration::from_secs(20);
 /// fifty frames a second, one of them throwing every frame away for twenty seconds (D103).
 /// An arm takes about 300 ms warm; this is that with room for a cold one.
 const ARM_WAIT: Duration = Duration::from_secs(3);
+/// What is said of a recording whose stream ended without a Stop, and without a frame that
+/// could not be written, which has a reason of its own.
+const ENDED_ALONE: &str = "GNOME stopped recording the screen, as it does when the screen is \
+                           locked or a monitor is unplugged.";
 /// How often a waiting `start` looks again.
 const ARM_POLL: Duration = Duration::from_millis(10);
 
@@ -196,6 +197,11 @@ pub struct Recorder {
     /// recording to stop. The recording may already be keeping frames by then, so the
     /// Stop is kept for the moment it is.
     stop_pending: Cell<bool>,
+    /// The name of the recording under way, from its first frame until its card is up or
+    /// its frames are gone. The history's janitor leaves it alone for as long
+    /// ([`Self::under_way`]). Two when the next one starts while this one's card is on its
+    /// way.
+    writing: RefCell<Vec<PathBuf>>,
     ticker: RefCell<Option<glib::SourceId>>,
 }
 
@@ -237,6 +243,7 @@ impl Recorder {
             arming_now: Cell::new(0),
             starting: Cell::new(false),
             stop_pending: Cell::new(false),
+            writing: RefCell::new(Vec::new()),
             ticker: RefCell::new(None),
         })
     }
@@ -247,11 +254,28 @@ impl Recorder {
         self.active.borrow().is_some()
     }
 
+    /// The file the recording under way will be, for the history's janitor: its twin is
+    /// there from the start, and without this it would look like one a crash left behind.
+    #[must_use]
+    pub fn under_way(&self) -> Vec<PathBuf> {
+        self.writing.borrow().clone()
+    }
+
     /// True while a recording is being started and is not running yet. A Stop then is
     /// kept for when it is ([`Self::stop`]).
     #[must_use]
     pub fn is_starting(&self) -> bool {
         self.starting.get()
+    }
+
+    /// True from the countdown in front of a recording until its Stop: this process holds
+    /// the session it is made in.
+    #[must_use]
+    pub fn is_in_use(&self) -> bool {
+        self.is_recording()
+            || self.is_starting()
+            || self.arming_now.get() > 0
+            || self.armed.borrow().is_some()
     }
 
     /// Sets a recording up without starting it, for the extension to begin when its
@@ -271,6 +295,7 @@ impl Recorder {
         if self.is_recording() || self.armed.borrow().is_some() {
             return;
         }
+        crate::update::something_begins();
         let _under_way = Counted::new(&self.arming_now);
         let generation = self.arming.get();
         let at = Instant::now();
@@ -300,7 +325,7 @@ impl Recorder {
         // this one is a session held over a recording nobody asked for.
         if self.arming.get() != generation || self.is_recording() || self.armed.borrow().is_some() {
             info!("the arming was overtaken; giving the session back");
-            glib::spawn_future_local(async move { recording.trash().await });
+            discard(recording);
             return;
         }
         let run = self.arming.get() + 1;
@@ -348,8 +373,7 @@ impl Recorder {
         info!(why, "disarming the recording");
         // `trash` stops the session and aborts the encoder, which removes the spool file
         // it had opened: an arming that came to nothing leaves nothing behind.
-        let recording = armed.recording;
-        glib::spawn_future_local(async move { recording.trash().await });
+        discard(armed.recording);
     }
 
     /// Starts recording `request`: begins the armed recording if there is one for this
@@ -360,6 +384,7 @@ impl Recorder {
             warn!("a recording is already running; ignoring the request");
             return;
         }
+        crate::update::something_begins();
         let _starting = Raised(&self.starting);
         // A Stop kept by a start that then failed is not this start's.
         self.stop_pending.set(false);
@@ -449,6 +474,13 @@ impl Recorder {
         }
 
         let whole_monitor = plan.is_whole_monitor();
+        // Its twin now, without a length, and not only at Stop: should the app end before
+        // that, by a crash, a quit or a logout, the next start files what was recorded
+        // (D222). Frames nobody has described are removed after a day.
+        self.writing.borrow_mut().push(path.clone());
+        let display = source.connector.clone();
+        let begun = build_capture(path.clone(), None, request.rect, source.scale, display);
+        crate::import::write_twin(&begun);
         *self.active.borrow_mut() = Some(Active {
             recording,
             pill: None,
@@ -484,9 +516,9 @@ impl Recorder {
 
         // `spec/06` §3: the pill sits outside the area. A whole-monitor recording has no
         // outside, so its controls are the panel's alone (acceptance item 3) -- unless
-        // there is no panel and no shortcut to stop it either. Then the pill goes in the
-        // monitor's corner and into the recording, which is better than a recording
-        // nothing can stop.
+        // there is no panel and no shortcut to stop it either. Then the pill goes on another
+        // monitor, or in this one's corner and into the recording, which is better than a
+        // recording nothing can stop.
         //
         // Built *after* the recording is running, not before: it is a GTK window plus a
         // `PlaceWindow` round trip, about 120 ms cold, and none of it is the recording.
@@ -494,7 +526,7 @@ impl Recorder {
         // with the right time already on it.
         let stranded = whole_monitor && !stoppable_elsewhere();
         if stranded {
-            info!("no panel indicator and no stop shortcut: the pill goes in the recording");
+            info!("no panel indicator and no stop shortcut: a whole monitor gets the pill too");
         }
         if !whole_monitor || stranded {
             let recorder = Rc::clone(self);
@@ -574,6 +606,8 @@ impl Recorder {
     /// shows `Processing` until the flow has put up its card -- a moment, now that nothing
     /// is encoded at Stop (D113).
     async fn stop(self: &Rc<Self>) {
+        // From here the recording is in `active` no more, and it has no card yet.
+        let _busy = crate::busy::begin();
         self.stop_ticker();
         let Some(active) = self.active.borrow_mut().take() else {
             if self.starting.get() {
@@ -596,10 +630,14 @@ impl Recorder {
 
         let Active { recording, frame, display, scale, .. } = active;
         let gif = recording.path().with_extension("gif");
+        // Before the graph is drained, which ends the stream as well.
+        let ended_alone = recording.has_ended();
         let stopped = recording.stop().await;
         // `spec/09` §4: the stop sound once the stream has ended, so that it is in no
         // recording, and before the card, which is the answer to it.
         self.flow.cue(Cue::RecordStop).await;
+        let twin = gif.with_extension("json");
+        let written = gif.clone();
         match stopped {
             Ok(kept) => {
                 info!(
@@ -609,10 +647,14 @@ impl Recorder {
                     bytes = kept.bytes,
                     "recorded"
                 );
-                let capture = build_capture(gif, kept.duration, frame, scale, display);
+                let capture = build_capture(gif, Some(kept.duration), frame, scale, display);
                 // The recording's twin, so the spool entry is self-describing the way a
                 // screenshot's is (`spec/10` §8) even if the app dies before the card closes.
-                crate::import::write_twin(&capture);
+                if !crate::import::write_twin(&capture) {
+                    // The one from the start has no length, which would say that nobody
+                    // stopped this recording. The history writes its own where there is none.
+                    let _ = std::fs::remove_file(&twin);
+                }
                 let outcome = self.flow.handle(&capture).await;
                 // `ACT-05`: a plan with no card, or a card the stack refused, leaves
                 // nothing on screen to say where the recording went.
@@ -621,19 +663,52 @@ impl Recorder {
                     &outcome,
                     Settings::load().notifications_enabled(),
                 );
+                // The card has what there is, and nothing on it says that the rest is
+                // missing (D225).
+                let why = kept.cut_short.as_deref().or(ended_alone.then_some(ENDED_ALONE));
+                if let Some(why) = why {
+                    notify::tell(&self.app, "recording", "The recording was cut short", why, true);
+                }
             }
             Err(e) => {
                 warn!("the recording failed: {e}");
-                notify::tell(&self.app, "recording", "The recording failed", &e.to_string(), true);
+                let why = match &e {
+                    RecordError::Reel(reel) => reel.plainly(),
+                    other => other.to_string(),
+                };
+                notify::tell(&self.app, "recording", "The recording failed", &why, true);
+                // Where frames are left, the next sweep of the spool files them.
+                if !octosnap_media::reel::is_reel(&octosnap_media::reel::beside(&gif)) {
+                    let _ = std::fs::remove_file(twin);
+                }
             }
         }
+        self.writing.borrow_mut().retain(|path| *path != written);
         if let Err(e) = bridge.set_recording_state(RecordingState::Idle, 0).await {
             warn!("could not clear the recording state: {e}");
         }
     }
 
+    /// The app ends with a recording under way, by a Quit, a signal or the end of the
+    /// session: its frames are finished here. Dropped with the process they would be removed,
+    /// as those of a recording that nobody began are. The twin stays as it was written at the
+    /// start, without a length, and the next start files what it finds and says so (D222).
+    pub fn keep_at_the_end(&self) {
+        let Some(active) = self.active.borrow_mut().take() else { return };
+        match active.recording.keep() {
+            Ok(kept) => info!(
+                reel = %kept.dir.display(),
+                kept = kept.kept,
+                ms = ms(kept.duration),
+                "the app ends during a recording, which the next start files"
+            ),
+            Err(e) => warn!("the app ends during a recording, and nothing of it was kept: {e}"),
+        }
+    }
+
     /// `spec/06` §3 Trash: everything torn down, the file deleted, nothing filed.
     async fn trash(self: &Rc<Self>) {
+        let _busy = crate::busy::begin();
         self.stop_ticker();
         let Some(active) = self.active.borrow_mut().take() else {
             return;
@@ -649,7 +724,11 @@ impl Recorder {
             pill.close();
         }
         let Active { recording, .. } = active;
+        // The twin first: without it, whatever is left of the frames is nobody's recording.
+        let gif = recording.path().with_extension("gif");
+        let _ = std::fs::remove_file(gif.with_extension("json"));
         recording.trash().await;
+        self.writing.borrow_mut().retain(|path| *path != gif);
         info!("recording discarded");
     }
 
@@ -712,9 +791,9 @@ impl Recorder {
         })
     }
 
-    /// Builds the controls pill and asks the extension to place it just below the recorded
-    /// rectangle, outside it.
-    async fn build_pill(self: &Rc<Self>, rect: Rect, _source: &StreamSource) -> Rc<Pill> {
+    /// Builds the controls pill and asks the extension to place it beside the recorded
+    /// rectangle, outside it ([`controls::spot`]).
+    async fn build_pill(self: &Rc<Self>, rect: Rect, source: &StreamSource) -> Rc<Pill> {
         let stop = {
             let weak = Rc::downgrade(self);
             move || {
@@ -734,11 +813,15 @@ impl Recorder {
         let pill = Pill::new(&self.app, stop, trash);
 
         if let Some(path) = pill.object_path() {
+            let mut monitors = self.flow.bridge().monitors().await.unwrap_or_else(|e| {
+                warn!("could not read the monitors to place the controls pill: {e}");
+                Vec::new()
+            });
+            monitors.sort_by_key(|monitor| monitor.connector != source.connector);
+            let work_areas: Vec<Rect> = monitors.iter().map(|monitor| monitor.work_area).collect();
             pill.first_frame().await;
-            // Just below the area. For a whole monitor that is off the screen, and
-            // `PlaceWindow` keeps a window on it (`spec/10` §3.1), so the pill lands in the
-            // monitor's bottom-left corner.
-            let placement = Placement::At { x: rect.x, y: rect.y + rect.height + PILL_GAP };
+            let (x, y) = controls::spot(rect, pill.size(), &work_areas);
+            let placement = Placement::At { x, y, size: None };
             match self.flow.bridge().place_window(&path, "recorder", &placement, 0).await {
                 Ok(landed) => info!(?landed, "controls pill placed"),
                 Err(e) => warn!("could not place the controls pill: {e}"),
@@ -769,6 +852,15 @@ impl Drop for Recorder {
     }
 }
 
+/// Gives back the session of a recording that was armed and never begun. Its spool file goes
+/// with it.
+fn discard(recording: Recording) {
+    glib::spawn_future_local(async move {
+        let _busy = crate::busy::begin();
+        recording.trash().await;
+    });
+}
+
 /// Milliseconds of a duration as the wire's `u32`, saturating rather than wrapping on a
 /// recording longer than 49 days.
 fn ms(d: Duration) -> u32 {
@@ -785,12 +877,27 @@ fn contains_center(monitor: &Rect, selection: &Rect) -> bool {
         && cy < monitor.y + monitor.height
 }
 
-/// The recording as a capture: `Record` mode, the GIF's name, its length in the badge.
+/// Says that a recording the app did not live to stop is in the history after all. From the
+/// history's janitor, at the start that finds it (D222).
+pub(crate) fn tell_interrupted() {
+    if let Some(app) = gio::Application::default().and_downcast::<adw::Application>() {
+        notify::tell(
+            &app,
+            "recording",
+            "The recording was interrupted",
+            "What was recorded until then is in the history.",
+            true,
+        );
+    }
+}
+
+/// The recording as a capture: `Record` mode, the GIF's name, its length in the badge, which
+/// it has once it has stopped.
 /// Logical `rect` and `scale` are the selection's, so the history and a restore know what
 /// was recorded. The GIF itself is written from the reel beside it when it is needed.
 fn build_capture(
     path: PathBuf,
-    duration: Duration,
+    duration: Option<Duration>,
     rect: Rect,
     scale: f64,
     display: String,
@@ -812,7 +919,7 @@ fn build_capture(
         animation_ms: 0,
         requested_action: None,
         modifiers: 0,
-        duration_ms: Some(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+        duration_ms: duration.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
         external: false,
         linebreaks: None,
         project: None,

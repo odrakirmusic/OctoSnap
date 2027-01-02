@@ -21,6 +21,8 @@
  * animation needs today is where the *newest* card appears, and that is always slot 0.
  */
 
+import type { Rect } from '../place.js';
+
 /** `spec/04` §2: the longest side of a card, in logical pixels. */
 export const CARD_MAX = 207;
 
@@ -37,12 +39,7 @@ export const EDGE_MARGIN = 16;
 /** `spec/04` §2: distance between stacked cards. `M2` needs it; slot 0 does not. */
 export const CARD_GAP = 8;
 
-export interface Rect {
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-}
+export type { Rect };
 
 /**
  * The card every capture gets: one box, `CARD_MAX` x `CARD_SHORT`.

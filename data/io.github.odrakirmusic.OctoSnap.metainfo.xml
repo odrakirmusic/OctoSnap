@@ -114,6 +114,31 @@
   </categories>
 
   <releases>
+    <release version="0.1.19" date="2027-01-02">
+      <description>
+        <p>Faster, lighter, and much better at reading text.</p>
+        <ul>
+          <li>Text recognition no longer loses letters in long lines, lists, labels in boxes and lines selected tightly. Most captures are read in half the time, and it gives its memory back afterwards</li>
+          <li>Arabic, Persian and Urdu text is copied in the order it is read, Korean has a language pack of its own, and with several packs installed the right one is used</li>
+          <li>At 200 % on GNOME 46 to 49, with fractional scaling off, cards, pins, the toolbar and the frame of a recording have the right size and place</li>
+          <li>The first screenshot after a login is as quick as later ones, and a large area that you select in All-In-One and leave for a moment comes up at once</li>
+          <li>The editor opens sooner, moves what is selected smoothly, and stops for much less time when it copies, saves or pastes</li>
+          <li>Pictures can be dragged into the editor from Chrome, an inserted picture turns with the capture, and the arrow keys move what is selected</li>
+          <li>GIFs play more evenly and scrub back without a pause, and one that was just copied is saved at once</li>
+          <li>Edited captures and scrolling captures of text are files of about half the size</li>
+          <li>The download is half the size, and OctoSnap uses less memory while it waits</li>
+          <li>Updates after this one wait until hidden cards and pins are closed. This one still closes them</li>
+          <li>Quitting or logging out no longer loses what you drew in the editor and had not saved, or a recording that is running. The picture as you left it, or the recording, is in the history afterwards</li>
+          <li>A capture that could not be written says so, and the last capture can be saved, copied and annotated after its card is closed</li>
+          <li>A pin you have moved stays there when you zoom it, and one that was hidden comes back on a screen that is still there</li>
+          <li>Two captures taken quickly one after the other no longer leave their cards on top of each other</li>
+          <li>What is selected is no longer shown darker than it is. A selection stays on the screen, keeps its ratio and its size, and reaches the last pixel, and its handles move exactly as the pointer does</li>
+          <li>The controls of a recording no longer end up in the recording, or off the screen, where there is room beside it</li>
+          <li>A selection or a countdown that is open when a screen is plugged in or unplugged closes, where it could capture the wrong place</li>
+          <li>A rare crash in the editor is fixed, and a press where a hidden pet stood reaches the window below</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.18" date="2027-01-01" urgency="high">
       <description>
         <p>On GNOME 48 and 49, selecting an area could end your whole desktop session. Please update.</p>

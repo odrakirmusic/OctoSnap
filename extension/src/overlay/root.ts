@@ -18,6 +18,8 @@
 import Clutter from 'gi://Clutter';
 import St from 'gi://St';
 
+import { allMonitors } from '../capture.js';
+import { interfaceScale } from '../units.js';
 import type { Rect } from './selection.js';
 import { HANDLES, type Handle, dimPieces, handleCentre, intersect, toPhysical } from './selection.js';
 import { HANDLES_APPEAR, HANDLES_FROM_SCALE, easing } from './motion.js';
@@ -30,10 +32,16 @@ const DIM_COLOR = 'rgba(0,0,0,0.35)';
 /** `spec/03` §4: 8x8 px handles, white fill with a 1 px dark border. */
 const HANDLE_SIZE = 8;
 
-/** `spec/03` §4: 1 px white line with a dark outer outline for light backgrounds. */
+/**
+ * `spec/03` §4: 1 px white line with a dark outer outline for light backgrounds.
+ *
+ * An `outline`, which is drawn outside the box and nowhere else. As a `box-shadow` with no
+ * blur, which is how a browser draws such a ring, it lay under the whole box, and what was
+ * selected looked a quarter darker than what came out (D227).
+ */
 const FRAME_STYLE =
     'border: 1px solid rgba(255,255,255,0.95); ' +
-    'box-shadow: 0 0 0 1px rgba(0,0,0,0.25);';
+    'outline: 1px solid rgba(0,0,0,0.25);';
 
 const HANDLE_STYLE =
     'background-color: #ffffff; ' +
@@ -51,7 +59,7 @@ export type Accent = 'default' | 'record';
 /** `spec/09`'s destructive/record red, the same #e01b24 the pill and panel dot use. */
 const FRAME_STYLE_RECORD =
     'border: 2px solid rgba(224,27,36,0.95); ' +
-    'box-shadow: 0 0 0 1px rgba(0,0,0,0.35);';
+    'outline: 1px solid rgba(0,0,0,0.35);';
 
 const HANDLE_STYLE_RECORD =
     'background-color: #e01b24; ' +
@@ -106,7 +114,14 @@ export interface MonitorGeometry {
     y: number;
     width: number;
     height: number;
+    /** As `MonitorInfo` has them. */
     scale: number;
+    unit: number;
+}
+
+/** Every monitor as a root wants it. */
+export function monitorGeometries(): MonitorGeometry[] {
+    return allMonitors().map(({ index, rect, scale, unit }) => ({ index, ...rect, scale, unit }));
 }
 
 export class OverlayRoot {
@@ -127,6 +142,9 @@ export class OverlayRoot {
     #backdrop: St.Widget | null = null;
     #label: St.Label;
     #hint: St.Label;
+
+    /** What a length set here is multiplied by, to keep up with the styles (D226). */
+    readonly #interface = interfaceScale();
 
     constructor(monitor: MonitorGeometry, accent: Accent = 'default') {
         this.monitor = monitor;
@@ -157,8 +175,8 @@ export class OverlayRoot {
         for (const handle of HANDLES) {
             const actor = new St.Widget({
                 style: handleStyle,
-                width: HANDLE_SIZE,
-                height: HANDLE_SIZE,
+                width: HANDLE_SIZE * this.#interface,
+                height: HANDLE_SIZE * this.#interface,
                 visible: false,
                 reactive: true,
             });
@@ -253,8 +271,8 @@ export class OverlayRoot {
             }
             const [cx, cy] = handleCentre(rect, handle);
             actor.set_position(
-                cx - m.x - Math.trunc(HANDLE_SIZE / 2),
-                cy - m.y - Math.trunc(HANDLE_SIZE / 2),
+                cx - m.x - Math.trunc((HANDLE_SIZE * this.#interface) / 2),
+                cy - m.y - Math.trunc((HANDLE_SIZE * this.#interface) / 2),
             );
             actor.visible = true;
             if (appearing) popIn(actor);
@@ -290,10 +308,10 @@ export class OverlayRoot {
         const [, labelWidth] = this.#label.get_preferred_width(-1);
         const [, labelHeight] = this.#label.get_preferred_height(-1);
 
-        let labelY = bottom + LABEL_GAP;
-        if (labelY + labelHeight > this.monitor.height)
-            labelY = top - labelHeight - LABEL_GAP;
-        if (labelY < 0) labelY = top + LABEL_GAP;
+        const gap = LABEL_GAP * this.#interface;
+        let labelY = bottom + gap;
+        if (labelY + labelHeight > this.monitor.height) labelY = top - labelHeight - gap;
+        if (labelY < 0) labelY = top + gap;
 
         const labelX = Math.min(
             Math.max(left, 0),
@@ -314,7 +332,7 @@ export class OverlayRoot {
         const [, h] = this.#hint.get_preferred_height(-1);
         this.#hint.set_position(
             Math.trunc((this.monitor.width - w) / 2),
-            this.monitor.height - h - 48,
+            this.monitor.height - h - 48 * this.#interface,
         );
     }
 

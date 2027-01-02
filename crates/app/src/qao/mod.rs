@@ -11,7 +11,7 @@
 //! touch GTK and D-Bus, and it is deliberately thin enough to read as plumbing.
 
 mod card;
-mod style;
+pub mod style;
 
 pub(crate) use card::shortcut_rows;
 
@@ -33,6 +33,7 @@ use tracing::{debug, info, warn};
 
 pub use card::{CardConfig, CardHost, CloseReason};
 
+use crate::editor::pending::deliver;
 use crate::flow::CaptureFlow;
 use crate::notify;
 
@@ -115,6 +116,11 @@ impl Drop for Choosing {
 struct Held {
     document: Box<crate::editor::actions::Document>,
     origin: Origin,
+}
+
+/// Whether the capture at `path` is already in `spec/04` §3's undo window.
+fn doomed(pending: &PendingTrash<Doomed>, path: &Path) -> bool {
+    pending.iter().any(|doomed| doomed.capture.path == path)
 }
 
 /// Where an editor's capture came from, which decides where it goes back to (D108).
@@ -263,6 +269,15 @@ impl<B: ShellBridge + 'static> Qao<B> {
         *self.history.borrow_mut() = Some(history);
     }
 
+    /// Whether there is a card, on the screen or hidden, or a delete that can still be
+    /// undone: what goes with this process. A card can carry a document an editor left on it
+    /// (D108), and what a recording's plan does once it closes (D113); a delete cut short is
+    /// not carried out.
+    #[must_use]
+    pub fn holds_anything(&self) -> bool {
+        !self.entries.borrow().is_empty() || !self.pending_trash.borrow().is_empty()
+    }
+
     /// Every capture file a card on screen still needs, for the history janitor: a spool
     /// file a window holds must not be swept out from under it. A card carrying a
     /// document needs the capture the document is drawn on as well as its own picture.
@@ -358,7 +373,8 @@ impl<B: ShellBridge + 'static> Qao<B> {
         let choosing = self.card(id).map(|card| Choosing::hold(&card));
         let (qao, app) = (self.weak(), self.app.clone());
         glib::spawn_future_local(async move {
-            let _held = (saving, choosing);
+            // The chooser can outlast the card, which another action may close under it.
+            let _held = (saving, choosing, crate::busy::begin());
             let dialog = gtk::FileDialog::builder()
                 .title(save_title(&capture))
                 .initial_name(flow.suggested_name(&capture))
@@ -494,7 +510,7 @@ impl<B: ShellBridge + 'static> Qao<B> {
         let mut shortest: Option<i32> = None;
         for index in 0..monitors.n_items() {
             if let Some(monitor) = monitors.item(index).and_downcast::<gdk::Monitor>() {
-                let height = monitor.geometry().height();
+                let height = crate::monitor::rect_of(&monitor).height;
                 shortest = Some(shortest.map_or(height, |s| s.min(height)));
             }
         }
@@ -508,6 +524,7 @@ impl<B: ShellBridge + 'static> Qao<B> {
             let Some(qao) = qao.upgrade() else { return };
             match qao.flow.bridge().monitors().await {
                 Ok(monitors) => {
+                    crate::monitor::keep(&monitors);
                     let follow = qao.config.borrow().follow_pointer;
                     if let Some(height) = octosnap_core::qao::stack_work_height(&monitors, follow) {
                         qao.work_height.set(Some(height));
@@ -789,7 +806,7 @@ impl<B: ShellBridge + 'static> Qao<B> {
                 }
                 let reel = octosnap_media::reel::beside(&capture.path);
                 if history.owns(&reel) {
-                    octosnap_media::reel::remove(&reel);
+                    crate::history::discard_reel(&reel, history.spool());
                 }
             }
         }
@@ -1042,6 +1059,8 @@ impl<B: ShellBridge + 'static> Qao<B> {
         let save_flow = Rc::clone(&self.flow);
         let as_path_flow = Rc::clone(&self.flow);
         let pin_app = app.clone();
+        let save_app = app.clone();
+        let as_path_app = app.clone();
         let pinner = self.pins.borrow().clone();
         let refresher = self.pins.borrow().clone();
         let asker = self.pins.borrow().clone();
@@ -1052,7 +1071,7 @@ impl<B: ShellBridge + 'static> Qao<B> {
             copy: Box::new(move |capture, done| {
                 let flow = Rc::clone(&copy_flow);
                 let app = app.clone();
-                glib::spawn_future_local(async move {
+                deliver(async move {
                     let outcome = match flow.copy(&capture).await {
                         Ok(()) => {
                             info!("copied an annotated image");
@@ -1069,7 +1088,8 @@ impl<B: ShellBridge + 'static> Qao<B> {
             }),
             save: Box::new(move |capture, done| {
                 let flow = Rc::clone(&save_flow);
-                glib::spawn_future_local(async move {
+                let app = save_app.clone();
+                deliver(async move {
                     let outcome = match flow.save_capture(&capture).await {
                         Ok(path) => {
                             info!(path = %path.display(), "saved an annotated image");
@@ -1077,6 +1097,7 @@ impl<B: ShellBridge + 'static> Qao<B> {
                         }
                         Err(e) => {
                             warn!("annotated save failed: {e}");
+                            notify::action_failed(&app, "Save", &e.to_string());
                             Err(e.to_string())
                         }
                     };
@@ -1099,7 +1120,8 @@ impl<B: ShellBridge + 'static> Qao<B> {
             }),
             save_as_path: Box::new(move |capture, path, done| {
                 let flow = Rc::clone(&as_path_flow);
-                glib::spawn_future_local(async move {
+                let app = as_path_app.clone();
+                deliver(async move {
                     let outcome = match flow.save_capture_as(&capture, &path).await {
                         Ok(path) => {
                             info!(path = %path.display(), "saved an annotated image as");
@@ -1107,6 +1129,7 @@ impl<B: ShellBridge + 'static> Qao<B> {
                         }
                         Err(e) => {
                             warn!("annotated save-as failed: {e}");
+                            notify::action_failed(&app, "Save as", &e.to_string());
                             Err(e.to_string())
                         }
                     };
@@ -1630,7 +1653,9 @@ impl<B: ShellBridge + 'static> CardHost for Qao<B> {
         };
         info!(?id, path = %path.display(), "previewing the card in the image viewer");
         let uri = gio::File::for_path(&path).uri();
-        if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
+        if let Err(e) =
+            gio::AppInfo::launch_default_for_uri(&uri, crate::programs::context().as_ref())
+        {
             warn!("could not open the capture in the image viewer: {e}");
             notify::action_failed(&self.app, "Preview", &e.to_string());
         }
@@ -1800,6 +1825,20 @@ impl<B: ShellBridge + 'static> CardHost for Qao<B> {
     /// survives the card closing -- which an in-card toast could not, since the card is
     /// the thing being dismissed.
     fn trash(&self, id: CardId) {
+        // The card goes a turn of the loop later (`close`), so a second Delete already
+        // waiting -- a key repeat while the app was busy -- arrives here as well. A second
+        // entry for the bin would still be there after Undo took back the first, and would
+        // remove the files under the card that came back. The card still closes: it may be
+        // another one showing the same capture, and Delete must not leave it there.
+        if self
+            .entries
+            .borrow()
+            .get(&id)
+            .is_some_and(|entry| doomed(&self.pending_trash.borrow(), &entry.card.capture.path))
+        {
+            self.close(id, CloseReason::Trashed);
+            return;
+        }
         // The document leaves the card now, before the close, so the close does not file
         // its original: Undo within the window brings both back as they were.
         let Some((capture, saved_to, held)) =
@@ -1912,6 +1951,11 @@ impl<B: ShellBridge + 'static> CardHost for Qao<B> {
         let close = self.config.borrow().close_after_drag && !keep;
         info!(id, keep, close, "card dropped");
         if close {
+            if let (Some(history), Some(capture)) =
+                (self.history.borrow().as_ref(), self.capture_of(id))
+            {
+                history.lend(&capture.path);
+            }
             self.close(id, CloseReason::ActionTaken);
         }
     }
@@ -2020,6 +2064,7 @@ mod tests {
     use octosnap_core::Monitor;
     use octosnap_core::qao::card_size;
     use octosnap_shell::NullBridge;
+    use std::path::PathBuf;
 
     use super::*;
 
@@ -2198,6 +2243,39 @@ mod tests {
         );
         // `spec/04` §8's figure, not one this file invented.
         assert_eq!(STACK_SHIFT_MS, 200);
+    }
+
+    /// One capture, one way to the bin: what a second Delete in the same turn asks.
+    #[test]
+    fn a_capture_waiting_for_the_bin_is_known_until_it_is_taken_back() {
+        let capture = CaptureResult {
+            path: PathBuf::from("/spool/01A.png"),
+            meta_path: PathBuf::from("/spool/01A.json"),
+            mode: octosnap_core::CaptureMode::Area,
+            rect: Rect::new(0, 0, 40, 30),
+            scale: 1.0,
+            display: "eDP-1".to_owned(),
+            cursor_rect: None,
+            source_window: octosnap_core::SourceWindow::default(),
+            window_alpha: false,
+            timestamp: 1,
+            confirmed_at: None,
+            animation_ms: 0,
+            requested_action: None,
+            modifiers: 0,
+            external: false,
+            linebreaks: None,
+            project: None,
+            duration_ms: None,
+        };
+        let path = capture.path.clone();
+        let mut pending = PendingTrash::new();
+        assert!(!doomed(&pending, &path));
+        let token = pending.push(Doomed { capture, saved_to: None, held: None, plan: None });
+        assert!(doomed(&pending, &path));
+        assert!(!doomed(&pending, Path::new("/spool/01B.png")));
+        assert!(pending.take(token).is_some());
+        assert!(!doomed(&pending, &path), "undone, it can be trashed again");
     }
 
     #[test]

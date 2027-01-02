@@ -786,6 +786,7 @@ mod tests {
             Geometry::Image {
                 bounds: Bounds::new(10.0, 20.0, 100.0, 50.0),
                 file: picture.to_string_lossy().into_owned(),
+                orientation: Default::default(),
             },
         ));
         let project = dir.join("doc.octosnap");
@@ -829,6 +830,43 @@ mod tests {
         assert_eq!(opened.scene.canvas, original.canvas);
     }
 
+    /// An inserted picture that was turned is written as it lies (D222). An upright one
+    /// writes no key, which is also what a project from before Rotate turned pictures holds.
+    #[test]
+    fn a_turned_picture_reopens_turned_and_an_upright_one_writes_no_key() {
+        use crate::transform::Orientation;
+        let dir = temp("picture-turn");
+        let base = write_base(&dir);
+        let turned = Orientation { quarter: 3, mirrored: true };
+        for (name, orientation) in [("turned", turned), ("upright", Orientation::UPRIGHT)] {
+            let mut document = scene();
+            document.base.file = base.to_string_lossy().into_owned();
+            document.add(Object::new(
+                1,
+                1,
+                Style::default(),
+                Geometry::Image {
+                    bounds: Bounds::new(0.0, 0.0, 10.0, 20.0),
+                    file: base.to_string_lossy().into_owned(),
+                    orientation,
+                },
+            ));
+            let json = serde_json::to_string(document.objects()).unwrap();
+            assert_eq!(json.contains("\"orientation\""), !orientation.is_upright(), "{json}");
+
+            let project = dir.join(format!("{name}.octosnap"));
+            write(&project, &document, &base, None, 1).unwrap();
+            let opened = read(&project, &dir.join(name)).unwrap();
+
+            let read_back =
+                opened.scene.objects().iter().find_map(|object| match object.geometry {
+                    Geometry::Image { orientation, .. } => Some(orientation),
+                    _ => None,
+                });
+            assert_eq!(read_back, Some(orientation), "{name}");
+        }
+    }
+
     /// Saving a project is most often saving it again, over the copy the user has. A save
     /// that fails half way -- here an inserted picture whose file has gone -- must leave
     /// that copy as it was, and nothing of its own beside it.
@@ -849,6 +887,7 @@ mod tests {
             Geometry::Image {
                 bounds: Bounds::new(0.0, 0.0, 10.0, 10.0),
                 file: dir.join("gone.png").to_string_lossy().into_owned(),
+                orientation: Default::default(),
             },
         ));
         assert!(matches!(write(&project, &document, &base, None, 2), Err(Error::Io(_))));
@@ -902,7 +941,8 @@ mod tests {
         let secret = dir.join("secret.key");
         std::fs::write(&secret, b"not for sharing").unwrap();
         let bounds = Bounds::new(0.0, 0.0, 10.0, 10.0);
-        let image = |file: String| Geometry::Image { bounds, file };
+        let image =
+            |file: String| Geometry::Image { bounds, file, orientation: Default::default() };
         let cover = Object::new(1, 1, Style::default(), image("logo.png".to_owned()));
         let mut hidden =
             Object::new(2, 1, Style::default(), image(secret.to_string_lossy().into_owned()));
@@ -953,7 +993,11 @@ mod tests {
                 20 + i32::try_from(index).unwrap(),
                 1,
                 Style::default(),
-                Geometry::Image { bounds: Bounds::new(0.0, 0.0, 10.0, 10.0), file: file.clone() },
+                Geometry::Image {
+                    bounds: Bounds::new(0.0, 0.0, 10.0, 10.0),
+                    file: file.clone(),
+                    orientation: Default::default(),
+                },
             ));
         }
         // Written by hand: `write` would have renamed every one of them.
@@ -1245,6 +1289,7 @@ mod tests {
             Geometry::Image {
                 bounds: Bounds::new(0.0, 0.0, 10.0, 10.0),
                 file: picture.to_string_lossy().into_owned(),
+                orientation: Default::default(),
             },
         ));
         let project = dir.join("doc.octosnap");

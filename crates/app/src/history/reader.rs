@@ -5,11 +5,17 @@
 //!
 //! One capture at a time, on the text capture's own worker, and at most one every few
 //! seconds. A capture filed while the app runs is read a few seconds after it is filed:
-//! one read is about half a second of one core, and a search for the screenshot just taken
+//! one read is two or three seconds of one core, and a search for the screenshot just taken
 //! should find it. The ones from before -- the history a first run finds, or what was filed
 //! while reading was off -- wait until GNOME says the session is idle
 //! (`org.gnome.SessionManager.Presence`, whose status the screen's dimming follows), and
 //! not in power-saver mode. With no session manager to ask, they wait.
+//!
+//! It looks when something has happened, and once more after each read (D212): a capture was
+//! filed, a language pack was installed, Settings turned reading on, the session went idle,
+//! power saver went off. In between there is no timer. Until then it looked every five
+//! seconds for as long as the session lasted, and those were all the times an idle service
+//! woke up.
 //!
 //! Nothing is read without a language pack or with Settings' switch off, and a capture
 //! that could not be read is not tried again until the next start.
@@ -24,8 +30,10 @@ use octosnap_core::history::Entry;
 use tracing::{debug, info};
 
 use super::History;
+use super::search::Unread;
 
-/// How often the reader looks for something to read.
+/// How long after something has happened the reader looks, and between two reads: one
+/// capture every five seconds at most.
 const EVERY_S: u32 = 5;
 /// How long after it is filed a capture is read: its card has just closed, and its
 /// thumbnail is still being made.
@@ -50,7 +58,7 @@ pub(crate) enum Next {
 /// `started_us`, and long enough ago, is read now; the newest of the rest waits for the
 /// session to be idle. `failed` are left out.
 pub(crate) fn next(
-    unread: &[Entry],
+    unread: &[Unread],
     failed: &HashSet<String>,
     started_us: u64,
     now_us: u64,
@@ -70,6 +78,18 @@ pub(crate) fn next(
     later.map_or(Next::Nothing, Next::WhenIdle)
 }
 
+/// How many seconds until a capture filed while the app runs has waited its
+/// [`FRESH_AFTER_US`], the first of them, when one is still waiting. Nothing else will say
+/// that it has.
+fn due(unread: &[Unread], failed: &HashSet<String>, started_us: u64, now_us: u64) -> Option<u32> {
+    unread
+        .iter()
+        .filter(|entry| entry.filed_at >= started_us && !failed.contains(&entry.id))
+        .map(|entry| FRESH_AFTER_US.saturating_sub(now_us.saturating_sub(entry.filed_at)))
+        .min()
+        .map(|us| u32::try_from(us.div_ceil(1_000_000)).unwrap_or(EVERY_S).max(1))
+}
+
 /// The reader, for as long as the app runs.
 pub struct Reader {
     history: Weak<History>,
@@ -78,6 +98,10 @@ pub struct Reader {
     reading: Cell<bool>,
     failed: RefCell<HashSet<String>>,
     presence: RefCell<Option<gio::DBusProxy>>,
+    /// The next look, when there is to be one.
+    timer: RefCell<Option<glib::SourceId>>,
+    /// Asked for once a read has waited for power saver to go off, and kept for its signal.
+    power: RefCell<Option<gio::PowerProfileMonitor>>,
     /// Why the last look read nothing, so the log says it once rather than every tick.
     waiting: Cell<&'static str>,
 }
@@ -91,16 +115,22 @@ impl std::fmt::Debug for Reader {
     }
 }
 
-/// Starts reading the history's captures, and keeps on for the life of the app: the timer
-/// holds the reader.
+thread_local! {
+    /// The app's one reader, held for as long as it runs.
+    static READER: RefCell<Option<Rc<Reader>>> = const { RefCell::new(None) };
+}
+
+/// Starts reading the history's captures, and keeps on for the life of the app.
 pub fn start(history: &Rc<History>, settings: crate::settings::Settings) {
     let reader = Rc::new(Reader {
         history: Rc::downgrade(history),
-        settings,
+        settings: settings.clone(),
         started_us: glib::real_time().unsigned_abs(),
         reading: Cell::new(false),
         failed: RefCell::new(HashSet::new()),
         presence: RefCell::new(None),
+        timer: RefCell::new(None),
+        power: RefCell::new(None),
         waiting: Cell::new(""),
     });
     {
@@ -118,21 +148,75 @@ pub fn start(history: &Rc<History>, settings: crate::settings::Settings) {
             let Some(reader) = weak.upgrade() else { return };
             match proxy {
                 Ok(proxy) if proxy.name_owner().is_some() => {
+                    // The property the look reads, so by then it says what the signal did.
+                    proxy.connect_local("g-properties-changed", false, move |_| {
+                        if let Some(reader) = weak.upgrade().filter(|reader| reader.idle()) {
+                            reader.look_soon(EVERY_S);
+                        }
+                        None
+                    });
                     *reader.presence.borrow_mut() = Some(proxy);
+                    // Idle since before anybody was listening, and no signal to come.
+                    if reader.idle() {
+                        reader.look_soon(EVERY_S);
+                    }
                 }
                 Ok(_) => debug!("no session manager: captures from before wait"),
                 Err(e) => debug!("no session manager ({e}): captures from before wait"),
             }
         });
     }
-    glib::timeout_add_seconds_local(EVERY_S, move || {
-        reader.tick();
-        glib::ControlFlow::Continue
+    {
+        let weak = Rc::downgrade(&reader);
+        history.connect_changed(move || {
+            let reader = weak.upgrade();
+            if let Some(reader) = &reader {
+                reader.look_soon(EVERY_S);
+            }
+            reader.is_some()
+        });
+    }
+    {
+        let weak = Rc::downgrade(&reader);
+        settings.connect_keys_changed(&["history-read-text"], move || {
+            if let Some(reader) = weak.upgrade() {
+                reader.look_soon(EVERY_S);
+            }
+        });
+    }
+    reader.look_soon(EVERY_S);
+    READER.set(Some(reader));
+}
+
+/// A language pack was installed or removed: there may be something to read with now.
+pub fn packs_changed() {
+    READER.with_borrow(|reader| {
+        if let Some(reader) = reader {
+            reader.look_soon(EVERY_S);
+        }
     });
 }
 
 impl Reader {
-    fn tick(self: &Rc<Self>) {
+    /// Looks once, `seconds` from now, unless a look is already on its way. A read under way
+    /// is followed by one of its own.
+    fn look_soon(self: &Rc<Self>, seconds: u32) {
+        if self.reading.get() || self.timer.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let timer = glib::timeout_add_seconds_local_once(seconds, move || {
+            if let Some(reader) = weak.upgrade() {
+                reader.timer.take();
+                reader.look();
+            }
+        });
+        self.timer.replace(Some(timer));
+    }
+
+    /// Reads the next capture there is, or leaves it to what will bring one: every way out
+    /// of here without a read is ended by a signal [`start`] listens to, or by a timer.
+    fn look(self: &Rc<Self>) {
         if self.reading.get() {
             return;
         }
@@ -146,27 +230,50 @@ impl Reader {
             return;
         }
         let now = glib::real_time().unsigned_abs();
-        let id = match next(&history.unread(), &self.failed.borrow(), self.started_us, now) {
+        let unread = history.unread();
+        let next = next(&unread, &self.failed.borrow(), self.started_us, now);
+        if let Some(entry) = self.wanted(next).and_then(|id| history.get(&id)) {
+            self.waiting.set("");
+            self.read(entry);
+        } else if let Some(seconds) = due(&unread, &self.failed.borrow(), self.started_us, now) {
+            self.look_soon(seconds);
+        }
+    }
+
+    /// The capture to read now, if there is one and it need not wait.
+    fn wanted(self: &Rc<Self>, next: Next) -> Option<String> {
+        match next {
+            Next::Now(id) => Some(id),
             Next::Nothing => {
                 self.wait("everything is read");
-                return;
+                None
             }
-            Next::Now(id) => id,
-            Next::WhenIdle(id) => {
-                if !self.idle() {
-                    self.wait("the session is not idle");
-                    return;
-                }
-                if gio::PowerProfileMonitor::get_default().is_power_saver_enabled() {
-                    self.wait("power saver is on");
-                    return;
-                }
-                id
+            Next::WhenIdle(_) if !self.idle() => {
+                self.wait("the session is not idle");
+                None
             }
-        };
-        let Some(entry) = history.get(&id) else { return };
-        self.waiting.set("");
-        self.read(entry);
+            Next::WhenIdle(_) if self.saving_power() => {
+                self.wait("power saver is on");
+                None
+            }
+            Next::WhenIdle(id) => Some(id),
+        }
+    }
+
+    /// Whether power saver is on. When it is, the reader hears of it going off.
+    fn saving_power(self: &Rc<Self>) -> bool {
+        let monitor = gio::PowerProfileMonitor::get_default();
+        let saving = monitor.is_power_saver_enabled();
+        if saving && self.power.borrow().is_none() {
+            let weak = Rc::downgrade(self);
+            monitor.connect_power_saver_enabled_notify(move |_| {
+                if let Some(reader) = weak.upgrade() {
+                    reader.look_soon(EVERY_S);
+                }
+            });
+            self.power.replace(Some(monitor));
+        }
+        saving
     }
 
     /// Says once why nothing is being read.
@@ -203,13 +310,24 @@ impl Reader {
                     .unwrap_or_else(|_| Err("the decoder stopped".to_owned()))
             };
             let read = match pixels {
-                Ok((width, height, rgba)) => crate::ocr::words(width, height, rgba, script).await,
+                Ok((width, height, rgba)) => {
+                    crate::ocr::words_in_background(width, height, rgba, script).await
+                }
                 Err(why) => Err(why),
             };
             let Some(reader) = weak.upgrade() else { return };
             reader.reading.set(false);
+            // The next one, if there is a next one.
+            reader.look_soon(EVERY_S);
             let ms = started.elapsed().as_millis();
             let Some(history) = reader.history.upgrade() else { return };
+            // Turned off while this one was being read: every other text has been deleted
+            // (`History::forget_texts`), and this one would stay and be found. Not a
+            // failure, so it is read again once reading is on.
+            if !reader.settings.history_read_text() {
+                info!(id, ms, "history read dropped: reading is off in Settings");
+                return;
+            }
             match read {
                 Ok(words) => {
                     let page = octosnap_ocr::live::Page::new(&words);
@@ -232,7 +350,7 @@ impl Reader {
 
 /// A capture as straight RGBA rows: a PNG through the decoder the thumbnails use, anything
 /// else -- a file opened with the app -- through GDK's loaders.
-fn rgba_of(path: &std::path::Path) -> Result<(usize, usize, Vec<u8>), String> {
+pub(crate) fn rgba_of(path: &std::path::Path) -> Result<(usize, usize, Vec<u8>), String> {
     if let Ok((rgba, width, height)) = super::thumbnail::decode_png(path) {
         return Ok((width, height, rgba));
     }
@@ -253,29 +371,11 @@ fn rgba_of(path: &std::path::Path) -> Result<(usize, usize, Vec<u8>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octosnap_core::capture::SourceWindow;
-    use octosnap_core::history::Kind;
 
     const S: u64 = 1_000_000;
 
-    fn entry(id: &str, filed_at: u64) -> Entry {
-        Entry {
-            id: id.to_owned(),
-            kind: Kind::Screenshot,
-            created_at: filed_at,
-            filed_at,
-            path: format!("/tmp/{id}/{id}.png").into(),
-            meta_path: None,
-            saved_path: None,
-            project_path: None,
-            thumb_path: None,
-            width: 10,
-            height: 10,
-            scale: 1.0,
-            source: SourceWindow::default(),
-            display: String::new(),
-            duration_ms: None,
-        }
+    fn entry(id: &str, filed_at: u64) -> Unread {
+        Unread { id: id.to_owned(), filed_at }
     }
 
     #[test]
@@ -304,5 +404,26 @@ mod tests {
         assert_eq!(next(&unread, &failed, started, started + 60 * S), Next::WhenIdle("old".into()));
         let failed: HashSet<String> = ["bad".to_owned(), "old".to_owned()].into();
         assert_eq!(next(&unread, &failed, started, started + 60 * S), Next::Nothing);
+    }
+
+    /// A capture found too soon after it was filed has a look of its own coming, because
+    /// nothing else would tell the reader that its four seconds are over.
+    #[test]
+    fn a_capture_filed_a_moment_ago_is_looked_at_again_when_it_is_due() {
+        let started = 10_000 * S;
+        let none = HashSet::new();
+        let filed = started + 10 * S;
+        let unread = [entry("new", filed), entry("old", started - S)];
+        assert_eq!(due(&unread, &none, started, filed + S), Some(3));
+        assert_eq!(due(&unread, &none, started, filed + S + 1), Some(3));
+        // Not at once, however little is left.
+        assert_eq!(due(&unread, &none, started, filed + 4 * S - 1), Some(1));
+        // The first of several.
+        let two = [entry("newer", filed + 2 * S), entry("new", filed)];
+        assert_eq!(due(&two, &none, started, filed + 3 * S), Some(1));
+        // The ones from before wait for a signal, and one that failed for the next start.
+        assert_eq!(due(&unread[1..], &none, started, filed), None);
+        let failed: HashSet<String> = ["new".to_owned()].into();
+        assert_eq!(due(&unread, &failed, started, filed), None);
     }
 }

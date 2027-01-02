@@ -21,6 +21,7 @@ import {
 } from './protocol.js';
 import type { CaptureMeta, Rect } from './spool.js';
 import { error, info } from './log.js';
+import { tellUndelivered } from './notice.js';
 import type { GifOverrides } from './recordChoices.js';
 
 function rectVariant(rect: Rect): GLib.Variant {
@@ -87,13 +88,18 @@ export function metaToVariant(meta: CaptureMeta): GLib.Variant {
  * `onUndelivered` runs when that reply is an error: the app is not installed, did not
  * start, or did not answer in time. It says nothing about the action itself, only that the
  * extension cannot count on the app having heard it, so a caller that changed the desktop
- * in expectation of the app's answer can put it back.
+ * in expectation of the app's answer can put it back. It is given the error.
+ *
+ * `optional` is for an action nothing depends on. An app from before the action existed
+ * answers "Unknown action", and that is worth a routine line and not an error in the journal
+ * at every capture.
  */
 export function activateApp(
     action: string,
     parameter: GLib.Variant | null = null,
     describe = action,
-    onUndelivered?: () => void,
+    onUndelivered?: (e: unknown) => void,
+    optional = false,
 ): void {
     Gio.DBus.session.call(
         APP_BUS_NAME,
@@ -114,8 +120,9 @@ export function activateApp(
                 connection!.call_finish(result!);
                 info(`app took '${describe}'`);
             } catch (e) {
-                error(`app did not take '${describe}'`, e);
-                onUndelivered?.();
+                if (optional) info(`app did not take '${describe}': ${e instanceof Error ? e.message : String(e)}`);
+                else error(`app did not take '${describe}'`, e);
+                onUndelivered?.(e);
             }
         },
     );
@@ -125,10 +132,38 @@ export function activateApp(
  * Tells the app about a capture, starting it if it is not running.
  *
  * The capture is not lost if this fails: it is in the spool with its twin (`spec/10` §8),
- * and the app recovers from there on its next start.
+ * and the app recovers from there on its next start. The user is told so (D225).
  */
 export function notifyCapture(meta: CaptureMeta): void {
-    activateApp('handle-capture', metaToVariant(meta), `capture ${meta.path}`);
+    activateApp('handle-capture', metaToVariant(meta), `capture ${meta.path}`, e =>
+        tellUndelivered(meta.mode === 'ocr' ? 'text' : 'screenshot', e),
+    );
+}
+
+/**
+ * Tells the app a capture has begun, while the user is still selecting (D211).
+ *
+ * The first card of a run of the app cost it 270 ms more than any later one, and 25 of the
+ * 33 slow captures in ten weeks of one user's journal were that card. What it paid for has
+ * nothing to do with the capture, so it can be paid for during the selection, as
+ * `armRecord` has the recorder set up during the countdown (D70). An app that is not
+ * running is started by this, and its launch goes the same way.
+ *
+ * A capture with nothing to select says so as its fly sets off, and the app has the time
+ * GNOME Shell takes to encode the picture.
+ *
+ * Best-effort: an app too old to know the action refuses it and loses nothing, and a
+ * cancelled capture leaves nothing to take back. `mode` goes along because a text capture
+ * shows no card.
+ */
+export function armCapture(mode: string): void {
+    activateApp(
+        'arm-capture',
+        new GLib.Variant('a{sv}', { mode: GLib.Variant.new_string(mode) }),
+        undefined,
+        undefined,
+        true,
+    );
 }
 
 /**
@@ -148,7 +183,7 @@ export function notifyCapture(meta: CaptureMeta): void {
 export function notifyRecord(
     rect: Rect,
     gif: GifOverrides = {},
-    onUndelivered?: () => void,
+    onUndelivered?: (e: unknown) => void,
 ): void {
     activateApp(
         'record',
@@ -217,6 +252,7 @@ export function startScrollCapture(rect: Rect, options: ScrollOptions = {}): voi
         'scroll-capture',
         new GLib.Variant('a{sv}', dict),
         `scroll ${rect.width}x${rect.height}`,
+        e => tellUndelivered('scrolling', e),
     );
 }
 

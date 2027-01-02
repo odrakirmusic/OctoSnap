@@ -289,7 +289,7 @@ impl Recording {
         let writer = Writer::start(path, recorded, rx)?;
         let reeled = began.elapsed();
         timings.reel = reeled - resolved;
-        let graph = Graph::build(plan, target, tx, capturing)?;
+        let graph = Graph::build(plan, target, tx, capturing, writer.seen_until(), writer.spare())?;
         timings.graph = (resolved - announced) + (began.elapsed() - reeled);
 
         let ending = Rc::new(Ending::default());
@@ -364,10 +364,11 @@ impl Recording {
         self.started.get().elapsed()
     }
 
-    /// Frames the graph has handed to the reel so far.
+    /// Frames the graph has captured so far, the unchanged ones it kept from the reel
+    /// included.
     #[must_use]
     pub fn frames_taken(&self) -> u64 {
-        self.graph.frames_taken()
+        self.graph.frames_taken() + self.graph.frames_unchanged()
     }
 
     /// How long each phase of the start took, and how long the first frame then took.
@@ -412,6 +413,7 @@ impl Recording {
             tracing::warn!("could not stop the session: {e}");
         }
         let dropped = self.graph.frames_dropped();
+        let unchanged = self.graph.frames_unchanged();
         // Off the main loop: the workers write the frames still queued on threads of their
         // own, and joining them here would freeze every window the app has while they do.
         let kept = match writer {
@@ -421,11 +423,18 @@ impl Recording {
             }
             None => Err(ReelError::Panicked),
         };
+        // The frames the graph stopped before the reel count as taken, as they did when the
+        // reel was what left them out.
+        let kept = kept.map(|mut kept| {
+            kept.taken += unchanged;
+            kept
+        });
         match (outcome, kept) {
             (Ok(()), Ok(kept)) => {
                 tracing::info!(
                     taken = kept.taken,
                     kept = kept.kept,
+                    unchanged,
                     dropped,
                     duration_ms = kept.duration.as_millis(),
                     bytes = kept.bytes,
@@ -466,6 +475,15 @@ impl Recording {
             tracing::warn!("the reel's writer panicked while it was being trashed");
         }
         tracing::info!(path = %self.path.display(), "recording trashed");
+    }
+
+    /// Ends the recording where it is and finishes its reel, without a main loop: for an app
+    /// that is ending itself. The graph is torn down rather than drained, so a frame it had
+    /// not handed over is not in the reel.
+    pub fn keep(mut self) -> Result<Kept, RecordError> {
+        self.graph.shutdown();
+        let writer = self.writer.take().ok_or(ReelError::Panicked)?;
+        Ok(writer.finish()?)
     }
 
     /// Sends EOS unless the stream has already ended, and waits for the bus to say so.

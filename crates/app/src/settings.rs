@@ -27,6 +27,7 @@ use octosnap_core::actions::{AfterAction, CopyUploadBehavior, Policy};
 use octosnap_core::qao::{self, AutoClose, Edge};
 use octosnap_core::savepath::ImageFormat;
 use tracing::{debug, info, warn};
+use tracing_subscriber::filter::{LevelFilter, Targets};
 
 use crate::flow::SaveConfig;
 use crate::qao::QaoConfig;
@@ -685,10 +686,7 @@ pub fn ui_sounds() -> bool {
 /// The log filter the process started with, kept so `spec/08` §9's debug switch can
 /// change it while the service runs.
 struct LogControl {
-    handle: tracing_subscriber::reload::Handle<
-        tracing_subscriber::EnvFilter,
-        tracing_subscriber::Registry,
-    >,
+    handle: tracing_subscriber::reload::Handle<Targets, tracing_subscriber::Registry>,
     /// `RUST_LOG` was set: the environment asked for a level and the setting yields to it.
     from_environment: bool,
 }
@@ -697,10 +695,7 @@ static LOG_CONTROL: std::sync::OnceLock<LogControl> = std::sync::OnceLock::new()
 
 /// Installed once by `main`, before anything reads the setting.
 pub fn install_log_control(
-    handle: tracing_subscriber::reload::Handle<
-        tracing_subscriber::EnvFilter,
-        tracing_subscriber::Registry,
-    >,
+    handle: tracing_subscriber::reload::Handle<Targets, tracing_subscriber::Registry>,
     from_environment: bool,
 ) {
     let _ = LOG_CONTROL.set(LogControl { handle, from_environment });
@@ -710,6 +705,30 @@ pub fn install_log_control(
 pub const DEBUG_FILTER: &str =
     "octosnap_app=debug,octosnap_shell=debug,octosnap_scene=debug,octosnap_core=debug,info";
 
+/// What `RUST_LOG` says, as a filter: levels and `target=level`, comma separated, which is
+/// all this app, which has no spans, is filtered by. `None` when it names nothing or
+/// cannot be read, and the caller takes [`default_log_filter`].
+///
+/// `Targets` and not `EnvFilter`, which brings a regular-expression engine for span and
+/// field directives: 0.5 MB of the binary (D213).
+#[must_use]
+pub fn log_filter(directives: &str) -> Option<Targets> {
+    // `Targets` reads an empty part as a target of no name, which every target starts with,
+    // so `octosnap_app=debug,` would turn everything on at `trace`.
+    let parts: Vec<&str> =
+        directives.split(',').map(str::trim).filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts.join(",").parse().ok()
+}
+
+/// The filter when nothing asks for another: everything at `info`.
+#[must_use]
+pub fn default_log_filter() -> Targets {
+    Targets::new().with_default(LevelFilter::INFO)
+}
+
 /// Applies `spec/08` §9's debug switch to the running process.
 pub fn apply_debug_logging(on: bool) {
     let Some(control) = LOG_CONTROL.get() else { return };
@@ -717,7 +736,7 @@ pub fn apply_debug_logging(on: bool) {
         info!(on, "debug setting ignored: RUST_LOG is set for this process");
         return;
     }
-    let filter = tracing_subscriber::EnvFilter::new(if on { DEBUG_FILTER } else { "info" });
+    let filter = on.then(|| log_filter(DEBUG_FILTER)).flatten().unwrap_or_else(default_log_filter);
     match control.handle.reload(filter) {
         Ok(()) => info!(on, "debug logging"),
         Err(e) => warn!("could not change the log filter: {e}"),
@@ -777,6 +796,25 @@ pub fn set_background_last(params: &octosnap_scene::BackgroundParams) {
     if let Err(e) = settings.set_string("ann-background-last", &text) {
         warn!("could not save ann-background-last: {e}");
     }
+}
+
+/// The pictures the saved presets and the last used background are made with, wherever they
+/// are. One saved from an opened project names the picture unpacked from it, in the cache,
+/// and nothing else says that it is still wanted (`History::sweep_projects`).
+#[must_use]
+pub fn background_files() -> Vec<std::path::PathBuf> {
+    files_of(background_presets().into_iter().map(|preset| preset.params).chain(background_last()))
+}
+
+fn files_of(
+    backgrounds: impl Iterator<Item = octosnap_scene::BackgroundParams>,
+) -> Vec<std::path::PathBuf> {
+    backgrounds
+        .filter_map(|params| match params.background {
+            octosnap_scene::Background::Image { file } => Some(file.into()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// §4.13's "Default Preset", by id. Empty is none.
@@ -975,8 +1013,25 @@ fn open_settings() -> Option<gio::Settings> {
 }
 
 #[cfg(test)]
+// A failing assertion should panic, so expect() is the right tool here. The
+// workspace-wide ban exists to keep panics out of D-Bus handlers, not out of tests.
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The launch sweep of the pictures unpacked from projects asks this which are wanted.
+    #[test]
+    fn a_background_made_with_a_picture_says_which() {
+        use octosnap_scene::{Background, BackgroundParams};
+        let made_with = |background| BackgroundParams { background, ..BackgroundParams::default() };
+        let picture = "/cache/octosnap/projects/desk-0f/assets/desk.jpg";
+        let backgrounds = [
+            made_with(Background::Gradient { id: 3 }),
+            made_with(Background::Image { file: picture.to_owned() }),
+            made_with(Background::None),
+        ];
+        assert_eq!(files_of(backgrounds.into_iter()), [std::path::PathBuf::from(picture)]);
+    }
 
     #[test]
     fn the_extensions_copy_of_api_enabled_follows_the_switch() {
@@ -987,5 +1042,54 @@ mod tests {
         // An older extension has no copy, and nothing is written to it either way.
         assert_eq!(api_copy_to_write(false, true, false), None);
         assert_eq!(api_copy_to_write(false, false, true), None);
+    }
+
+    fn enabled(filter: &Targets, target: &str) -> [bool; 3] {
+        use tracing::Level;
+        [Level::WARN, Level::INFO, Level::DEBUG].map(|level| filter.would_enable(target, &level))
+    }
+
+    const UP_TO_INFO: [bool; 3] = [true, true, false];
+    const UP_TO_DEBUG: [bool; 3] = [true, true, true];
+    const NOTHING: [bool; 3] = [false, false, false];
+
+    #[test]
+    fn debug_logging_is_this_projects_crates_and_no_one_elses() {
+        let filter = log_filter(DEBUG_FILTER).expect("the filter reads");
+        for target in ["octosnap_app", "octosnap_app::qao", "octosnap_shell::bridge"] {
+            assert_eq!(enabled(&filter, target), UP_TO_DEBUG, "{target}");
+        }
+        for target in ["octosnap_scene::document", "octosnap_core"] {
+            assert_eq!(enabled(&filter, target), UP_TO_DEBUG, "{target}");
+        }
+        assert_eq!(enabled(&filter, "ureq::run"), UP_TO_INFO);
+        assert_eq!(enabled(&default_log_filter(), "octosnap_app::qao"), UP_TO_INFO);
+    }
+
+    /// The forms the harnesses and the notes give `RUST_LOG`.
+    #[test]
+    fn rust_log_is_read_as_it_is_written_in_the_harnesses() {
+        let only_the_app = log_filter("octosnap_app=debug").expect("reads");
+        assert_eq!(enabled(&only_the_app, "octosnap_app::history"), UP_TO_DEBUG);
+        assert_eq!(enabled(&only_the_app, "ureq::run"), NOTHING);
+
+        let two = log_filter("octosnap_app=debug,octosnap_shell=debug,info").expect("reads");
+        assert_eq!(enabled(&two, "octosnap_shell::bridge"), UP_TO_DEBUG);
+        assert_eq!(enabled(&two, "octosnap_media::recorder"), UP_TO_INFO);
+
+        let one_crate = log_filter("octosnap_app=info").expect("reads");
+        assert_eq!(enabled(&one_crate, "octosnap_app"), UP_TO_INFO);
+    }
+
+    /// A comma too many must not turn everything on, and a filter that says nothing or
+    /// cannot be read is no filter.
+    #[test]
+    fn a_rust_log_that_says_nothing_is_not_taken() {
+        let trailing = log_filter(" octosnap_app=debug, ").expect("reads");
+        assert_eq!(enabled(&trailing, "octosnap_app"), UP_TO_DEBUG);
+        assert_eq!(enabled(&trailing, "ureq"), NOTHING);
+        for directives in ["", " ", ",", "octosnap_app=verbose", "a=b=c"] {
+            assert!(log_filter(directives).is_none(), "{directives:?}");
+        }
     }
 }

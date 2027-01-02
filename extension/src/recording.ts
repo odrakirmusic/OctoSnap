@@ -31,6 +31,7 @@ import { dropRecordingHandoff, recordingStateArrived } from './record.js';
 import type { Settings } from './settings.js';
 import { error, info } from './log.js';
 import { tellPets } from './pets/events.js';
+import { interfaceScale } from './units.js';
 
 /** `spec/06` §3: a red outline around the recorded region. #e01b24 is `spec/09`'s red. */
 const FRAME_BORDER = 3;
@@ -116,7 +117,7 @@ export class RecordingCoordinator {
             this.#dropFrame();
             return;
         }
-        const outer = outlineRect(rect, FRAME_BORDER, allMonitors(), stageSize());
+        const outer = outlineRect(rect, FRAME_BORDER * interfaceScale(), allMonitors(), stageSize());
         if (this.#frame === null) {
             // On the screenshot UI group, like the countdown: a high layer above every
             // application window. It is outside the crop regardless, so the layer is for

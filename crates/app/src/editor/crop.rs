@@ -158,6 +158,8 @@ impl Editor {
         // it -- `gtk_widget_remove_css_class` on memory the heap had already reused,
         // which is the crash on the crop button in a long-lived editor (D62).
         self.window().set_default_widget(None::<&gtk::Widget>);
+        // The lock's two faces: this bar is built again long after its window was shown.
+        crate::icons::hold_named(&bar, &["changes-prevent-symbolic", "changes-allow-symbolic"]);
         while let Some(child) = bar.first_child() {
             bar.remove(&child);
         }

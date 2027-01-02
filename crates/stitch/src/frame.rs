@@ -9,6 +9,7 @@
 //! (`GrabFrame(handle) -> s path`), so something has to open them, and the alternative --
 //! passing a decoder in -- would put the decode in every caller instead of once here.
 
+use std::ops::Range;
 use std::path::Path;
 
 use crate::StitchError;
@@ -89,8 +90,14 @@ impl Frame {
                 ));
             }
         };
-        let pixels =
-            to_rgba(&buffer[..frame.buffer_size()], (width as usize) * (height as usize), channels);
+        // What the extension and this app write is RGBA already, so the buffer is the frame,
+        // and copying it was a second full-size one: 9 MB for a 1920x1200 screen.
+        let pixels = if channels == 4 {
+            buffer.truncate(frame.buffer_size());
+            buffer
+        } else {
+            to_rgba(&buffer[..frame.buffer_size()], (width as usize) * (height as usize), channels)
+        };
         Self::new(width, height, pixels)
     }
 
@@ -98,17 +105,9 @@ impl Frame {
     pub fn write(&self, path: &Path) -> Result<(), StitchError> {
         let file = std::fs::File::create(path)
             .map_err(|e| StitchError::Io(path.display().to_string(), e.to_string()))?;
-        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), self.width, self.height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        // A scrolling capture is tall and the user is watching a progress strip, so the
-        // fast filter beats the small file -- the same call the editor's export makes.
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| StitchError::Io(path.display().to_string(), e.to_string()))?;
-        writer
-            .write_image_data(&self.pixels)
+        // Compressed as suits the page: a long page of text is well under half the size
+        // that the quickest way gives, and one of photographs is written that way (D223).
+        crate::write_png_whole(file, self.width, self.height, &self.pixels)
             .map_err(|e| StitchError::Io(path.display().to_string(), e.to_string()))
     }
 
@@ -135,6 +134,28 @@ impl Frame {
         let stride = (self.width as usize) * 4;
         let start = (y as usize) * stride;
         self.pixels.get(start..start + stride).unwrap_or(&[])
+    }
+
+    /// The bytes of rows `rows`, which follow one another. Empty when there are no such
+    /// rows, as [`Self::row`] is.
+    #[must_use]
+    pub(crate) fn rows_bytes(&self, rows: Range<u32>) -> &[u8] {
+        let stride = (self.width as usize) * 4;
+        self.pixels.get((rows.start as usize) * stride..(rows.end as usize) * stride).unwrap_or(&[])
+    }
+
+    /// Puts the rows of `above` over these and the rows of `below` under them, in this
+    /// frame's own buffer: a finished capture's sticky runs, round a canvas too large to copy.
+    /// Both are whole rows of this frame's width.
+    pub(crate) fn wrap(&mut self, above: &[u8], below: &[u8]) {
+        let stride = (self.width as usize) * 4;
+        let kept = self.pixels.len();
+        self.pixels.reserve_exact(above.len() + below.len());
+        self.pixels.resize(above.len() + kept + below.len(), 0);
+        self.pixels.copy_within(..kept, above.len());
+        self.pixels[..above.len()].copy_from_slice(above);
+        self.pixels[above.len() + kept..].copy_from_slice(below);
+        self.height += u32::try_from((above.len() + below.len()) / stride).unwrap_or(0);
     }
 
     /// Rows `[from, to)` as their own frame.
@@ -184,6 +205,15 @@ impl Frame {
             pixels.extend_from_slice(&self.pixels[y * stride..(y + 1) * stride]);
         }
         Self { width: self.width, height: self.height, pixels }
+    }
+
+    /// [`Self::flip`] in this frame's own buffer, for a canvas too large to hold twice.
+    pub(crate) fn flip_in_place(&mut self) {
+        let (stride, height) = ((self.width as usize) * 4, self.height as usize);
+        for y in 0..height / 2 {
+            let (top, bottom) = self.pixels.split_at_mut((height - 1 - y) * stride);
+            top[y * stride..(y + 1) * stride].swap_with_slice(&mut bottom[..stride]);
+        }
     }
 
     /// The frame shrunk to fit inside `width` x `height`, keeping its aspect.
@@ -260,8 +290,7 @@ impl Frame {
         } else {
             (self.height, height, self.width, width)
         };
-        let scale = (f64::from(box_across) / f64::from(across)).min(1.0);
-        let keep = ((f64::from(box_along) / scale).round() as u32).clamp(1, along);
+        let keep = strip_keeps(along, across, box_along, box_across);
         let from = if from_start { 0 } else { along - keep };
         let window = if sideways {
             self.columns(from, from + keep)
@@ -296,12 +325,19 @@ impl Frame {
     }
 }
 
-/// Straight RGBA from whatever channel count the decoder produced.
+/// How much of a canvas's length, `along`, a [`Frame::strip`] shows: what fits `box_along`
+/// once the canvas, `across` wide, has been scaled to `box_across`. Here for the stitcher as
+/// well, which makes a preview from that much of its canvas and no more.
+pub(crate) fn strip_keeps(along: u32, across: u32, box_along: u32, box_across: u32) -> u32 {
+    let scale = (f64::from(box_across) / f64::from(across)).min(1.0);
+    ((f64::from(box_along) / scale).round() as u32).clamp(1, along)
+}
+
+/// Straight RGBA from the channels the decoder produced, when they are not RGBA already.
 fn to_rgba(samples: &[u8], pixels: usize, channels: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(pixels * 4);
     for pixel in samples.chunks_exact(channels).take(pixels) {
         match channels {
-            4 => out.extend_from_slice(pixel),
             3 => {
                 out.extend_from_slice(pixel);
                 out.push(255);
@@ -344,6 +380,27 @@ mod tests {
         assert_eq!(frame.flip().flip(), frame);
         assert_eq!(frame.flip().row(0), frame.row(8));
         assert_eq!(frame.flip().row(8), frame.row(0));
+    }
+
+    #[test]
+    fn a_flip_in_place_is_a_flip() {
+        for rows in [1, 2, 8, 9] {
+            let frame = crate::testing::window(6, rows, 0, 1);
+            let mut turned = frame.clone();
+            turned.flip_in_place();
+            assert_eq!(turned, frame.flip(), "{rows} rows");
+        }
+    }
+
+    #[test]
+    fn a_wrap_is_the_rows_above_then_these_then_the_rows_below() {
+        let page = crate::testing::window(4, 12, 0, 1);
+        let mut middle = page.rows(3, 9).expect("the middle");
+        middle.wrap(page.rows_bytes(0..3), page.rows_bytes(9..12));
+        assert_eq!(middle, page);
+        let mut bare = page.clone();
+        bare.wrap(&[], &[]);
+        assert_eq!(bare, page);
     }
 
     #[test]
@@ -449,6 +506,43 @@ mod tests {
         let frame = Frame::filled(7, 3, [12, 34, 56, 255]);
         frame.write(&path).expect("write");
         assert_eq!(Frame::read(&path).expect("read"), frame);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A frame this small is still wholly in the writer's buffer when the pixels are
+    /// written, so a full disk shows only when the buffer is flushed.
+    #[test]
+    fn a_full_disk_is_a_failed_write() {
+        let frame = Frame::filled(7, 3, [12, 34, 56, 255]);
+        let written = frame.write(Path::new("/dev/full"));
+        assert!(matches!(written, Err(StitchError::Io(..))), "{written:?}");
+    }
+
+    /// RGBA is taken as the decoder left it, and anything else is made into it.
+    #[test]
+    fn a_png_with_alpha_reads_to_its_own_bytes_and_one_without_becomes_opaque() {
+        let dir = std::env::temp_dir().join(format!("octosnap-stitch-rgba-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("frame.png");
+        let rgba: Vec<u8> = (0..5 * 3 * 4).map(|at| (at * 37 % 256) as u8).collect();
+        let frame = Frame::new(5, 3, rgba.clone()).expect("a frame");
+        frame.write(&path).expect("write");
+        assert_eq!(Frame::read(&path).expect("read").pixels(), rgba);
+
+        let write = |color, samples: &[u8]| {
+            let file = std::fs::File::create(&path).expect("a file");
+            let mut encoder = png::Encoder::new(file, 2, 1);
+            encoder.set_color(color);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("a header");
+            writer.write_image_data(samples).expect("the samples");
+        };
+        let read = || Frame::read(&path).expect("read").pixels().to_vec();
+        write(png::ColorType::Rgb, &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(read(), [1, 2, 3, 255, 4, 5, 6, 255]);
+        write(png::ColorType::GrayscaleAlpha, &[9, 128, 7, 0]);
+        assert_eq!(read(), [9, 9, 9, 128, 7, 7, 7, 0]);
+        write(png::ColorType::Grayscale, &[9, 7]);
+        assert_eq!(read(), [9, 9, 9, 255, 7, 7, 7, 255]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

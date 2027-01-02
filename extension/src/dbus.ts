@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import type Mtk from 'gi://Mtk';
 import Meta from 'gi://Meta';
 import GLib from 'gi://GLib';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
-import { PACKAGE_VERSION } from 'resource:///org/gnome/shell/misc/config.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { PickPixel } from 'resource:///org/gnome/shell/ui/screenshot.js';
 
-import { CardFocus, isAlive, isAppWindow } from './cards.js';
+import { CardFocus, isAlive, isAppWindow, isAskedFor } from './cards.js';
 import type { DesktopIcons } from './desktop.js';
 import type { RecordingCoordinator } from './recording.js';
-import { currentMonitor, pictureScale } from './capture.js';
+import { type MonitorInfo, allMonitors, currentMonitor } from './capture.js';
 import {
     type CaptureModeName,
     type CaptureOptions,
@@ -25,8 +23,9 @@ import { metaToDict } from './app.js';
 import { OverlayGate } from './gate.js';
 import { Handoff } from './handoff.js';
 import { FIRST_FRAME_WAIT_MS, type FirstFrameEnds, waitForFirstFrame } from './firstFrame.js';
-import { placeAtEdge } from './place.js';
-import { settleFor } from './settle.js';
+import { screenForWindow, spotOn, toApp, toStage, windowToApp, windowToStage } from './layout.js';
+import { Landings, standing } from './landing.js';
+import { type Rect, type Size, placeAtEdge } from './place.js';
 import { type ScrollCaptureOptions, runScrollingCapture } from './scroll.js';
 import type { Settings } from './settings.js';
 import { ulidFrom } from './ulid.js';
@@ -41,12 +40,14 @@ import {
 } from './protocol.js';
 import { ScrollFrame, ScrollSession, type ScrollDirection, isDirection } from './scrollAssist.js';
 import { PinShadows } from './pinShadow.js';
+import { PinSize } from './pinSize.js';
 import { pinRadius } from './shadow.js';
 import { tellPets } from './pets/events.js';
 import type { PetPacks } from './pets/packs.js';
 import { wirePacks } from './pets/packWire.js';
 import { playCue } from './sound.js';
 import { SettingsBridge } from './settingsBridge.js';
+import { readOnce } from './settingsObjects.js';
 import { setAnnouncedSpool, spoolDir } from './spool.js';
 import { copyFile, readBytes, readHead, writeBytes } from './files.js';
 import { type ClipboardOffer, SNIFF_LENGTH, gifOffer, pngOffer, sniff } from './clipboardOffer.js';
@@ -166,6 +167,7 @@ const INTERFACE_XML = `
     <method name="OpenPetFolder">
     </method>
     <signal name="PetPacksChanged"/>
+    <signal name="MonitorsChanged"/>
     <method name="ShowRecordingFrame">
       <arg type="(iiii)" direction="in" name="rect"/>
       <arg type="b" direction="in" name="visible"/>
@@ -183,6 +185,9 @@ const INTERFACE_XML = `
     <method name="GrabFrame">
       <arg type="s" direction="in" name="handle"/>
       <arg type="s" direction="out" name="path"/>
+    </method>
+    <method name="TouchScrollAssist">
+      <arg type="s" direction="in" name="handle"/>
     </method>
     <method name="EndScrollAssist">
       <arg type="s" direction="in" name="handle"/>
@@ -288,69 +293,6 @@ function notDrawnError(objectPath: string, waitedMs: number): Error {
 const SLOW_FIRST_FRAME_MS = 250;
 
 /**
- * Makes a window that has just been moved appear to slide there.
- *
- * `spec/04` §5: "New card pushes existing cards away from the corner with a 200 ms
- * ease-out slide. Closing a card collapses the gap with the same animation."
- *
- * The window is moved first and only its **actor** is animated, which is the shell's own
- * idiom for this: the real window is immediately where it belongs -- correct for input,
- * stacking and anyone asking where it is -- and only the picture of it catches up. The
- * alternative, easing `move_frame` itself, would be a real reconfigure per frame.
- *
- * This is also why the animation lives here rather than in the app. `docs/decisions.md`
- * D31 concluded that a card can only animate inside its own 16 pt shadow band, and that
- * is true *of the app*: a GTK widget cannot draw outside its window. The compositor has
- * no such limit -- the actor is on the stage, not in the window -- so a card falling a
- * whole card-height is free here and impossible there. D44.
- *
- * A move long enough settles into its place, a few pixels past it and back (D201,
- * `settle.ts`), as the reference app's cards were measured to. The way back is chained on
- * completion, so a move that interrupts this one takes over without a settle left running.
- */
-function slideActor(window: Meta.Window, from: Mtk.Rectangle, durationMs: number): void {
-    if (durationMs <= 0) return;
-    const actor = window.get_compositor_private<Meta.WindowActor>();
-    if (actor === null) return;
-
-    const landed = window.get_frame_rect();
-    const dx = from.x - landed.x;
-    const dy = from.y - landed.y;
-    // Nothing moved, or it moved so little that a 200 ms slide would read as a stutter.
-    if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
-
-    actor.set_position(actor.x + dx, actor.y + dy);
-    const placeX = actor.x - dx;
-    const placeY = actor.y - dy;
-    const settle = settleFor(-dx, -dy, durationMs);
-    if (settle === null) {
-        actor.ease({
-            x: placeX,
-            y: placeY,
-            duration: durationMs,
-            mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
-        });
-        return;
-    }
-    actor.ease({
-        x: placeX + settle.pastX,
-        y: placeY + settle.pastY,
-        duration: settle.outMs,
-        mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
-        onComplete: () => {
-            // A card closed on the way there has no actor to bring back.
-            if (window.get_compositor_private() !== actor) return;
-            actor.ease({
-                x: placeX,
-                y: placeY,
-                duration: settle.backMs,
-                mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD,
-            });
-        },
-    });
-}
-
-/**
  * Every wait still running, for `ShellService.destroy` (D135). Its timer is a main-loop
  * source, and the review at extensions.gnome.org requires `disable()` to remove every one.
  */
@@ -360,23 +302,18 @@ const drawableWaits = new Set<() => void>();
 const placedOnce = new WeakSet<Meta.Window>();
 
 /**
- * GNOME 46 to 48 have nowhere to put a window that they have not shown yet, whether it has a
- * size or not: it is in no stack, so it is not raised and not kept above, and it is placed
- * again as it is shown (D228).
- */
-const PLACES_SHOWN_ONLY = Number.parseInt(PACKAGE_VERSION, 10) < 49;
-
-/**
  * Ends `ends` once the window is one the compositor can place, and **never from inside a
  * frame**: `firstFrame.ts`'s wait, answered with Mutter.
  *
  * "Drawable" means Mutter has processed the window's first buffer, which is when it gains a
- * stack position and a frame rect with a size, and when Mutter places it itself. The proxy
- * for that is a non-empty frame rect; the signal for it is the window actor's
- * `first-frame`, which is the idiom the shell's own extensions use for the same question.
+ * stack position and a frame rect with a size, and when Mutter places it itself. It is not
+ * hidden then any more, and the signal for it is the window's `shown`. A frame rect with a
+ * size is not the same: a pin that is shown again has one at once. 0.1.17 took that for it,
+ * and GNOME 46 to 48 then had the window nowhere to be raised or kept above, so a locked one
+ * could not be unlocked, and on 46 it went to another place (D230).
  *
- * The later between `first-frame` and placing is not tidiness -- without it this **crashes
- * the session**:
+ * The later between that and placing is not tidiness. It was the actor's `first-frame` once,
+ * and without the later this **crashed the session**:
  *
  * ```text
  * libmutter:ERROR:../src/compositor/compositor.c:467:
@@ -399,44 +336,26 @@ const PLACES_SHOWN_ONLY = Number.parseInt(PACKAGE_VERSION, 10) < 49;
  * asked again (D49): moving or measuring a window Mutter has unmanaged segfaulted
  * libmutter.
  */
-function whenDrawable(window: Meta.Window, ends: FirstFrameEnds): void {
-    // Captured once: the actor whose `first-frame` is waited for. Asked about only while
-    // `isAlive` says the window still has it, never once Mutter has let it go (D49).
-    const actor = window.get_compositor_private<Meta.WindowActor>();
+function whenDrawable(window: Meta.Window, everywhere: boolean, ends: FirstFrameEnds): void {
+    // No actor is a window the compositor has let go already (D49).
+    const composited = window.get_compositor_private<Meta.WindowActor>() !== null;
     let abandon: (() => void) | null = null;
-    const sized = (): boolean => {
-        const frame = window.get_frame_rect();
-        return frame.width > 0 && frame.height > 0;
-    };
-    // A pin that is shown again has its old size before its first picture, so it is waited for
-    // until it is shown. On a workspace that the user has left it would not be, and is placed at
-    // once: that puts it on every workspace. One that is left during the wait does so then.
-    const workspaces = global.workspace_manager;
-    const again =
-        PLACES_SHOWN_ONLY && actor !== null && sized() && window.is_hidden() && !placedOnce.has(window) &&
-        window.located_on_workspace(workspaces.get_active_workspace());
-    const leaving = !again ? 0 : workspaces.connect('active-workspace-changed', () => {
-        if (isAlive(window)) window.stick();
-    });
     // Each end takes the wait out of the set before it answers.
     const settle = (end: () => void) => (): void => {
         if (abandon !== null) drawableWaits.delete(abandon);
-        if (leaving !== 0) workspaces.disconnect(leaving);
         end();
     };
     abandon = waitForFirstFrame(
         {
-            drawn: () => !again && sized(),
-            alive: () => actor !== null && isAlive(window),
-            onFirstFrame: then => {
-                if (again) {
-                    const id = window.connect('shown', then);
-                    return () => window.disconnect(id);
-                }
-                const id = actor?.connect('first-frame', then) ?? 0;
-                return () => {
-                    if (id !== 0) actor?.disconnect(id);
-                };
+            drawn: () => {
+                if (placedOnce.has(window)) return true;
+                const frame = window.get_frame_rect();
+                return frame.width > 0 && frame.height > 0 && !window.is_hidden();
+            },
+            alive: () => composited && isAlive(window),
+            onShown: then => {
+                const id = window.connect('shown', then);
+                return () => window.disconnect(id);
             },
             onUnmanaged: then => {
                 const id = window.connect('unmanaged', then);
@@ -467,7 +386,12 @@ function whenDrawable(window: Meta.Window, ends: FirstFrameEnds): void {
         },
         FIRST_FRAME_WAIT_MS,
     );
-    if (abandon !== null) drawableWaits.add(abandon);
+    // Nothing that has ended was waited for.
+    if (abandon === null) return;
+    drawableWaits.add(abandon);
+    // Mutter shows a window on its own workspace only, and the user can leave that one in the
+    // moment the window takes to draw: it would stay there, and never be placed (D230).
+    if (everywhere) window.stick();
 }
 
 /**
@@ -524,10 +448,9 @@ async function wallpaperCopy(dark: boolean): Promise<{ source: Gio.File; copy: s
     const id = 'org.gnome.desktop.background';
     const schema = Gio.SettingsSchemaSource.get_default()?.lookup(id, true) ?? null;
     if (schema === null) return null;
-    const settings = new Gio.Settings({ settings_schema: schema });
     const key = dark && schema.has_key('picture-uri-dark') ? 'picture-uri-dark' : 'picture-uri';
     if (!schema.has_key(key)) return null;
-    const uri = settings.get_string(key);
+    const uri = readOnce(new Gio.Settings({ settings_schema: schema }), settings => settings.get_string(key));
     if (uri === '') return null;
     const source = Gio.File.new_for_uri(uri);
     const path = source.get_path();
@@ -706,6 +629,24 @@ function placementMonitor(window: Meta.Window, options: MonitorDict): number {
     }
 }
 
+function rectOf({ x, y, width, height }: Mtk.Rectangle): Rect {
+    return { x, y, width, height };
+}
+
+/** A monitor's work area in the app's pixels (`layout.ts`, D226). */
+function workAreaOf(index: number, monitors: readonly MonitorInfo[]): Rect {
+    return toApp(rectOf(Main.layoutManager.getWorkAreaForMonitor(index)), monitors);
+}
+
+/**
+ * A window's frame in the app's pixels: where Mutter has it, and as large as it is drawn. The
+ * two part only while a window that was taken to a monitor of another scale has not answered
+ * for its size there (`landing.ts`).
+ */
+function frameOf(window: Meta.Window, monitors: readonly MonitorInfo[]): Rect {
+    return windowToApp(standing(window), monitors, monitors[window.get_monitor()]);
+}
+
 function numberOption(options: MonitorDict, key: string): number | null {
     const value = options[key];
     if (value === undefined) return null;
@@ -765,6 +706,17 @@ export class ShellService {
     #focus = new CardFocus();
     /** `spec/07` §3.1's pin shadows, which the compositor draws (D132). */
     #shadows = new PinShadows();
+    /** How often `PlaceWindow` has been called for a window. */
+    #calls = new WeakMap<Meta.Window, number>();
+    /** The windows on their way to a monitor of another scale. */
+    #landings = new Landings();
+    /**
+     * Where the app was last told that a pin is, and where that is: its monitor, and its place on the
+     * stage. In the app's pixels the same place can be on another monitor. A pin that lay mostly over
+     * the side of one at 200 %, below the end of the smaller one beside it, was shown again on that
+     * one, half as large (D231).
+     */
+    #told = new Map<string, { x: number; y: number; on: number; at: { x: number; y: number } }>();
     /**
      * `spec/07` §1.3's scroll assist, at most one at a time.
      *
@@ -782,7 +734,7 @@ export class ShellService {
     #scroller: { window: Meta.Window; unmanaged: number; frame: ScrollFrame | null } | null = null;
 
     /** The pins on screen, known from their placement, for the pets to sit on (`spec/14` §4). */
-    #pins = new Map<Meta.Window, number>();
+    #pins = new Map<Meta.Window, PinSize>();
 
     /** Watches the app that announced its spool, so the announcement leaves with it. */
     #spoolWatch = 0;
@@ -794,6 +746,10 @@ export class ShellService {
     #packs: PetPacks | null;
     /** Stops `PetPacksChanged` following the packs. */
     #unwatchPacks: (() => void) | null = null;
+    /** The handler `MonitorsChanged` is sent from. */
+    #monitorsId = 0;
+    /** The handler that sees a window open. */
+    #mapId = 0;
 
     constructor(
         settings: Settings,
@@ -814,6 +770,10 @@ export class ShellService {
     export(): void {
         // Before the name is owned, so a card cannot map into an unwatched session.
         this.#focus.watch();
+        this.#mapId = global.window_manager.connect('map', (_shell, actor) => this.#opened(actor.meta_window));
+        // Its types have its signals, and not a `connect` that takes them.
+        const layout = Main.layoutManager as unknown as { connect(signal: string, run: () => void): number };
+        this.#monitorsId = layout.connect('monitors-changed', () => this.#monitorsChanged());
         this.#nameOwnerId = Gio.bus_own_name(
             Gio.BusType.SESSION,
             SHELL_BUS_NAME,
@@ -838,11 +798,43 @@ export class ShellService {
                     error('could not share the settings over the bus', e);
                 }
                 this.#unwatchPacks?.();
-                this.#unwatchPacks = this.#packs?.onChange(() => this.#exported?.emit_signal('PetPacksChanged', new GLib.Variant('()', []))) ?? null;
+                this.#unwatchPacks = this.#packs?.onChange(() => this.#tellPacksChanged()) ?? null;
             },
-            null,
+            // Settings may have been open since before the extension was on, when nobody
+            // answered its `GetPetPacks`. Told this, it asks again, and that reads the packs.
+            () => this.#tellPacksChanged(),
             () => error(`lost or could not acquire the bus name ${SHELL_BUS_NAME}`),
         );
+    }
+
+    /**
+     * A window of the app's that has just opened gets the keyboard if the user asked for it.
+     * Later than `map`, which Mutter says before it gives the keyboard itself, and outside any
+     * paint, since this can raise the window (D36).
+     */
+    #opened(window: Meta.Window | null): void {
+        if (window === null || !isAskedFor(window)) return;
+        global.compositor.get_laters().add(Meta.LaterType.BEFORE_REDRAW, () => {
+            if (this.#mapId !== 0 && isAlive(window)) this.#focus.give(window);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    /**
+     * A place on the stage is another one from here on, so no window is put back to one from
+     * before. And the app is told, which may not hear of it otherwise: a monitor that goes
+     * from 200 to 100 % in the layout where the stage has the monitors' pixels keeps its size
+     * there, and GDK has the same scale for it both times (D226).
+     */
+    #monitorsChanged(): void {
+        this.#landings.forget();
+        this.#told.clear();
+        for (const pin of this.#pins.values()) pin.forget();
+        this.#exported?.emit_signal('MonitorsChanged', new GLib.Variant('()', []));
+    }
+
+    #tellPacksChanged(): void {
+        this.#exported?.emit_signal('PetPacksChanged', new GLib.Variant('()', []));
     }
 
     /**
@@ -853,7 +845,12 @@ export class ShellService {
     destroy(): void {
         this.#unwatchPacks?.();
         this.#unwatchPacks = null;
+        if (this.#monitorsId !== 0) Main.layoutManager.disconnect(this.#monitorsId);
+        this.#monitorsId = 0;
+        if (this.#mapId !== 0) global.window_manager.disconnect(this.#mapId);
+        this.#mapId = 0;
         for (const abandon of [...drawableWaits]) abandon();
+        this.#landings.destroy();
         this.#focus.stop();
         this.#shadows.destroy();
         this.#endScroll();
@@ -924,11 +921,14 @@ export class ShellService {
                 if (format === 'png') offer = pngOffer(await readBytes(path));
                 else if (format === 'gif') offer = gifOffer(Gio.File.new_for_path(path).get_uri());
                 else throw new Error(`${path} is neither a PNG nor a GIF`);
-                St.Clipboard.get_default().set_content(
-                    St.ClipboardType.CLIPBOARD,
-                    offer.mime,
-                    new GLib.Bytes(offer.bytes),
-                );
+                // The array as it is, never a `GLib.Bytes` made or read here. GJS makes one
+                // for the call and lets go of it, so the clipboard holds the only reference
+                // and the next copy frees it. One of our own is held until the collector
+                // takes its wrapper, and the collector does not know its size: over 150
+                // reads of a 5.6 MB file, gjs 1.88 peaked at 166 MB this way, 275 MB with
+                // `new GLib.Bytes(...)` around the array and 894 MB reading a `GLib.Bytes`
+                // with `load_bytes_async`, which is the quicker of them on the main loop.
+                St.Clipboard.get_default().set_content(St.ClipboardType.CLIPBOARD, offer.mime, offer.bytes);
                 info(`clipboard set from ${path} as ${offer.mime} (${offer.bytes.length} bytes)`);
                 tellPets({ kind: 'copied' });
                 invocation.return_value(null);
@@ -1067,52 +1067,95 @@ export class ShellService {
         // slow to come is the one condition under which a placement misbehaved (D193).
         const asked = GLib.get_monotonic_time();
         const waited = (): number => Math.round((GLib.get_monotonic_time() - asked) / 1000);
-        whenDrawable(window, {
-            drawn: () => {
-                try {
-                    const ms = waited();
-                    if (ms >= SLOW_FIRST_FRAME_MS) {
-                        info(`placing ${role} at ${objectPath}: it drew ${ms} ms after it was asked about`);
-                    }
-                    const landed = this.#place(window, role, options);
-                    if (role === 'scroller') this.#trackScroller(window);
-                    if (role === 'pin') this.#trackPin(window);
-                    invocation.return_value(new GLib.Variant('((iiii))', [landed]));
-                } catch (e) {
-                    returnError(invocation, e);
-                }
-            },
+        const ends = {
             gone: () => returnError(invocation, windowGoneError(objectPath)),
+            stopped: () => returnError(invocation, new Error('the extension was turned off before the window drew')),
+        };
+        const attempt = (what: () => void) => (): void => {
+            try {
+                what();
+            } catch (e) {
+                returnError(invocation, e);
+            }
+        };
+        // The last call for a window is the one that holds. A card that has not drawn yet is
+        // asked for again when the next one comes, and Mutter runs what waits for its first
+        // frame from the newest to the oldest: of two captures in quick succession, the first
+        // one's card was put in the corner after all, under the other's. One that has been
+        // overtaken only says where the window is.
+        const call = (this.#calls.get(window) ?? 0) + 1;
+        this.#calls.set(window, call);
+        const overtaken = (): boolean => this.#calls.get(window) !== call;
+        // With the size it had before it was moved. A move does not change that, but one taken to a
+        // monitor of another scale can still read at the size it had on the first (GNOME 48 to 50).
+        const answer = (place: Rect, own: Size, { width, height }: Size): void => {
+            const [x, y] = this.#landedAt(objectPath, window, place, own);
+            invocation.return_value(new GLib.Variant('((iiii))', [[x, y, width, height]]));
+        };
+        whenDrawable(window, booleanOption(options, 'sticky') !== false, {
+            ...ends,
+            drawn: attempt(() => {
+                const ms = waited();
+                if (ms >= SLOW_FIRST_FRAME_MS) {
+                    info(`placing ${role} at ${objectPath}: it drew ${ms} ms after it was asked about`);
+                }
+                const monitors = allMonitors();
+                const now = frameOf(window, monitors);
+                // The caller's size, not Mutter's, when the caller offers one: see `#spotFor`.
+                const own = {
+                    width: numberOption(options, 'width') ?? now.width,
+                    height: numberOption(options, 'height') ?? now.height,
+                };
+                if (overtaken()) {
+                    answer(this.#landings.placeOf(window), own, now);
+                    return;
+                }
+                if (role === 'scroller') this.#trackScroller(window);
+                if (role === 'pin') this.#trackPin(window);
+                const { at, on } = this.#spotFor(objectPath, window, own, options, monitors);
+                const slideMs = numberOption(options, 'animate_ms') ?? 0;
+                this.#landings.place(window, { at, own, slideMs, on }, {
+                    ...ends,
+                    landed: place => attempt(() => {
+                        this.#settle(window, role, options);
+                        if (place.x !== at.x || place.y !== at.y) {
+                            info(
+                                `placed ${role} at ${place.x},${place.y} after asking for ` +
+                                `${at.x},${at.y}; Mutter clamped it`,
+                            );
+                        }
+                        answer(place, own, now);
+                    })(),
+                });
+            }),
             late: () => {
                 info(`not placing ${role} at ${objectPath}: it had not drawn after ${waited()} ms`);
                 returnError(invocation, notDrawnError(objectPath, waited()));
             },
-            stopped: () => returnError(invocation, new Error('the extension was turned off before the window drew')),
         });
     }
 
-    #place(
+    /**
+     * Where the caller wants a window of `size`, on the stage. All of this is in the app's pixels
+     * until the end (`layout.ts`, D226).
+     *
+     * The size is the caller's, not Mutter's, when the caller offers one. `get_frame_rect()`
+     * answers `0x0` for a window whose first buffer the compositor has not processed yet, and
+     * before D34 a card was placed at exactly that moment. Placing a zero-height window against
+     * the bottom edge put the card at `y = 1200` on a 1200 px display: correct arithmetic,
+     * wrong input. A window is only placed once it has drawn now (D193), but the division
+     * stands, and a pin that is zoomed is placed before its new size has come (D231): a GTK
+     * window is the size the client made it, so the client says so and the compositor answers
+     * where it ended up. Each half is asked only what it is in a position to know, which is the
+     * same division `place.ts` describes.
+     */
+    #spotFor(
+        objectPath: string,
         window: Meta.Window,
-        role: string,
+        size: Size,
         options: MonitorDict,
-    ): [number, number, number, number] {
-
-        // The caller's size, not Mutter's, when the caller offers one.
-        //
-        // `get_frame_rect()` answers `0x0` for a window whose first buffer the compositor
-        // has not processed yet, and before D34 a card was placed at exactly that moment.
-        // Placing a zero-height window against the bottom edge put the card at `y = 1200`
-        // on a 1200 px display: correct arithmetic, wrong input. A window is only placed
-        // once it has drawn now (D193), but the division stands: a GTK window is the size
-        // the client made it, so the client says so and the compositor answers where it
-        // ended up. Each half is asked only what it is in a position to know, which is the
-        // same division `place.ts` describes.
-        const frame = window.get_frame_rect();
-        const size = {
-            width: numberOption(options, 'width') ?? frame.width,
-            height: numberOption(options, 'height') ?? frame.height,
-        };
-
+        monitors: readonly MonitorInfo[],
+    ): { at: Rect; on?: number } {
         const explicitX = numberOption(options, 'x');
         const explicitY = numberOption(options, 'y');
 
@@ -1120,47 +1163,68 @@ export class ShellService {
         if (explicitX !== null && explicitY !== null) {
             target = { x: explicitX, y: explicitY };
         } else {
-            const workArea = Main.layoutManager.getWorkAreaForMonitor(placementMonitor(window, options));
+            const workArea = workAreaOf(placementMonitor(window, options), monitors);
             const edge = stringOption(options, 'edge') === 'right' ? 'right' : 'left';
             target = placeAtEdge(
-                { x: workArea.x, y: workArea.y, width: workArea.width, height: workArea.height },
+                workArea,
                 size,
                 edge,
                 numberOption(options, 'offset') ?? 0,
                 numberOption(options, 'inset') ?? 0,
             );
         }
+        const rect = { ...target, ...size };
+        const told = this.#told.get(objectPath);
+        if (told !== undefined && told.x === rect.x && told.y === rect.y) {
+            const unit = monitors[told.on]?.unit ?? 1;
+            return spotOn({ ...told.at, width: size.width * unit, height: size.height * unit }, told.on, monitors);
+        }
+        const screen = screenForWindow(rect, monitors);
+        const at = windowToStage(rect, monitors, screen);
+        // The monitors change and the screen is locked without the app's places of its pins changing.
+        // They still say which monitor is meant.
+        if (screen === undefined || !this.#pins.has(window)) return { at };
+        return spotOn(at, monitors.indexOf(screen), monitors);
+    }
 
-        // `user_op: false` -- this is the application placing its own furniture, not the
-        // user dragging a window, and the flag does not lift the clamp anyway.
-        const before = window.get_frame_rect();
-        window.move_frame(false, target.x, target.y);
-        slideActor(window, before, numberOption(options, 'animate_ms') ?? 0);
+    /**
+     * Where a window of `size` is, or is on its way to, as the app is told it, for its place on the
+     * stage. It is always a place on the window's own monitor, which the app goes by for the work
+     * area and the zoom.
+     */
+    #landedAt(objectPath: string, window: Meta.Window, place: Rect, { width, height }: Size): [number, number] {
+        const monitors = allMonitors();
+        const on = this.#landings.monitorOf(window);
+        const screen = monitors[on];
+        let { x, y } = windowToApp(place, monitors, screen);
+        // In the app's pixels that can be on another one. Then it is the nearest that is not.
+        if (screen !== undefined && screenForWindow({ x, y, width, height }, monitors) !== screen) {
+            const { rect, unit } = screen;
+            x = Math.max(rect.x, Math.min(x, rect.x + Math.trunc(rect.width / unit) - width));
+            y = Math.max(rect.y, Math.min(y, rect.y + Math.trunc(rect.height / unit) - height));
+        }
+        // A card is placed by an edge, and never by where it was told to be.
+        if (this.#pins.has(window) && monitors.some(({ unit }) => unit !== 1)) {
+            this.#told.set(objectPath, { x, y, on, at: { x: place.x, y: place.y } });
+        }
+        return [x, y];
+    }
+
+    /** What a window the app has placed is besides, once it is at its place. */
+    #settle(window: Meta.Window, role: string, options: MonitorDict): void {
         if (booleanOption(options, 'above') !== false) window.make_above();
         if (booleanOption(options, 'sticky') !== false) window.stick();
 
         // `spec/01` §5's "never focus-steal", checked at the one moment it is observable.
         this.#focus.check(`placing ${role}`);
 
-        // Read back, always. This is the return value the spec asks for and the reason
-        // the caller can stack accurately.
-        const landed = window.get_frame_rect();
         // A rect with no size is the rect of a window Mutter has not drawn, which it will
         // place again itself when it does: not where this one landed (D193). The wait
         // before this makes it unreachable, and the answer stays an error if it is not.
-        if (landed.width <= 0 || landed.height <= 0) {
-            throw new Error(
-                `${role} has no size yet (${landed.width}x${landed.height}), so where it ` +
-                'landed is not known',
-            );
+        const { width, height } = window.get_frame_rect();
+        if (width <= 0 || height <= 0) {
+            throw new Error(`${role} has no size yet (${width}x${height}), so where it landed is not known`);
         }
-        if (landed.x !== target.x || landed.y !== target.y) {
-            info(
-                `placed ${role} at ${landed.x},${landed.y} after asking for ` +
-                `${target.x},${target.y}; Mutter clamped it`,
-            );
-        }
-        return [landed.x, landed.y, landed.width, landed.height];
     }
 
     /**
@@ -1180,10 +1244,16 @@ export class ShellService {
         const window = findAppWindow(objectPath);
         if (window === null) throw noWindowError(objectPath);
 
+        const monitors = allMonitors();
+        const size = frameOf(window, monitors);
+        const unit = monitors[window.get_monitor()]?.unit ?? 1;
         const frame = window.get_frame_rect();
-        window.move_frame(false, frame.x + dx, frame.y + dy);
-        const landed = window.get_frame_rect();
-        return [landed.x, landed.y, landed.width, landed.height];
+        if (dx !== 0 || dy !== 0) {
+            this.#landings.leave(window);
+            window.move_frame(false, frame.x + dx * unit, frame.y + dy * unit);
+        }
+        const [x, y] = this.#landedAt(objectPath, window, this.#landings.placeOf(window), size);
+        return [x, y, size.width, size.height];
     }
 
     /**
@@ -1291,7 +1361,7 @@ export class ShellService {
      * > unique name is the app's well-known name owner for `StartScrollAssist`.
      *
      * The sender is on the invocation and nowhere else, and GJS only hands the invocation
-     * to an `*Async` method. The two calls that follow need no check of their own: they
+     * to an `*Async` method. The calls that follow need no check of their own: they
      * take a handle nobody else has been told.
      *
      * `step_px` is read and dropped. It was how far `ScrollStep` scrolled, and that went
@@ -1303,6 +1373,7 @@ export class ShellService {
         invocation: Gio.DBusMethodInvocation,
     ): void {
         const [[x, y, width, height], direction] = params;
+        const rect = toStage({ x, y, width, height }, allMonitors());
         if (!callerIsTheApp(invocation.get_sender())) {
             returnError(invocation, new Error('scroll assist is the app\'s to start'));
             return;
@@ -1322,7 +1393,7 @@ export class ShellService {
         const handle = ulidFrom(Date.now(), () => GLib.random_int_range(0, 32));
         const session = new ScrollSession(
             handle,
-            { x, y, width, height },
+            rect,
             direction as ScrollDirection,
             () => this.#endScroll(),
         );
@@ -1334,7 +1405,7 @@ export class ShellService {
             return;
         }
         this.#scroll = session;
-        tellPets({ kind: 'scrolling', active: true, rect: { x, y, width, height } });
+        tellPets({ kind: 'scrolling', active: true, rect });
         invocation.return_value(new GLib.Variant('(s)', [handle]));
     }
 
@@ -1354,6 +1425,25 @@ export class ShellService {
                 returnError(invocation, e);
             }
         })();
+    }
+
+    /**
+     * `TouchScrollAssist(handle)`: the session is still wanted, and nothing more. A
+     * scrolling capture from a live view grabs no frames, and the session's watchdog ends
+     * one left alone for thirty seconds. The app used to send a `GrabFrame` and delete the
+     * file, which repainted, read back and encoded the selection while the user was
+     * scrolling: 12.8 to 35.4 ms in one compositor callback (D140). Added without a
+     * protocol bump: an app calling it on an older extension gets `UnknownMethod`, and
+     * grabs as it did.
+     */
+    TouchScrollAssistAsync(params: [string], invocation: Gio.DBusMethodInvocation): void {
+        const session = this.#session(params[0]);
+        if (session === null) {
+            returnError(invocation, new Error(`no scroll assist at ${params[0]}`));
+            return;
+        }
+        session.touch();
+        invocation.return_value(null);
     }
 
     /**
@@ -1395,15 +1485,15 @@ export class ShellService {
 
     #trackPin(window: Meta.Window): void {
         if (this.#pins.has(window)) return;
-        this.#pins.set(window, window.connect('unmanaged', () => this.#forgetPin(window)));
+        this.#pins.set(window, new PinSize(window, this.#landings, () => this.#forgetPin(window)));
     }
 
     #forgetPin(window: Meta.Window): void {
-        const id = this.#pins.get(window);
-        if (id === undefined) return;
+        const pin = this.#pins.get(window);
+        if (pin === undefined) return;
         this.#pins.delete(window);
         try {
-            window.disconnect(id);
+            pin.destroy();
         } catch (e) {
             error('could not stop watching a pin', e);
         }
@@ -1866,18 +1956,26 @@ export class ShellService {
      * (`packWire.ts`). The extension reads the packs so that the Flatpak needs no
      * permission for them. Added without a protocol bump, like `SetUpdateOffered`: an app
      * calling it on an older extension gets `UnknownMethod`, and shows the five.
+     *
+     * With the pets off nothing has read the packs yet, so the first call reads them, and is
+     * answered when that is done.
      */
     GetPetPacksAsync(_params: [], invocation: Gio.DBusMethodInvocation): void {
         if (!callerIsTheApp(invocation.get_sender())) {
             returnError(invocation, new Error("the pet packs are the app's to ask for"));
             return;
         }
-        try {
-            const listing = this.#packs?.listing ?? { folder: '', pets: [], problems: [] };
-            invocation.return_value(new GLib.Variant('(s)', [wirePacks(listing)]));
-        } catch (e) {
-            returnError(invocation, e);
-        }
+        const answer = () => {
+            try {
+                const listing = this.#packs?.listing ?? { folder: '', pets: [], problems: [] };
+                invocation.return_value(new GLib.Variant('(s)', [wirePacks(listing)]));
+            } catch (e) {
+                returnError(invocation, e);
+            }
+        };
+        const reading = this.#packs?.whenRead() ?? null;
+        if (reading === null) answer();
+        else void reading.then(answer);
     }
 
     /** Settings' Open Pets Folder (D196): the user's packs' folder, made if missing, in the file manager. */
@@ -1902,7 +2000,7 @@ export class ShellService {
      */
     ShowRecordingFrame(rect: [number, number, number, number], visible: boolean): void {
         const [x, y, width, height] = rect;
-        this.#recording?.showFrame({ x, y, width, height }, visible);
+        this.#recording?.showFrame(toStage({ x, y, width, height }, allMonitors()), visible);
     }
 
     /**
@@ -1924,7 +2022,7 @@ export class ShellService {
         const scroller = this.#scroller;
         if (scroller === null) return;
         scroller.frame?.destroy();
-        scroller.frame = new ScrollFrame({ x, y, width, height });
+        scroller.frame = new ScrollFrame(toStage({ x, y, width, height }, allMonitors()));
         info(`the scrolling pill's selection is outlined: ${width}x${height} at ${x},${y}`);
     }
 
@@ -1937,14 +2035,16 @@ export class ShellService {
      * any session process can call, so the app resolves it rather than the extension
      * growing a D-Bus round trip. See `docs/spikes/15-monitor-metadata.md`.
      *
-     * Everything here is in stage/logical coordinates, per the single coordinate policy
-     * in `spec/01` §1: the extension never speaks physical pixels across the boundary.
+     * Everything here is in the app's pixels, per the single coordinate policy in `spec/01`
+     * §1: the extension never speaks physical pixels across the boundary. In Mutter's
+     * logical layout those are the stage's (`layout.ts`, D226).
      * `scale` is the fractional monitor scale (1.25 on the current target machine);
      * `geometry-scale` is Mutter's integer ceiling of it, and the two differ on any
      * fractionally scaled output -- which is why both are reported rather than one.
      */
     GetMonitors(): MonitorDict[] {
         const layout = Main.layoutManager;
+        const monitors = allMonitors();
         // No monitors (all outputs off, or mid-hotplug) is an empty list, not an error:
         // `currentMonitor()` has no monitor to answer with then.
         if (layout.monitors.length === 0) return [];
@@ -1956,7 +2056,9 @@ export class ShellService {
         const primaryIndex = layout.primaryIndex;
 
         return layout.monitors.map((monitor, index): MonitorDict => {
-            const workArea = layout.getWorkAreaForMonitor(index);
+            const known = monitors[index]!;
+            const geometry = toApp(known.rect, monitors);
+            const workArea = workAreaOf(index, monitors);
 
             // Snake case, and not optional. @girs types this as `geometryScale`, but at
             // runtime the property is `geometry_scale`: Shell's Monitor is a plain JS
@@ -1969,13 +2071,11 @@ export class ShellService {
 
             return {
                 'index': GLib.Variant.new_int32(index),
-                'x': GLib.Variant.new_int32(monitor.x),
-                'y': GLib.Variant.new_int32(monitor.y),
-                'width': GLib.Variant.new_int32(monitor.width),
-                'height': GLib.Variant.new_int32(monitor.height),
-                // A recording is cut out of its stream by this, and none started at 200 % where
-                // it said 2 of a stream that has one pixel for each of these (D228).
-                'scale': GLib.Variant.new_double(pictureScale(index, monitor)),
+                'x': GLib.Variant.new_int32(geometry.x),
+                'y': GLib.Variant.new_int32(geometry.y),
+                'width': GLib.Variant.new_int32(geometry.width),
+                'height': GLib.Variant.new_int32(geometry.height),
+                'scale': GLib.Variant.new_double(known.scale * known.unit),
                 'geometry-scale': GLib.Variant.new_int32(geometryScale),
                 'primary': GLib.Variant.new_boolean(index === primaryIndex),
                 'current': GLib.Variant.new_boolean(index === currentIndex),
@@ -2000,7 +2100,7 @@ function parseOptions(options: Record<string, GLib.Variant>): CaptureOptions {
     const rect = options['rect'];
     if (rect?.get_type_string() === '(iiii)') {
         const [x, y, width, height] = rect.deep_unpack() as [number, number, number, number];
-        if (width > 0 && height > 0) out.rect = { x, y, width, height };
+        if (width > 0 && height > 0) out.rect = toStage({ x, y, width, height }, allMonitors());
     }
 
     const action = options['action'];

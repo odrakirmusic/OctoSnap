@@ -14,9 +14,13 @@
 //! - [`signature`] turns a row into the two numbers the matcher compares.
 //! - [`align`] finds how far the page moved, and which rows refused to move with it.
 //! - [`Stitcher`] is the loop: push frames, get told what to do next, finish with an image.
+//! - [`write_png`] and [`write_png_whole`] are the PNG file of a picture: the stitched
+//!   one, and the app's exports and pasted pictures as well, so that how a file is
+//!   compressed is decided in one place.
 
 pub mod align;
 pub mod frame;
+pub mod picture;
 pub mod signature;
 pub mod stitcher;
 
@@ -26,6 +30,7 @@ mod testing;
 
 pub use align::{Fixed, Match};
 pub use frame::Frame;
+pub use picture::{write_png, write_png_whole};
 pub use signature::Signatures;
 pub use stitcher::{Direction, End, Limits, Next, Stitcher};
 

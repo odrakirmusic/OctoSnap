@@ -10,6 +10,7 @@
 mod actions;
 mod background;
 mod bundled;
+mod busy;
 mod capture_window;
 mod diagnostics;
 mod editor;
@@ -17,15 +18,19 @@ mod encode;
 mod first_frame;
 mod flow;
 mod gif_editor;
+mod give_back;
 mod handshake;
 mod history;
+mod icons;
 mod import;
 mod launcher;
+mod monitor;
 mod notify;
 mod ocr;
 mod pets;
 mod pin;
 mod prefs;
+mod programs;
 mod qao;
 mod recording;
 mod remote_settings;
@@ -37,6 +42,7 @@ mod settings;
 mod setup;
 mod shortcuts_dialog;
 mod update;
+mod warm;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -129,6 +135,13 @@ pub fn scroller() -> Option<SharedScroller> {
 }
 
 fn main() -> glib::ExitCode {
+    // First of all, before tracing and before anything can have started a thread: it writes
+    // the environment, which only a process of one thread may (D221).
+    let drivers = octosnap_sys::skip_unused_drivers();
+    if drivers == octosnap_sys::Drivers::Skipped {
+        programs::drivers_were_skipped();
+    }
+
     // `spec/10` §8 wants tracing in the journal. A D-Bus-activated service has its
     // stderr captured by systemd, so writing there is enough and avoids a journal
     // dependency this early. Reachable with: journalctl --user -t octosnap
@@ -142,18 +155,16 @@ fn main() -> glib::ExitCode {
     // the service runs; `RUST_LOG`, when set, is the environment asking and wins.
     //
     // And to a file of the app's own (`spec/11` M7's crash log, `diagnostics.rs`), which
-    // is what a report reads and what a sandboxed app can reach. The run marker is written
-    // here, before anything can go wrong, and a marker the last run left behind is how
-    // this one knows that run crashed.
-    let log_dir = diagnostics::directory();
-    let begun = diagnostics::begin(&log_dir, &diagnostics::stamp(&chrono::Local::now()));
-    let log_file = begun.as_ref().ok().and_then(|_| diagnostics::LogFile::open(&log_dir).ok());
+    // is what a report reads and what a sandboxed app can reach. From when the app has its
+    // name: until then this may be a second start, beside the app the file is of.
     {
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
         let from_environment = std::env::var_os("RUST_LOG").is_some();
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        let filter = std::env::var("RUST_LOG")
+            .ok()
+            .and_then(|directives| settings::log_filter(&directives))
+            .unwrap_or_else(settings::default_log_filter);
         let (filter, handle) = tracing_subscriber::reload::Layer::new(filter);
         tracing_subscriber::registry()
             .with(filter)
@@ -168,26 +179,16 @@ fn main() -> glib::ExitCode {
                     // did.
                     .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr())),
             )
-            .with(log_file.map(|file| {
+            .with(
                 tracing_subscriber::fmt::layer()
-                    .with_writer(move || file.clone())
+                    .with_writer(|| diagnostics::RunLog)
                     .with_target(false)
-                    .with_ansi(false)
-            }))
+                    .with_ansi(false),
+            )
             .init();
         settings::install_log_control(handle, from_environment);
     }
     diagnostics::install_panic_hook();
-    let crashed = match begun {
-        Ok(begun) => begun.crashed,
-        Err(e) => {
-            warn!(dir = %log_dir.display(), "no log file this run: {e}");
-            None
-        }
-    };
-    if let Some(crash) = &crashed {
-        warn!(log = %crash.display(), "the last run did not end cleanly; its log is kept");
-    }
 
     // In a Flatpak a new release can take the bus name over, which is how it starts in this
     // one's place after an update (D170, `update.rs`). Only the app's own sandbox may own the
@@ -228,6 +229,7 @@ fn main() -> glib::ExitCode {
             if config.debug() {
                 settings::apply_debug_logging(true);
             }
+            debug!(?drivers, "graphics drivers");
             {
                 let config = config.clone();
                 let was = std::cell::Cell::new(config.debug());
@@ -345,9 +347,16 @@ fn main() -> glib::ExitCode {
                 if let Some(pins) = crate::pins() {
                     open.extend(pins.open_paths());
                 }
+                // A recording under way has its twin already (D222).
+                open.extend(crate::recorder().map_or_else(Vec::new, |r| r.under_way()));
                 // A recording whose GIF is being written from its frames holds them until
                 // it is done, whether or not a window still shows it (D113).
                 open.extend(crate::recording::render::rendering());
+                // A text capture that waits for its language pack is read once that is here
+                // (D171).
+                open.extend(crate::capture_flow().and_then(|flow| flow.waits_to_read()));
+                // A background preset saved from an opened project has its picture there.
+                open.extend(crate::settings::background_files());
                 open
             });
             // `HIS-05` (D181): the captures read for search, and what was read deleted when
@@ -381,6 +390,9 @@ fn main() -> glib::ExitCode {
         }
 
         actions::register(app);
+        warm::register(app);
+        icons::register(app);
+        give_back::register();
         setup::register(app);
         update::register(app);
         update::start(app);
@@ -388,7 +400,7 @@ fn main() -> glib::ExitCode {
         background::register(app);
         prefs::refresh_autostart();
         handshake::run(app);
-        if let Some(crash) = &crashed {
+        if let Some(crash) = diagnostics::crashed() {
             diagnostics::offer_report(app, crash);
         }
         info!("service started, holding with no windows");
@@ -398,24 +410,25 @@ fn main() -> glib::ExitCode {
     // systemd stops the service the same way. Either is a clean end, and without these the
     // marker would outlive it and the next login would report a crash that never happened.
     // SIGINT is a developer's Ctrl+C in a terminal, which is not a crash either.
+    //
+    // Kept for a second one, which a logout sends as both of those happen: without the
+    // handler it would kill the process while the shutdown finishes a save.
     for signal in [SIGHUP, SIGINT, SIGTERM] {
         let app = app.clone();
         glib_unix::unix_signal_add_local(signal, move || {
             info!(signal, "asked to stop");
             app.quit();
-            glib::ControlFlow::Break
+            glib::ControlFlow::Continue
         });
     }
-    {
-        let log_dir = log_dir.clone();
-        app.connect_shutdown(move |_| {
-            info!("service stopping");
-            // A run handed to a new release ended cleanly then; the marker is the new one's.
-            if !update::handed_over() {
-                diagnostics::end(&log_dir);
-            }
-        });
-    }
+    app.connect_shutdown(|_| {
+        info!("service stopping");
+        editor::pending::finish_every_editor();
+        if let Some(recorder) = recorder() {
+            recorder.keep_at_the_end();
+        }
+        diagnostics::end_run();
+    });
 
     // Captures arrive as actions and never activate the app, so an activation is a person
     // opening it: from the app grid, or `octosnap` with no arguments. `spec/09` §1's
@@ -462,7 +475,11 @@ fn place_reading_pill(flow: SharedFlow, pill: Rc<ocr::pill::Pill>, rect: Option<
             }
         };
         pill.first_frame().await;
-        match flow.bridge().place_window(&path, "reader", &Placement::At { x, y }, 0).await {
+        match flow
+            .bridge()
+            .place_window(&path, "reader", &Placement::At { x, y, size: None }, 0)
+            .await
+        {
             Ok(landed) => debug!(?landed, "the reading indicator is on screen"),
             Err(e) => warn!("could not place the reading indicator: {e}"),
         }

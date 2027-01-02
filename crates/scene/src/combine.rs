@@ -347,7 +347,8 @@ mod tests {
         use crate::object::{Geometry, Object};
         let insertion = insert(scene, zone, at, width, height).expect("no insert");
         let file = "assets/a.png".to_owned();
-        let geometry = Geometry::Image { bounds: insertion.image, file };
+        let geometry =
+            Geometry::Image { bounds: insertion.image, file, orientation: Default::default() };
         let image = Object::new(scene.top_z(), 0, crate::style::Style::default(), geometry);
         let mut commands = vec![Command::Add(image)];
         commands.extend(insertion.edits);

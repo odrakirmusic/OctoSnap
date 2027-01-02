@@ -139,10 +139,16 @@ fn apply_ratio(width: i32, height: i32, ratio: f64) -> (i32, i32) {
     let (w, h) = (f64::from(width), f64::from(height));
     if h == 0.0 || w / h >= ratio {
         // Width dominates: derive the height from it.
-        (width, (w / ratio).round() as i32)
+        (width, side_beside(width, w / ratio))
     } else {
-        (((h * ratio).round()) as i32, height)
+        (side_beside(height, h * ratio), height)
     }
+}
+
+/// The side a ratio puts beside one of `side`. At least a pixel: a selection 100 times as
+/// wide as high, pulled in to 49, came to a height of nothing, and was gone.
+fn side_beside(side: i32, derived: f64) -> i32 {
+    if side > 0 { (derived.round() as i32).max(1) } else { 0 }
 }
 
 /// Builds a selection from a drag (`spec/03` §5.1).
@@ -183,8 +189,10 @@ pub fn rect_from_drag(
 
 /// Resizes by dragging a handle (`spec/03` §5.1).
 ///
-/// Corner handles keep the opposite corner fixed, edge handles the opposite edge. With
-/// `from_centre` the rect grows symmetrically about its own centre instead.
+/// Corner handles keep the opposite corner fixed, edge handles the opposite edge, on whichever
+/// side of it the pointer ends: dragging past it turns the rect over rather than producing a
+/// negative size. From the centre it is the opposite side that follows, and the one under the
+/// pointer stays there.
 #[must_use]
 pub fn resize_by_handle(
     rect: Rect,
@@ -193,50 +201,43 @@ pub fn resize_by_handle(
     modifiers: Modifiers,
     locked_ratio: Option<f64>,
 ) -> Rect {
-    let (mut left, mut top) = (rect.x, rect.y);
-    let (mut right, mut bottom) = (rect.x + rect.width, rect.y + rect.height);
-
-    if handle.moves_left() {
-        left = pointer.0;
-    }
-    if handle.moves_right() {
-        right = pointer.0;
-    }
-    if handle.moves_top() {
-        top = pointer.1;
-    }
-    if handle.moves_bottom() {
-        bottom = pointer.1;
-    }
-
-    // Dragging a handle past the opposite edge flips the rect rather than producing a
-    // negative size.
-    let mut out =
-        Rect::new(left.min(right), top.min(bottom), (right - left).abs(), (bottom - top).abs());
-
-    if modifiers.aspect_lock
-        && let Some(ratio) = locked_ratio
-    {
-        let (w, h) = apply_ratio(out.width, out.height, ratio);
-        // Grow away from the fixed edge so the anchor stays put.
-        if handle.moves_left() {
-            out.x -= w - out.width;
+    let across = handle.moves_left() || handle.moves_right();
+    let down = handle.moves_top() || handle.moves_bottom();
+    let sized = |width: i32, height: i32| -> (i32, i32) {
+        match locked_ratio {
+            Some(ratio) if modifiers.aspect_lock && ratio > 0.0 => match (across, down) {
+                (true, true) => apply_ratio(width, height, ratio),
+                // An edge has moved one side only, which sets the other. Growing the smaller
+                // one, as a corner does, left an edge that was pulled in where it was.
+                (true, false) => (width, side_beside(width, f64::from(width) / ratio)),
+                _ => (side_beside(height, f64::from(height) * ratio), height),
+            },
+            _ => (width, height),
         }
-        if handle.moves_top() {
-            out.y -= h - out.height;
-        }
-        out.width = w;
-        out.height = h;
-    }
+    };
 
     if modifiers.from_centre {
         let (cx, cy) = (rect.x + rect.width / 2, rect.y + rect.height / 2);
-        let half_w = (out.width.max(1)) / 2;
-        let half_h = (out.height.max(1)) / 2;
-        out = Rect::new(cx - half_w, cy - half_h, half_w * 2, half_h * 2);
+        let (w, h) = sized(
+            if across { (pointer.0 - cx).abs() * 2 } else { rect.width },
+            if down { (pointer.1 - cy).abs() * 2 } else { rect.height },
+        );
+        return Rect::new(cx - w / 2, cy - h / 2, w, h);
     }
 
-    out
+    // What is held still: the opposite corner, or the opposite edge's top or left end.
+    let fx = if handle.moves_left() { rect.x + rect.width } else { rect.x };
+    let fy = if handle.moves_top() { rect.y + rect.height } else { rect.y };
+    let (w, h) = sized(
+        if across { (pointer.0 - fx).abs() } else { rect.width },
+        if down { (pointer.1 - fy).abs() } else { rect.height },
+    );
+    Rect::new(
+        if across && pointer.0 < fx { fx - w } else { fx },
+        if down && pointer.1 < fy { fy - h } else { fy },
+        w,
+        h,
+    )
 }
 
 /// Clamps a selection inside one monitor.
@@ -259,7 +260,7 @@ pub fn clamp_to_monitor(rect: Rect, monitor: Rect) -> Rect {
 /// Which monitor a selection belongs to: the one containing the largest share of it.
 ///
 /// Used to decide the single monitor a selection is clamped to, and which monitor's
-/// toolbar and scale apply.
+/// toolbar and scale apply. The first of two that hold as much, as the overlay has it.
 #[must_use]
 pub fn dominant_monitor(rect: Rect, monitors: &[Rect]) -> Option<usize> {
     monitors
@@ -267,6 +268,8 @@ pub fn dominant_monitor(rect: Rect, monitors: &[Rect]) -> Option<usize> {
         .enumerate()
         .map(|(i, m)| (i, rect.overlap_area(*m)))
         .filter(|(_, area)| *area > 0)
+        // `max_by_key` keeps the last of equals.
+        .rev()
         .max_by_key(|(_, area)| *area)
         .map(|(i, _)| i)
 }
@@ -296,16 +299,21 @@ pub fn nudge(rect: Rect, direction: Direction, step: i32) -> Rect {
 /// 1 px, Ctrl+Shift by 10).
 ///
 /// A selection never shrinks below 1x1: `spec/03` §5.1 says 1x1 is legal, and zero is not
-/// a selection at all.
+/// a selection at all. With a locked ratio the other side follows, as it does for a typed
+/// size.
 #[must_use]
-pub fn resize_by_key(rect: Rect, direction: Direction, step: i32) -> Rect {
-    let (dw, dh) = match direction {
-        Direction::Left => (-step, 0),
-        Direction::Right => (step, 0),
-        Direction::Up => (0, -step),
-        Direction::Down => (0, step),
-    };
-    Rect::new(rect.x, rect.y, (rect.width + dw).max(1), (rect.height + dh).max(1))
+pub fn resize_by_key(
+    rect: Rect,
+    direction: Direction,
+    step: i32,
+    locked_ratio: Option<f64>,
+) -> Rect {
+    match direction {
+        Direction::Left => set_width(rect, rect.width - step, locked_ratio),
+        Direction::Right => set_width(rect, rect.width + step, locked_ratio),
+        Direction::Up => set_height(rect, rect.height - step, locked_ratio),
+        Direction::Down => set_height(rect, rect.height + step, locked_ratio),
+    }
 }
 
 /// Sets an exact width, anchored at the top-left (`spec/03` §5.1: "typing into the W/H
@@ -501,6 +509,42 @@ mod tests {
         assert_eq!(out.width, out.height);
     }
 
+    // D226: a drag is measured from its press, so the formula has to be right in one step.
+    #[test]
+    fn resizing_from_the_centre_keeps_the_edge_under_the_pointer() {
+        let rect = Rect::new(500, 300, 200, 200);
+        let at = |handle, pointer| resize_by_handle(rect, handle, pointer, ALT, None);
+        assert_eq!(at(Handle::Left, (300, 999)), Rect::new(300, 300, 600, 200));
+        assert_eq!(at(Handle::TopLeft, (300, 200)), Rect::new(300, 200, 600, 400));
+        assert_eq!(at(Handle::Right, (560, 0)), Rect::new(560, 300, 80, 200));
+        let odd = Rect::new(500, 300, 201, 99);
+        let out = resize_by_handle(odd, Handle::Bottom, (0, 420), ALT, None);
+        assert_eq!(out, Rect::new(500, 278, 201, 142));
+    }
+
+    #[test]
+    fn a_ratio_never_leaves_a_selection_with_nothing_one_way() {
+        let shift = Modifiers { aspect_lock: true, from_centre: false };
+        let thin = Rect::new(300, 500, 1000, 10);
+        assert_eq!(
+            resize_by_handle(thin, Handle::Right, (349, 505), shift, Some(100.0)),
+            Rect::new(300, 500, 49, 1)
+        );
+        assert_eq!(rect_from_drag((0, 0), (20, 0), shift, Some(100.0)), Rect::new(0, 0, 20, 1));
+    }
+
+    #[test]
+    fn a_locked_ratio_turned_over_holds_the_fixed_corner() {
+        let rect = Rect::new(500, 300, 200, 200);
+        let at =
+            |handle, pointer, ratio| resize_by_handle(rect, handle, pointer, SHIFT, Some(ratio));
+        assert_eq!(at(Handle::BottomRight, (300, 250), 1.0), Rect::new(300, 100, 200, 200));
+        assert_eq!(at(Handle::Right, (400, 0), 1.0), Rect::new(400, 300, 100, 100));
+        // An edge sets the other side, pulled in as well as out.
+        assert_eq!(at(Handle::Right, (600, 0), 1.0), Rect::new(500, 300, 100, 100));
+        assert_eq!(at(Handle::Top, (0, 400), 2.0), Rect::new(500, 400, 200, 100));
+    }
+
     // --- clamping and monitor choice ----------------------------------------
 
     #[test]
@@ -537,6 +581,12 @@ mod tests {
     }
 
     #[test]
+    fn the_first_of_two_monitors_holding_as_much_is_the_dominant_one() {
+        let monitors = [Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 2560, 1440)];
+        assert_eq!(dominant_monitor(Rect::new(1820, 100, 200, 100), &monitors), Some(0));
+    }
+
+    #[test]
     fn a_selection_on_no_monitor_has_no_dominant_one() {
         let monitors = [Rect::new(0, 0, 1536, 960)];
         assert_eq!(dominant_monitor(Rect::new(9000, 9000, 10, 10), &monitors), None);
@@ -549,15 +599,37 @@ mod tests {
         let rect = Rect::new(100, 100, 200, 200);
         assert_eq!(nudge(rect, Direction::Right, STEP), Rect::new(101, 100, 200, 200));
         assert_eq!(nudge(rect, Direction::Up, STEP_FAST), Rect::new(100, 90, 200, 200));
-        assert_eq!(resize_by_key(rect, Direction::Right, STEP), Rect::new(100, 100, 201, 200));
-        assert_eq!(resize_by_key(rect, Direction::Down, STEP_FAST), Rect::new(100, 100, 200, 210));
+        assert_eq!(
+            resize_by_key(rect, Direction::Right, STEP, None),
+            Rect::new(100, 100, 201, 200)
+        );
+        assert_eq!(
+            resize_by_key(rect, Direction::Down, STEP_FAST, None),
+            Rect::new(100, 100, 200, 210)
+        );
     }
 
     /// 1x1 is a legal selection per spec/03 §5.1; 0x0 is not, and shrinking must stop.
     #[test]
+    fn keyboard_resize_keeps_a_locked_ratio() {
+        let wide = Rect::new(0, 0, 1600, 900);
+        let ratio = Some(16.0 / 9.0);
+        assert_eq!(
+            resize_by_key(wide, Direction::Right, STEP_FAST, ratio),
+            Rect::new(0, 0, 1610, 906)
+        );
+        assert_eq!(
+            resize_by_key(wide, Direction::Down, STEP_FAST, ratio),
+            Rect::new(0, 0, 1618, 910)
+        );
+        let small = Rect::new(0, 0, 2, 1);
+        assert_eq!(resize_by_key(small, Direction::Left, STEP_FAST, ratio), Rect::new(0, 0, 1, 1));
+    }
+
+    #[test]
     fn keyboard_resize_stops_at_one_pixel() {
         let rect = Rect::new(100, 100, 1, 1);
-        let out = resize_by_key(rect, Direction::Left, STEP_FAST);
+        let out = resize_by_key(rect, Direction::Left, STEP_FAST, None);
         assert_eq!((out.width, out.height), (1, 1));
     }
 

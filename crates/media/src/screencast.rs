@@ -226,6 +226,9 @@ impl Session {
 pub fn resolve_serial(node: u32) -> Result<u64, ScreenCastError> {
     let output = std::process::Command::new("pw-cli")
         .args(["info", &node.to_string()])
+        // What the app may have told the Vulkan loader for itself goes to no program it
+        // starts (D221). This one draws nothing, but the rule has no exceptions to check.
+        .env_remove("VK_LOADER_DRIVERS_DISABLE")
         .output()
         .map_err(|e| {
             tracing::warn!("pw-cli could not be run: {e}");

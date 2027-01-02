@@ -15,10 +15,11 @@
 //! export by construction" needs no second code path for a document that has been rotated.
 //!
 //! So the base carries an [`Orientation`] -- one of the eight ways a rectangle can be laid
-//! down -- and everything else in the document is *moved*: every object's coordinates, the
-//! canvas, and the rect a §4.13 background laid out. Moving them is what keeps the rest of
-//! the editor from having to know this happened. A tool drawing an arrow after a rotate is
-//! drawing in the same document space it always was.
+//! down -- and so does each picture that was inserted ([`Geometry::Image`], D222). Everything
+//! else in the document is *moved*: every object's coordinates, the canvas, and the rect a
+//! §4.13 background laid out. Moving them is what keeps the rest of the editor from having to
+//! know this happened. A tool drawing an arrow after a rotate is drawing in the same document
+//! space it always was.
 
 use serde::{Deserialize, Serialize};
 
@@ -252,11 +253,7 @@ impl Mapping {
     pub fn base(self, base: &Base) -> Base {
         let (width, height) = (base.width * self.sx, base.height * self.sy);
         let (width, height) = if self.quarter % 2 == 1 { (height, width) } else { (width, height) };
-        let orientation = if self.mirrored {
-            base.orientation.mirror().turned(self.quarter)
-        } else {
-            base.orientation.turned(self.quarter)
-        };
+        let orientation = self.orientation(base.orientation);
         Base {
             file: base.file.clone(),
             width,
@@ -267,6 +264,14 @@ impl Mapping {
             scale: base.scale / self.length().max(f64::EPSILON),
             orientation,
         }
+    }
+
+    /// How a picture that lay as `was` lies afterwards: the capture, and each inserted one.
+    /// The turns go on first and then the mirror, the order [`Self::linear`] moves points in.
+    #[must_use]
+    const fn orientation(self, was: Orientation) -> Orientation {
+        let turned = was.turned(self.quarter);
+        if self.mirrored { turned.mirror() } else { turned }
     }
 
     /// Moves one object. Answers whether anything about it changed.
@@ -303,8 +308,13 @@ impl Mapping {
             Geometry::Ellipse { bounds }
             | Geometry::Spotlight { bounds, .. }
             | Geometry::Redact { bounds, .. }
-            | Geometry::Image { bounds, .. }
             | Geometry::Crop { canvas_rect: bounds } => move_bounds(bounds),
+            // An inserted picture is turned and mirrored with the document, as the capture
+            // is: moved by its bounds alone, a quarter turn squashed it into them.
+            Geometry::Image { bounds, orientation, .. } => {
+                move_bounds(bounds);
+                *orientation = self.orientation(*orientation);
+            }
             // The position moves and the *box* follows it: a text run's origin is its
             // top-left corner, which is a different corner after a turn.
             Geometry::Text { pos, font_size, width, tail, .. } => {
@@ -580,6 +590,89 @@ mod tests {
         assert_eq!(bounds, Bounds::new(800.0 - 40.0, 20.0, 30.0, 40.0));
         apply(&mut scene, Transform::FlipHorizontal);
         assert_eq!(scene.get(id), Some(&was));
+    }
+
+    fn picture(scene: &mut Scene, orientation: Orientation) -> crate::object::ObjectId {
+        let geometry = Geometry::Image {
+            bounds: Bounds::new(100.0, 50.0, 200.0, 80.0),
+            file: "a.png".to_owned(),
+            orientation,
+        };
+        let object = Object::new(0, 0, Style::default(), geometry);
+        let id = object.id;
+        scene.add(object);
+        id
+    }
+
+    fn lies(scene: &Scene, id: crate::object::ObjectId) -> (Bounds, Orientation) {
+        let Geometry::Image { bounds, orientation, .. } = scene.get(id).expect("gone").geometry
+        else {
+            panic!("not a picture")
+        };
+        (bounds, orientation)
+    }
+
+    /// Every way a picture can already lie, through every operation: each of its pixels ends
+    /// up where the operation moves the document point it was at.
+    #[test]
+    fn an_inserted_picture_turns_and_flips_with_what_is_around_it() {
+        use Transform::{FlipHorizontal, FlipVertical, RotateLeft, RotateRight};
+        let resize = Transform::Resize { width: 400.0, height: 900.0 };
+        // Where a pixel of the picture, as a fraction of it, is in the document.
+        let at = |(bounds, orientation): (Bounds, Orientation), u: f64, v: f64| {
+            let (width, height) = (bounds.width, bounds.height);
+            let (tw, th) = if orientation.swaps_axes() { (height, width) } else { (width, height) };
+            let inside = orientation.place(Point::new(u * tw, v * th), width, height);
+            Point::new(bounds.x + inside.x, bounds.y + inside.y)
+        };
+        for quarter in 0..4 {
+            for mirrored in [false, true] {
+                for transform in [RotateLeft, RotateRight, FlipHorizontal, FlipVertical, resize] {
+                    let start = Orientation { quarter, mirrored };
+                    let mut scene = scene();
+                    let id = picture(&mut scene, start);
+                    let before = lies(&scene, id);
+                    let mapping = Mapping::of(&scene, transform).expect("a mapping");
+                    apply(&mut scene, transform);
+                    let after = lies(&scene, id);
+                    for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.25, 0.75)] {
+                        let wanted = mapping.point(at(before, u, v));
+                        let got = at(after, u, v);
+                        assert!(
+                            (wanted.x - got.x).abs() < 1e-9 && (wanted.y - got.y).abs() < 1e-9,
+                            "{start:?} {transform:?}: {wanted:?} and not {got:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_turns_and_two_flips_leave_a_picture_as_it_was() {
+        let mut scene = scene();
+        let id = picture(&mut scene, Orientation::UPRIGHT);
+        let was = scene.get(id).cloned().expect("gone");
+        for _ in 0..4 {
+            apply(&mut scene, Transform::RotateRight);
+        }
+        assert_eq!(scene.get(id), Some(&was));
+        for flip in [Transform::FlipHorizontal, Transform::FlipVertical] {
+            apply(&mut scene, flip);
+            assert_ne!(scene.get(id), Some(&was), "{flip:?} changed nothing");
+            apply(&mut scene, flip);
+            assert_eq!(scene.get(id), Some(&was), "{flip:?} twice");
+        }
+    }
+
+    #[test]
+    fn a_picture_turned_and_then_flipped_lies_as_the_capture_does() {
+        let mut scene = scene();
+        let id = picture(&mut scene, Orientation::UPRIGHT);
+        apply(&mut scene, Transform::RotateRight);
+        apply(&mut scene, Transform::FlipHorizontal);
+        assert_eq!(lies(&scene, id).1, scene.base.orientation);
+        assert!(!scene.base.orientation.is_upright());
     }
 
     #[test]

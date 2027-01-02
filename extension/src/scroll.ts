@@ -14,10 +14,13 @@
  */
 
 import { type ScrollOptions, startScrollCapture } from './app.js';
+import { allMonitors } from './capture.js';
+import { toApp } from './layout.js';
 import { AreaOverlay } from './overlay/engine.js';
 import type { Settings } from './settings.js';
 import type { Rect } from './spool.js';
 import { info } from './log.js';
+import { tellFailed } from './notice.js';
 import { tellPets } from './pets/events.js';
 
 export interface ScrollCaptureOptions extends ScrollOptions {
@@ -38,6 +41,15 @@ export async function runScrollingCapture(
     settings: Settings,
     options: ScrollCaptureOptions = {},
 ): Promise<boolean> {
+    try {
+        return await selectAndScroll(settings, options);
+    } catch (e) {
+        tellFailed('scrolling', e);
+        throw e;
+    }
+}
+
+async function selectAndScroll(settings: Settings, options: ScrollCaptureOptions): Promise<boolean> {
     let rect: Rect;
     if (options.rect !== undefined) {
         rect = options.rect;
@@ -69,7 +81,7 @@ export async function runScrollingCapture(
     // assist, so the assist's own word came too late to tell that stream from another
     // program sharing the screen. They leave the selection, and the stream is OctoSnap's.
     tellPets({ kind: 'scrolling', active: true, rect });
-    startScrollCapture(rect, options);
+    startScrollCapture(toApp(rect, allMonitors()), options);
     info(`scrolling capture requested: ${rect.width}x${rect.height} at ${rect.x},${rect.y}`);
     return true;
 }

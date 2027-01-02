@@ -12,14 +12,18 @@
 //! it is ready for one.
 //!
 //! ```text
-//! pipewiresrc ! video/x-raw ! videorate max-rate=R ! videocrop ! videoconvert
+//! pipewiresrc ! video/x-raw,max-framerate=M ! videocrop ! videoconvert
 //!   ! video/x-raw,format=RGBA ! appsink max-buffers=1 drop=true
 //! ```
 //!
-//! `max-rate` drops and never duplicates, so a page standing still sends nothing -- which
-//! is the most useful thing it could say. The sink keeps one sample and replaces it, and
-//! nothing is copied until the loop asks for a frame: a frame it never asks for costs the
-//! compositor's copy and the crop, and nothing else.
+//! The stream is damage-driven, so a page standing still sends nothing -- which is the most
+//! useful thing it could say. `max-framerate` holds the compositor to about the rate asked
+//! for, and a frame it does not send it neither paints nor reads back (D215). There is no
+//! `videorate`: its `max-rate` was meant to drop and never duplicate, but a stream of no
+//! fixed rate made it settle on one of its own and repeat frames to keep it, 282 out for 150
+//! in. The sink keeps one sample and replaces it, and nothing is copied until the loop asks
+//! for a frame: a frame it never asks for costs the compositor's copy, the crop and the
+//! conversion to RGBA, and nothing else.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -30,8 +34,8 @@ use gst::prelude::*;
 use gst_video::prelude::*;
 use octosnap_core::geometry::Rect;
 
-use crate::gif::{GifPlan, GifSettings, PlanError, Size, StreamSource};
-use crate::pipeline::{GraphError, factory, int};
+use crate::gif::{GifPlan, GifSettings, PlanError, Size, StreamSource, live_stream_rate};
+use crate::pipeline::{GraphError, factory, int, source_caps};
 use crate::screencast::{ScreenCastError, Session};
 
 /// What can go wrong between a selection and a live view of it.
@@ -75,8 +79,9 @@ impl Live {
     /// Opens a session, records the monitor the selection is on with the pointer hidden,
     /// and plays a graph that keeps the newest frame of the selection.
     ///
-    /// `rate` caps how many frames a second are taken. On any failure the session is
-    /// stopped before the error is returned.
+    /// `rate` is about how many frames a second are wanted. The compositor is held near it
+    /// where [`live_stream_rate`] has a number to ask for, and every frame is taken where it
+    /// has none. On any failure the session is stopped before the error is returned.
     pub async fn open(
         connection: &gio::DBusConnection,
         source: &StreamSource,
@@ -87,7 +92,9 @@ impl Live {
         // crop of the monitor's stream, in physical pixels, rounded the way the compositor
         // rounds (D23). No scaling, no pointer, and a quality nobody reads.
         let settings = GifSettings { fps: rate.max(1), max_width: 0, quality: 100, cursor: false };
-        let plan = GifPlan::new(selection, source, settings)?;
+        let mut plan = GifPlan::new(selection, source, settings)?;
+        // Its own, and not a recording's: nothing here is played back at a rate.
+        plan.max_framerate = live_stream_rate(plan.fps, source.refresh);
         let mut session = Session::create(connection).await?;
         match Self::play(&mut session, &plan).await {
             Ok(played) => {
@@ -234,9 +241,8 @@ fn graph(plan: &GifPlan, node: u32) -> Result<Played, GraphError> {
     // another kind is not known to put its pixels in the same places.
     let system_memory = factory("capsfilter")?
         .create()
-        .property("caps", gst::Caps::builder("video/x-raw").build())
+        .property("caps", source_caps(plan.max_framerate)?)
         .build()?;
-    let rate = factory("videorate")?.create().property("max-rate", int(plan.fps)?).build()?;
     let crop = factory("videocrop")?
         .create()
         .property("left", int(plan.crop.left)?)
@@ -276,7 +282,7 @@ fn graph(plan: &GifPlan, node: u32) -> Result<Played, GraphError> {
 
     let pipeline = gst::Pipeline::builder().name("octosnap-live").build();
     let sink_element = sink.upcast_ref::<gst::Element>();
-    let elements = [&src, &system_memory, &rate, &crop, &convert, sink_element];
+    let elements = [&src, &system_memory, &crop, &convert, sink_element];
     pipeline.add_many(elements)?;
     gst::Element::link_many(elements)?;
     Ok(Played { pipeline, newest, serial })

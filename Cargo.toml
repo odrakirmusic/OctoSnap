@@ -10,14 +10,16 @@ members = [
     "crates/media",
     "crates/stitch",
     "crates/ocr",
+    "crates/sys",
 ]
-# The fuzzers are a workspace of their own, built with a nightly compiler (D174).
-exclude = ["fuzz"]
+# The fuzzers are a workspace of their own, built with a nightly compiler (D174). vendor/ is
+# somebody else's code, kept as they published it (D212).
+exclude = ["fuzz", "vendor"]
 
 [workspace.package]
-version = "0.1.18"
+version = "0.1.19"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.94"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/odrakirmusic/OctoSnap"
 authors = ["OctoSnap contributors"]
@@ -30,6 +32,52 @@ authors = ["OctoSnap contributors"]
 [profile.dev.package."*"]
 opt-level = 3
 
+# What is packaged: Meson builds this one, and so the Flatpak does (D213). The whole
+# program is optimised at once and in one piece. A full build takes about as long as with
+# `release`, but a rebuild after an edit takes about three times as long, since the whole
+# program is optimised again. It is for that reason not `release`: that one is rebuilt with
+# every day (`scripts/install-dev.sh`). `panic` stays unwinding, which the code relies on.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
+# For size and not speed: the command line, the GTK, GLib and GStreamer bindings, the
+# download client with its TLS, and the log's formatting, which hand their work to C or to
+# the network. 0.66 MB of the two binaries (D213). The rule is which crates are cold, not
+# which are hot, so that one added later is optimised for speed until somebody says
+# otherwise. A generic function is optimised as the crate that calls it, which is why the
+# application is not here: with it at "s", a PNG took four times as long to write.
+[profile.dist.package]
+octosnap-cli = { opt-level = "s" }
+octosnap-shell = { opt-level = "s" }
+gtk4 = { opt-level = "s" }
+gdk4 = { opt-level = "s" }
+gsk4 = { opt-level = "s" }
+libadwaita = { opt-level = "s" }
+gio = { opt-level = "s" }
+glib = { opt-level = "s" }
+pango = { opt-level = "s" }
+gdk-pixbuf = { opt-level = "s" }
+graphene-rs = { opt-level = "s" }
+cairo-rs = { opt-level = "s" }
+gstreamer = { opt-level = "s" }
+gstreamer-base = { opt-level = "s" }
+gstreamer-app = { opt-level = "s" }
+gstreamer-video = { opt-level = "s" }
+clap = { opt-level = "s" }
+clap_builder = { opt-level = "s" }
+ureq = { opt-level = "s" }
+ureq-proto = { opt-level = "s" }
+rustls = { opt-level = "s" }
+rustls-webpki = { opt-level = "s" }
+ring = { opt-level = "s" }
+http = { opt-level = "s" }
+httparse = { opt-level = "s" }
+tracing-subscriber = { opt-level = "s" }
+
+# crates/sys is the one crate with lints of its own: it may hold unsafe code, in two functions
+# (D221).
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
@@ -40,3 +88,10 @@ missing_debug_implementations = "warn"
 unwrap_used = "warn"
 expect_used = "warn"
 todo = "warn"
+
+# rten runs the text recogniser's models. This is its release from crates.io with three things
+# changed, which halve the work of reading a page of text; vendor/README.md has the reasons, and
+# what to do when rten is updated (D212). A version here that is not the one crates/ocr asks for
+# is ignored by cargo with a warning, and all three are gone.
+[patch.crates-io]
+rten = { path = "vendor/rten" }

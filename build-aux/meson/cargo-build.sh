@@ -10,6 +10,10 @@
 # `cargo build` in the same tree never share or overwrite each other's artefacts. Offline
 # builds (the Flatpak's) are Cargo's own business: CARGO_HOME's config.toml and
 # CARGO_NET_OFFLINE come from the environment the builder sets.
+#
+# Meson's `release` is Cargo's `dist` profile: `release` with the whole program optimised at
+# once, which is what gets packaged (D213). `cargo build --release` in the checkout stays
+# the quicker build it was.
 set -eu
 CARGO="$1"
 SOURCE="$2"
@@ -18,9 +22,11 @@ PROFILE="$4"
 OUT="$5"
 
 if [ "$PROFILE" = release ]; then
-  FLAGS=--release
+  FLAGS='--profile dist'
+  BUILT=dist
 else
   FLAGS=
+  BUILT=debug
 fi
 
 # --locked: the lock file is the one the Flatpak's vendored sources were generated from,
@@ -31,5 +37,5 @@ fi
   --target-dir "$TARGET" \
   -p octosnap-app -p octosnap-cli
 
-cp "$TARGET/$PROFILE/octosnap-app" "$OUT/octosnap-app"
-cp "$TARGET/$PROFILE/octosnap" "$OUT/octosnap"
+cp "$TARGET/$BUILT/octosnap-app" "$OUT/octosnap-app"
+cp "$TARGET/$BUILT/octosnap" "$OUT/octosnap"

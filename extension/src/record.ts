@@ -15,6 +15,8 @@
 
 import GLib from 'gi://GLib';
 import { armRecord, cancelRecord, notifyRecord } from './app.js';
+import { allMonitors } from './capture.js';
+import { toApp } from './layout.js';
 import type { GifOverrides } from './recordChoices.js';
 import type { DesktopIcons } from './desktop.js';
 import { AreaOverlay } from './overlay/engine.js';
@@ -22,6 +24,7 @@ import { Countdown } from './overlay/countdown.js';
 import type { Settings } from './settings.js';
 import type { Rect } from './spool.js';
 import { info } from './log.js';
+import { tellFailed, tellUndelivered } from './notice.js';
 import { tellPets } from './pets/events.js';
 
 export interface RecordOptions {
@@ -62,6 +65,19 @@ export async function runRecording(
     settings: Settings,
     desktopIcons: DesktopIcons,
     options: RecordOptions = {},
+): Promise<boolean> {
+    try {
+        return await selectAndRecord(settings, desktopIcons, options);
+    } catch (e) {
+        tellFailed('recording', e);
+        throw e;
+    }
+}
+
+async function selectAndRecord(
+    settings: Settings,
+    desktopIcons: DesktopIcons,
+    options: RecordOptions,
 ): Promise<boolean> {
     const requestedAt = GLib.get_monotonic_time();
     // --- decide the rectangle ---------------------------------------------------
@@ -104,7 +120,8 @@ export async function runRecording(
     // hidden, so the discarded frames the armed stream produces are already the screen the
     // recording will show -- it is the first *kept* frame that matters, but a stream that
     // never sees the icons cannot leak one.
-    armRecord(rect, options.gif);
+    const forApp = toApp(rect, allMonitors());
+    armRecord(forApp, options.gif);
     // The pets walk out of the area while the numbers count (`pets/crew.ts`): a
     // recording is the one capture they would otherwise be in.
     tellPets({ kind: 'recording-soon', rect, countdownMs: settings.recordCountdown * 1000 });
@@ -130,7 +147,10 @@ export async function runRecording(
     // Any pet still inside goes now, before the first frame is kept.
     tellPets({ kind: 'recording', rect });
     const pending = holdForApp(rect, desktopIcons);
-    notifyRecord(rect, options.gif, () => giveUp(pending, 'the app did not take the recording'));
+    notifyRecord(forApp, options.gif, e => {
+        tellUndelivered('recording', e);
+        giveUp(pending, 'the app did not take the recording');
+    });
     info(`recording requested: ${rect.width}x${rect.height} at ${rect.x},${rect.y}`);
     return true;
 }

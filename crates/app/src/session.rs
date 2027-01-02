@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! D161: the end of the session, from the session manager, for an update of the extension
-//! that the copy GNOME Shell is running must not see.
+//! that the copy GNOME Shell is running must not see, and for the marks in an editor that is
+//! still open (D222).
 //!
 //! GNOME Shell turns the extension off at every lock and on again at the unlock, with the
 //! code it imported at login and the stylesheet and schema it reads from the folder then.
@@ -10,6 +11,9 @@
 //! the copy when the session manager says the session is ending: past the point where a
 //! logout can still be cancelled, and before GNOME Shell ends, since the session manager
 //! waits for the app's answer. The next login loads the new copy.
+//!
+//! An open editor needs the same moment. Its picture is drawn by GTK, and GTK ends the
+//! process as soon as GNOME Shell is gone, before any handler of the app's runs.
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -19,7 +23,7 @@ use std::rc::Rc;
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 const NAME: &str = "org.gnome.SessionManager";
 const PATH: &str = "/org/gnome/SessionManager";
@@ -62,6 +66,30 @@ pub fn waiting() -> Option<String> {
     })
 }
 
+/// Registers with the session manager, if nothing has yet, so that the session's end finds
+/// the app listening: what the open editors hold is kept then. Called by each editor as it
+/// opens. A nested shell has no session manager, and there is nothing to say about that.
+pub fn watch_the_end(app: &adw::Application) {
+    let Some(connection) = app.dbus_connection() else { return };
+    let free = PLACE.with(|place| {
+        let mut place = place.borrow_mut();
+        let free = place.is_none();
+        if free {
+            *place = Some(Place::Asking(None));
+        }
+        free
+    });
+    if !free {
+        return;
+    }
+    glib::spawn_future_local(async move {
+        match take_place(&connection).await {
+            Ok(client) => info!(client, "registered with the session manager for its end"),
+            Err(why) => debug!("no word of the session's end: {why}"),
+        }
+    });
+}
+
 /// Has `write` run when the session ends, for an update to `version`. Registers with the
 /// session manager the first time; a later call puts its update in the place of the one
 /// that was waiting.
@@ -74,6 +102,10 @@ pub async fn write_at_end(
     version: &str,
     write: Write,
 ) -> Result<(), String> {
+    // An editor's question may be out. Its answer says whether there is an end to write at.
+    while PLACE.with(|place| matches!(*place.borrow(), Some(Place::Asking(None)))) {
+        glib::timeout_future(std::time::Duration::from_millis(20)).await;
+    }
     let update = (version.to_owned(), Rc::new(write));
     let ask = PLACE.with(|place| {
         let mut place = place.borrow_mut();
@@ -92,28 +124,30 @@ pub async fn write_at_end(
         info!(version, "the update that waits for the session's end is now this one");
         return Ok(());
     }
-    match register(connection).await {
-        Ok((path, signals)) => {
-            PLACE.with(|place| {
-                let mut place = place.borrow_mut();
-                let update = match place.take() {
-                    Some(Place::Asking(update)) => update,
-                    _ => None,
-                };
-                *place = Some(Place::Client { update, _signals: signals });
-            });
-            info!(
-                version,
-                client = path,
-                "registered with the session manager: the update is written when the session ends"
-            );
-            Ok(())
-        }
-        Err(why) => {
-            PLACE.with(|place| *place.borrow_mut() = None);
-            Err(why)
-        }
-    }
+    let client = take_place(connection).await?;
+    info!(
+        version,
+        client, "registered with the session manager: the update is written when the session ends"
+    );
+    Ok(())
+}
+
+/// Turns [`Place::Asking`] into [`Place::Client`], with whatever has come to wait in it, or
+/// back into none. Answers with the client's path.
+async fn take_place(connection: &gio::DBusConnection) -> Result<String, String> {
+    let registered = register(connection).await;
+    PLACE.with(|place| {
+        let mut place = place.borrow_mut();
+        let was = place.take();
+        registered.map(|(path, signals)| {
+            let update = match was {
+                Some(Place::Asking(update)) => update,
+                _ => None,
+            };
+            *place = Some(Place::Client { update, _signals: signals });
+            path
+        })
+    })
 }
 
 /// `RegisterClient`, and the subscription to what the session manager then says to the
@@ -164,14 +198,15 @@ fn heard(connection: &gio::DBusConnection, path: &str, signal: &str) {
             info!("the session may end");
             glib::spawn_future_local(async move { respond(&connection, &path).await });
         }
-        // Past the point where it can be cancelled: the copy, then the answer, which the
-        // session manager waits for before it goes on.
+        // Past the point where it can be cancelled: what the editors hold, the copy, then
+        // the answer, which the session manager waits for before it goes on.
         "EndSession" => {
             let update = PLACE.with(|place| match place.borrow_mut().as_mut() {
                 Some(Place::Client { update, .. }) => update.take(),
                 _ => None,
             });
             glib::spawn_future_local(async move {
+                crate::editor::pending::finish_every_editor_first().await;
                 if let Some((version, write)) = update {
                     info!(version, "the session is ending: writing the update that waited for it");
                     write().await;
@@ -179,7 +214,7 @@ fn heard(connection: &gio::DBusConnection, path: &str, signal: &str) {
                 respond(&connection, &path).await;
             });
         }
-        "CancelEndSession" => info!("the session goes on, and the update waits for its end"),
+        "CancelEndSession" => info!("the session goes on, and what waits for its end waits on"),
         // The last word: the session manager asks its clients to go.
         "Stop" => {
             info!("the session manager asks the app to quit");

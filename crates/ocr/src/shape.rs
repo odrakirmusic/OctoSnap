@@ -7,6 +7,7 @@
 //! > paragraphs: lines are grouped by vertical gap (> 1.4 x line height starts a new
 //! > paragraph); within a paragraph lines are joined with spaces.
 
+use crate::direction;
 use crate::{Bounds, Word};
 
 /// `spec/07` §2.1's number: a gap wider than this many line heights starts a paragraph.
@@ -21,7 +22,8 @@ pub const PARAGRAPH: f64 = 1.4;
 /// box has no business claiming a short one just because it covers all of it.
 const SHARE: f64 = 0.5;
 
-/// One row of text: every box the detector put on it, read left to right.
+/// One row of text: every box the detector put on it, in the order they are read, which is
+/// left to right unless the row is Arabic (D220).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Line {
     pub text: String,
@@ -117,9 +119,10 @@ pub fn shape(words: Vec<Word>) -> Shaped {
     Shaped { paragraphs: paragraphs(lines) }
 }
 
-/// The boxes in rows, each row read left to right, in the order their first boxes come
+/// The boxes in rows, each row from left to right, in the order their first boxes come
 /// top to bottom: [`rows`] with the boxes kept, for what has to know where each one is
-/// (`sensitive`, `live`).
+/// (`sensitive`, `live`). A row of Arabic is not turned round here: `sensitive` counts from
+/// the left, and `live` asks [`direction`] itself.
 pub(crate) fn rows_of(words: &[Word]) -> Vec<Vec<&Word>> {
     let mut sorted: Vec<&Word> =
         words.iter().filter(|w| !w.bounds.is_empty() && !w.text.trim().is_empty()).collect();
@@ -147,7 +150,8 @@ pub(crate) fn rows_of(words: &[Word]) -> Vec<Vec<&Word>> {
         .collect()
 }
 
-/// Boxes that share enough rows to be the same line of type, joined left to right.
+/// Boxes that share enough rows to be the same line of type, joined in the order they are
+/// read: left to right, or as [`direction`] says for a row with Arabic in it (D220).
 ///
 /// Always with a single space, even where the boxes nearly touch. A detector splits a line
 /// where the ink stops, so the gap it split at may be a word space, a tab stop or a table
@@ -173,13 +177,24 @@ fn rows(words: Vec<Word>) -> Vec<Line> {
             }
         }
     }
-    lines
+    for row in &mut lines {
+        row.sort_by_key(|word| word.bounds.left());
+    }
+    let rows: Vec<Vec<&Word>> = lines.iter().map(|row| row.iter().collect()).collect();
+    direction::read(&rows)
         .into_iter()
+        .zip(&rows)
         .zip(spans)
-        .map(|(mut row, bounds)| {
-            row.sort_by_key(|word| word.bounds.left());
-            let text = row.into_iter().map(|word| word.text).collect::<Vec<_>>().join(" ");
-            Line { text, bounds }
+        .map(|((read, row), bounds)| {
+            let texts: Vec<String> = match read {
+                Some(boxes) => boxes
+                    .iter()
+                    .flat_map(|(_, words)| words)
+                    .map(|word| word.iter().map(|(_, c)| c).collect())
+                    .collect(),
+                None => row.iter().map(|word| word.text.clone()).collect(),
+            };
+            Line { text: texts.join(" "), bounds }
         })
         .collect()
 }
@@ -291,6 +306,83 @@ mod tests {
             word("two", 100, 99, 30, INK),
         ]);
         assert_eq!(shaped.text(Breaks::Keep), "one two three");
+    }
+
+    /// D220: the model says a line from its left end, so what it says of an Arabic one is
+    /// backwards, and this is where that stops.
+    #[test]
+    fn a_page_of_arabic_is_copied_as_it_is_read() {
+        let shaped = shape(page(&[
+            (100, "ماظن ىلع ةشاشلا طاقتلال قيبطت"),
+            (120, ".ليغشتلا دعأو OctoSnap 0.1.17 تّبث .Linux"),
+            (160, "؟ةعباتملا ديرت له"),
+        ]));
+        let first = "تطبيق لالتقاط الشاشة على نظام";
+        let second = "Linux. ثبّت OctoSnap 0.1.17 وأعد التشغيل.";
+        assert_eq!(shaped.text(Breaks::Join), format!("{first} {second}\n\nهل تريد المتابعة؟"));
+        assert_eq!(shaped.first_line(), Some(first));
+    }
+
+    /// A page in two languages: a line of one in the other is turned where it has to be, and
+    /// nothing else is.
+    #[test]
+    fn a_page_with_both_scripts_turns_the_arabic_and_only_that() {
+        let shaped = shape(page(&[
+            (100, "How to say it (in Arabic), 1. to 3."),
+            (120, "Hello: ابحرم"),
+            (140, "The word (مالس) means peace."),
+            (160, "ًاركش :Thanks"),
+            (180, "«?حيحص اذه له»"),
+        ]));
+        assert_eq!(
+            shaped.text(Breaks::Keep),
+            "How to say it (in Arabic), 1. to 3.\nHello: مرحبا\nThe word (سلام) means peace.\n\
+             Thanks: شكراً\n«هل هذا صحيح?»"
+        );
+    }
+
+    /// A web page that says nothing about its direction, and a line of code: both run from
+    /// the left, and only what is Arabic in them is turned.
+    #[test]
+    fn arabic_that_is_laid_out_from_the_left_is_read_from_there() {
+        let shaped = shape(page(&[
+            (100, "ةغل ربتعت Python تاغللا لهسأ نم."),
+            (120, "ةخسن رفوتت Linux عقوملا ىلع"),
+            (180, "total = 0 # عومجملا"),
+        ]));
+        assert_eq!(
+            shaped.text(Breaks::Keep),
+            "تعتبر لغة Python من أسهل اللغات.\nتتوفر نسخة Linux على الموقع\n\ntotal = 0 # المجموع"
+        );
+    }
+
+    /// The model says the dash of an empty cell as an Arabic letter.
+    #[test]
+    fn an_empty_cell_turns_no_row_of_a_table() {
+        let shaped = shape(vec![
+            word("5", 10, 100, 8, INK),
+            word("ـ", 100, 100, 8, INK),
+            word("12.50", 200, 100, 40, INK),
+        ]);
+        assert_eq!(shaped.text(Breaks::Keep), "5 ـ 12.50");
+    }
+
+    /// A form in Arabic: the label is on the right, and the value has a box of its own. The
+    /// two buttons are in no column of it, and stand as they stood.
+    #[test]
+    fn a_row_of_boxes_is_read_from_the_right_on_a_page_in_arabic() {
+        let shaped = shape(vec![
+            word("079-123-4567", 10, 100, 120, INK),
+            word(":فتاهلا مقر", 300, 101, 100, INK),
+            word("John Smith", 10, 120, 100, INK),
+            word(":مسالا", 340, 121, 60, INK),
+            word("Save", 10, 140, 40, INK),
+            word("Cancel", 60, 140, 60, INK),
+        ]);
+        assert_eq!(
+            shaped.text(Breaks::Keep),
+            "رقم الهاتف: 079-123-4567\nالاسم: John Smith\nSave Cancel"
+        );
     }
 
     #[test]

@@ -12,12 +12,16 @@ use std::time::Duration;
 
 use adw::prelude::*;
 
+use octosnap_core::Rect;
 use octosnap_media::text;
 
 use crate::first_frame::FirstFrame;
 
 /// `spec/09` §3: the controls fade in over 150 ms.
 const APPEAR_MS: u32 = 150;
+
+/// The gap between the recorded rectangle and the controls.
+const GAP: i32 = 8;
 
 /// The recorder's on-screen controls. Owns one undecorated window.
 #[derive(Debug)]
@@ -113,6 +117,13 @@ impl Pill {
         Some(format!("{base}/window/{}", self.window.id()))
     }
 
+    /// The size it wants, asked of GTK for the reason `ocr::pill` gives.
+    #[must_use]
+    pub fn size(&self) -> (i32, i32) {
+        let natural = |orientation| self.window.measure(orientation, -1).1;
+        (natural(gtk::Orientation::Horizontal), natural(gtk::Orientation::Vertical))
+    }
+
     /// The window, so the confirmation dialog has a parent to present on.
     #[must_use]
     pub fn window(&self) -> &gtk::ApplicationWindow {
@@ -136,5 +147,157 @@ impl Drop for Pill {
         // A pill dropped without `close` -- the controller was torn down -- must not leave
         // a window behind.
         self.window.destroy();
+    }
+}
+
+/// Where the controls go for a recording of `rect`. The first of `work_areas` is the one of the
+/// monitor it is on.
+///
+/// Under it, else over it, else beside it, where all of them is on that monitor; else on
+/// another one, as near to that as they can be. They were asked for under it always, for the
+/// compositor to keep on the screen, and what it keeps a window on is the box around every
+/// monitor: below an area at the foot of the shorter of two there is nothing that shows them
+/// (D229). On a single monitor it held them at the foot of the area, in the recording, with room
+/// over it. What is recorded has no outside if it is all there is. Then they are in its corner,
+/// since a recording nobody can stop is worse than one with its controls in it.
+#[must_use]
+pub fn spot(rect: Rect, pill: (i32, i32), work_areas: &[Rect]) -> (i32, i32) {
+    let (width, height) = pill;
+    let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
+    // Where they would be on each side, and whether that side is one of the upright two.
+    let sides = [
+        (rect.x, bottom + GAP, true),
+        (rect.x, rect.y - GAP - height, true),
+        (right + GAP, bottom - height, false),
+        (rect.x - GAP - width, bottom - height, false),
+    ];
+    let along = |want: i32, from: i32, room: i32| want.min(from + room).max(from);
+    for (nth, area) in work_areas.iter().enumerate() {
+        let free = sides.iter().filter_map(|&(want_x, want_y, upright)| {
+            let x = along(want_x, area.x, area.width - width);
+            let y = along(want_y, area.y, area.height - height);
+            let beyond = if upright {
+                y >= bottom || y + height <= rect.y
+            } else {
+                x >= right || x + width <= rect.x
+            };
+            let whole = i64::from(width) * i64::from(height);
+            if !beyond || Rect::new(x, y, width, height).overlap_area(*area) != whole {
+                return None;
+            }
+            // Where it is, a side without room for the whole gap comes after the others. On
+            // another monitor it is the nearest: that one can begin further off than the gap,
+            // after a bar, a dock, or the space the other layout leaves at 200 % (D226).
+            let (aside, off) = (want_x.abs_diff(x), want_y.abs_diff(y));
+            let moved = match (nth, upright) {
+                (0, true) => off,
+                (0, false) => aside,
+                _ => aside + off,
+            };
+            Some((moved, (x, y)))
+        });
+        if let Some((_, place)) = free.min_by_key(|&(moved, _)| moved) {
+            return place;
+        }
+    }
+    match work_areas.first() {
+        Some(area) => {
+            (along(rect.x, area.x, area.width - width), (area.y + area.height - height).max(area.y))
+        }
+        None => (rect.x, bottom + GAP),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PILL: (i32, i32) = (160, 44);
+    /// A laptop's panel under GNOME's bar, and a taller screen on its right.
+    const PANEL: Rect = Rect::new(0, 32, 1920, 1048);
+    const TALLER: Rect = Rect::new(1920, 0, 2560, 1440);
+
+    #[test]
+    fn the_controls_are_under_the_area() {
+        assert_eq!(spot(Rect::new(200, 150, 320, 240), PILL, &[PANEL]), (200, 398));
+        // And still on the screen beside its edge.
+        assert_eq!(spot(Rect::new(1820, 150, 100, 240), PILL, &[PANEL]), (1760, 398));
+    }
+
+    #[test]
+    fn at_the_foot_of_the_shorter_screen_they_are_over_it() {
+        // Under it there is the taller screen's height and nothing to show it.
+        let area = Rect::new(200, 700, 600, 370);
+        assert_eq!(spot(area, PILL, &[PANEL, TALLER]), (200, 648));
+        assert_eq!(spot(area, PILL, &[PANEL]), (200, 648));
+    }
+
+    #[test]
+    fn an_area_as_high_as_the_screen_has_them_beside_it() {
+        assert_eq!(spot(Rect::new(300, 32, 600, 1048), PILL, &[PANEL]), (908, 1036));
+        assert_eq!(spot(Rect::new(1300, 32, 620, 1048), PILL, &[PANEL]), (1132, 1036));
+    }
+
+    #[test]
+    fn a_whole_screen_has_them_on_the_other_one() {
+        let whole = Rect::new(0, 0, 1920, 1080);
+        assert_eq!(spot(whole, PILL, &[PANEL, TALLER]), (1928, 1036));
+        assert_eq!(spot(TALLER, PILL, &[TALLER, PANEL]), (1752, 1036));
+    }
+
+    #[test]
+    fn a_bar_or_a_dock_on_the_other_one_does_not_keep_them_off_it() {
+        // The laptop with the bar under a screen that is recorded.
+        let (over, laptop) = (Rect::new(0, 0, 1920, 1080), Rect::new(0, 1112, 1920, 1048));
+        assert_eq!(spot(over, PILL, &[over, laptop]), (0, 1112));
+        assert_eq!(spot(Rect::new(10, 10, 1900, 1060), PILL, &[over, laptop]), (10, 1112));
+        // And over one, with its dock at the foot.
+        let (laptop, under) = (Rect::new(0, 32, 1920, 968), Rect::new(0, 1080, 1920, 1080));
+        assert_eq!(spot(under, PILL, &[under, laptop]), (0, 956));
+        // A dock on the left of the one on the right, and on the right of the one on the left.
+        let beside = Rect::new(1992, 32, 1848, 1048);
+        assert_eq!(spot(over, PILL, &[over, beside]), (1992, 1036));
+        let beside = Rect::new(-1920, 32, 1848, 1048);
+        assert_eq!(spot(over, PILL, &[over, beside]), (-232, 1036));
+    }
+
+    #[test]
+    fn a_side_with_less_than_the_gap_comes_after_one_with_all_of_it() {
+        // Under it there are 46 pixels: the controls fit, with 2 between them and the area.
+        assert_eq!(spot(Rect::new(300, 200, 600, 834), PILL, &[PANEL]), (300, 148));
+        assert_eq!(spot(Rect::new(0, 32, 1920, 1002), PILL, &[PANEL]), (0, 1036));
+        // Rather than on the other screen.
+        assert_eq!(spot(Rect::new(0, 32, 1920, 1002), PILL, &[PANEL, TALLER]), (0, 1036));
+    }
+
+    #[test]
+    fn all_there_is_has_them_in_its_corner() {
+        assert_eq!(spot(Rect::new(0, 0, 1920, 1080), PILL, &[PANEL]), (0, 1036));
+        assert_eq!(spot(Rect::new(40, 50, 1800, 1000), PILL, &[PANEL]), (40, 1036));
+        // And is where it was when nobody can say what there is.
+        assert_eq!(spot(Rect::new(40, 50, 1800, 1000), PILL, &[]), (40, 1058));
+    }
+
+    #[test]
+    fn wherever_they_go_all_of_them_shows() {
+        for x in (0..4400).step_by(37) {
+            for y in (0..1400).step_by(53) {
+                for size in [(1, 1), (160, 60), (900, 700), (1900, 1040)] {
+                    let rect = Rect::new(x, y, size.0, size.1);
+                    let areas = if x < 1920 { [PANEL, TALLER] } else { [TALLER, PANEL] };
+                    let (px, py) = spot(rect, PILL, &areas);
+                    let there = Rect::new(px, py, PILL.0, PILL.1);
+                    let whole = i64::from(PILL.0) * i64::from(PILL.1);
+                    assert!(
+                        areas.iter().any(|area| there.overlap_area(*area) == whole),
+                        "{rect:?}"
+                    );
+                    // And is off the recording, unless that has all of its own screen.
+                    let own = areas[0];
+                    let beside = rect.overlap_area(own) < i64::from(own.width) * 900;
+                    assert!(!beside || there.overlap_area(rect) == 0, "{rect:?}");
+                }
+            }
+        }
     }
 }

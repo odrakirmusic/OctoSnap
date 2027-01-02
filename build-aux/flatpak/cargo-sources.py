@@ -8,7 +8,7 @@ flatpak-builder builds with the network off, and Flathub's builders do too, so c
 fetch nothing: every crate the lockfile names has to arrive as a source of the manifest,
 unpacked where a vendored-sources directory expects it. This does what
 flatpak-builder-tools' `flatpak-cargo-generator.py` does for a lockfile with crates.io
-dependencies only, which is all this workspace has. It is written here rather than fetched
+dependencies only, which is all this workspace has beside its own. It is written here rather than fetched
 because it is sixty lines, and a generator that walks into a git dependency should stop
 rather than guess (see `main`).
 
@@ -36,11 +36,20 @@ replace-with = "vendored-sources"
 
 
 def sources(lock: dict) -> list[dict]:
+    # A copy in vendor/ whose version nothing asks for is left out with only a warning, and
+    # the published crate is built instead, without the change the copy is there for.
+    for unused in lock.get("patch", {}).get("unused", []):
+        raise SystemExit(
+            f"{unused['name']} {unused['version']} in vendor/ is not the version the crates ask for: "
+            "see vendor/README.md"
+        )
     out = []
     for package in lock.get("package", []):
         source = package.get("source")
         if source is None:
-            # A workspace member: it is the checkout itself, not a download.
+            # A workspace member, or the copy of a crate in vendor/ that [patch.crates-io]
+            # puts in the published one's place (D212). Either is in the checkout, which is
+            # a source of the manifest already, and not a download.
             continue
         if source != CRATES_IO:
             raise SystemExit(

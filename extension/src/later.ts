@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * Waiting for the compositor to paint.
+ * Waiting for the compositor to paint, before a grab and after an overlay has opened.
  *
  * `spec/03` §3 requires the overlay to hide itself for one frame before a grab, so its
  * chrome is never in the shot. That is only meaningful if the code can *wait* for the
@@ -33,13 +33,38 @@ export function waitForRedraw(): Promise<void> {
     });
 }
 
+/** The stage's handlers still waiting for a paint. */
+const painting = new Set<number>();
+
+/**
+ * Runs `then` once, at the end of the stage's next paint: what was put on the stage before
+ * the call is in the frame that has just been drawn, so work done here costs that frame
+ * nothing.
+ */
+export function afterNextPaint(then: () => void): void {
+    const id = global.stage.connect('after-paint', () => {
+        global.stage.disconnect(id);
+        painting.delete(id);
+        then();
+    });
+    painting.add(id);
+}
+
 /**
  * For `disable()`: every wait's source removed, and its promise never settled. A capture
- * waiting here has hidden its chrome and is about to read the screen, and the extension
- * turning off, often because the screen is locking, is no moment to read it. With the
- * source gone nothing holds the promise, so the capture is dropped with it.
+ * waiting here is about to read the live screen, and the extension turning off, often
+ * because the screen is locking, is no moment to read it. With the source gone nothing holds
+ * the promise, so the capture is dropped with it. A capture cut from a snapshot does not
+ * wait here (D211): its pixels are from before, so it goes on and is written. What was to
+ * run after a paint does not.
+ *
+ * Answers whether one was dropped, which then never gives the overlay's gate back.
  */
-export function forgetRedrawWaits(): void {
+export function forgetRedrawWaits(): boolean {
+    const dropped = pending.size > 0;
     for (const id of pending) GLib.source_remove(id);
     pending.clear();
+    for (const id of painting) global.stage.disconnect(id);
+    painting.clear();
+    return dropped;
 }

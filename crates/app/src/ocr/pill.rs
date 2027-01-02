@@ -7,8 +7,8 @@
 //! by the extension's `PlaceWindow` (`spec/01` §5's "never focus-steal"). Three
 //! differences, and each of them is the read's doing:
 //!
-//! 1. **It has no buttons.** The read runs in `gio::spawn_blocking` between two ONNX
-//!    sessions that cannot be interrupted, so a Cancel would abandon the answer without
+//! 1. **It has no buttons.** The read runs in `gio::spawn_blocking` between two
+//!    models that cannot be interrupted, so a Cancel would abandon the answer without
 //!    stopping the work -- a button that lies about what it does.
 //! 2. **It goes *inside* the rectangle.** The other two pills are kept out of theirs at
 //!    real cost, because their pixels are still being taken; this one's were taken before

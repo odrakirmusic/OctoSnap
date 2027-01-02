@@ -16,11 +16,63 @@
 //! result is otherwise invisible. A capture that put a card on screen has already told
 //! the user everything, and a second notification for it is noise.
 
+use std::cell::Cell;
+use std::time::{Duration, Instant};
+
 use adw::prelude::*;
-use gtk::gio;
+use gtk::{gio, glib};
 use tracing::info;
 
 use crate::flow::{Outcome, Recognised};
+
+thread_local! {
+    /// When the last selection began that has not ended in anything yet, as far as this half
+    /// knows: the extension says when one begins, and not when it is given up.
+    static SELECTING: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// How long [`at_start`] waits for a selection that may have been given up.
+const SELECTED_WITHIN: Duration = Duration::from_secs(60);
+
+/// Whether the user is selecting (`arm-capture`), or has made the capture or begun the
+/// recording the selection was for.
+pub fn selecting(on: bool) {
+    if on {
+        crate::update::something_begins();
+    }
+    SELECTING.set(on.then(Instant::now));
+}
+
+/// Sends what the app has to say because it has just started.
+///
+/// A capture starts an app that is not running as soon as its selection begins (D211). A
+/// banner would then be in the picture when the screen is live, and behind the frozen one
+/// otherwise, gone before the user could read it. So this waits for the action that started
+/// the app to be handled, and for what it began, a recording to its end.
+pub fn at_start(app: &adw::Application, id: &'static str, notification: gio::Notification) {
+    let app = app.clone();
+    glib::spawn_future_local(async move {
+        glib::timeout_future_seconds(1).await;
+        while screen_is_wanted() {
+            glib::timeout_future_seconds(1).await;
+        }
+        app.send_notification(Some(id), &notification);
+        info!(id, "said what the start had to say");
+    });
+}
+
+/// Whether the user is selecting, as far as this half knows.
+#[must_use]
+pub fn is_selecting() -> bool {
+    SELECTING.get().is_some_and(|since| since.elapsed() < SELECTED_WITHIN)
+}
+
+/// Whether what is on the screen now is being chosen from or recorded.
+fn screen_is_wanted() -> bool {
+    is_selecting()
+        || crate::recorder().is_some_and(|r| r.is_starting() || r.is_recording())
+        || crate::scroller().is_some_and(|s| s.is_scrolling())
+}
 
 /// One id for every capture notification, so a burst of captures replaces rather than
 /// stacks. `spec/04` is where several captures at once get a visible representation; the
@@ -74,8 +126,15 @@ pub fn capture_outcome(app: &adw::Application, outcome: &Outcome, enabled: bool)
 
     // A saved file is worth a way to reach it. Copy alone is not: the clipboard has no
     // location to open, and a button that does nothing useful is worse than no button.
-    if outcome.saved_to.is_some() {
-        notification.add_button("Show in Files", "app.reveal-last");
+    //
+    // The path itself rather than the last save: a notification stays in the tray when the
+    // app that sent it has gone, and the one after it has saved nothing yet.
+    if let Some(path) = &outcome.saved_to {
+        notification.add_button_with_target_value(
+            "Show in Files",
+            "app.reveal-file",
+            Some(&path.to_string_lossy().as_ref().to_variant()),
+        );
     }
 
     // `spec/07` §2.1's **Show**, which is the only way to the result window: a text
@@ -83,12 +142,6 @@ pub fn capture_outcome(app: &adw::Application, outcome: &Outcome, enabled: bool)
     // nowhere the user can look at it.
     if matches!(outcome.recognised, Some(Recognised::Copied(_))) {
         notification.add_button("Show", "app.show-text");
-    }
-
-    // A native install with no ONNX Runtime: the body names the package, and the README's
-    // section has the rest (D172).
-    if outcome.lacks_runtime() && crate::ocr::runtime::refusal().help {
-        notification.add_button(HOW_TO_INSTALL, "app.runtime-help");
     }
 
     app.send_notification(Some(CAPTURE_ID), &notification);
@@ -100,9 +153,8 @@ pub fn capture_outcome(app: &adw::Application, outcome: &Outcome, enabled: bool)
 /// Text, and Settings when a pack it installed finished a read that waited (D171).
 ///
 /// The notification's words and buttons, so a read says the same thing wherever it ends:
-/// **Show** for the text, for a missing pack the button that installs one, and for a
-/// missing runtime the README's section on getting one (D172). `None` for an outcome that
-/// is not a read.
+/// **Show** for the text, and for a missing pack the button that installs one. `None` for
+/// an outcome that is not a read.
 #[must_use]
 pub fn read_toast(outcome: &Outcome) -> Option<adw::Toast> {
     let (title, button) = toast_words(outcome)?;
@@ -125,10 +177,6 @@ pub fn read_toast(outcome: &Outcome) -> Option<adw::Toast> {
 /// A toast button's label, its application action, and the action's string target if any.
 type Button = (&'static str, &'static str, Option<&'static str>);
 
-/// The button that opens the README's section on ONNX Runtime, on the notification and on
-/// the toasts.
-const HOW_TO_INSTALL: &str = "How to Install";
-
 /// [`read_toast`]'s words, apart from the widget, so they can be tested without a display.
 fn toast_words(outcome: &Outcome) -> Option<(String, Option<Button>)> {
     Some(match outcome.recognised.as_ref()? {
@@ -138,13 +186,6 @@ fn toast_words(outcome: &Outcome) -> Option<(String, Option<Button>)> {
             "No language pack is installed".to_owned(),
             Some(("Install\u{2026}", "open-settings", Some(crate::prefs::PACKS))),
         ),
-        // One line, where the notification has two: a toast is not wide enough for the
-        // sentence, and its button has the rest.
-        Recognised::Failed(_) if outcome.lacks_runtime() => {
-            let refusal = crate::ocr::runtime::refusal();
-            let button = refusal.help.then_some((HOW_TO_INSTALL, "runtime-help", None));
-            (refusal.toast.clone(), button)
-        }
         Recognised::Failed(why) => (format!("Could not read the text: {why}"), None),
     })
 }
@@ -293,10 +334,6 @@ pub fn describe(outcome: &Outcome) -> Option<(String, Option<String>)> {
                 "No text found".to_owned(),
                 Some("There was nothing to recognise in that area.".to_owned()),
             ),
-            // Its own title, so a native install is told what it needs before why (D172).
-            Recognised::Failed(why) if outcome.lacks_runtime() => {
-                (crate::ocr::runtime::refusal().title.to_owned(), Some(why.clone()))
-            }
             Recognised::Failed(why) => ("Could not read the text".to_owned(), Some(why.clone())),
         });
     }
@@ -497,37 +534,13 @@ mod tests {
         assert_eq!(body.as_deref(), Some("no Latin pack is installed"));
     }
 
-    /// D172: a read that could not load ONNX Runtime says what it needs in the title and
-    /// where to get it in the body, and its toast is one line with the way to the rest.
-    /// Whichever refusal this machine has: a test run in the Flatpak's builder gets the
-    /// Flatpak's, and `ocr::runtime`'s own tests read every one.
+    /// A failure is the reason itself, in the toast as in the notification.
     #[test]
-    fn a_read_with_no_runtime_says_how_to_get_one() {
-        let refusal = crate::ocr::runtime::refusal();
-        let broken =
-            Outcome { recognised: Some(Recognised::Failed(refusal.body.clone())), ..outcome() };
-        assert!(broken.lacks_runtime());
-        assert!(!broken.waits_for_pack());
-        let (title, body) = describe(&broken).expect("a message");
-        assert_eq!(title, refusal.title);
-        assert_eq!(body.as_deref(), Some(refusal.body.as_str()));
-
-        let (line, button) = toast_words(&broken).expect("a toast");
-        assert_eq!(line, refusal.toast, "the toast's own line, not the sentence after a colon");
-        assert_eq!(button.is_some(), refusal.help);
-        if let Some((label, action, target)) = button {
-            assert_eq!((label, action, target), (HOW_TO_INSTALL, "runtime-help", None));
-        }
-    }
-
-    /// Any other failure keeps its words, and is not taken for the runtime's.
-    #[test]
-    fn a_failure_that_is_not_the_runtime_is_not_its_refusal() {
+    fn a_read_that_failed_says_why_in_its_toast_too() {
         let broken = Outcome {
             recognised: Some(Recognised::Failed("the capture is not a PNG".to_owned())),
             ..outcome()
         };
-        assert!(!broken.lacks_runtime());
         let (line, button) = toast_words(&broken).expect("a toast");
         assert_eq!(line, "Could not read the text: the capture is not a PNG");
         assert_eq!(button, None);

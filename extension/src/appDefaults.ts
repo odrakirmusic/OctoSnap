@@ -26,6 +26,7 @@ import Gio from 'gi://Gio';
 
 import { type GifOverrides } from './recordChoices.js';
 import { error } from './log.js';
+import { readOnce } from './settingsObjects.js';
 
 const APP_SCHEMA = 'io.github.odrakirmusic.OctoSnap';
 
@@ -49,10 +50,10 @@ function fromAppSchema(): Required<GifOverrides> {
         return { ...FALLBACK };
     }
     const has = (key: string): boolean => settings.settings_schema.has_key(key);
-    return {
+    return readOnce(settings, () => ({
         fps: has('gif-fps') ? settings.get_int('gif-fps') : FALLBACK.fps,
         maxWidth: has('gif-max-width') ? settings.get_int('gif-max-width') : FALLBACK.maxWidth,
         quality: has('gif-quality') ? settings.get_int('gif-quality') : FALLBACK.quality,
         cursor: has('rec-cursor') ? settings.get_boolean('rec-cursor') : FALLBACK.cursor,
-    };
+    }));
 }

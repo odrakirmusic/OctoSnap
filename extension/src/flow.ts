@@ -15,10 +15,11 @@
  * second step is recoverable without the app ever hearing about it.
  */
 
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import type Meta from 'gi://Meta';
 
-import { notifyCapture } from './app.js';
+import { armCapture, notifyCapture } from './app.js';
 import {
     type CaptureCost,
     type FrozenScreen,
@@ -28,9 +29,12 @@ import {
     currentMonitor,
     freezeScreen,
     startAreaCapture,
+    startEncoded,
     startFrozenArea,
 } from './capture.js';
 import { waitForRedraw } from './later.js';
+import { toApp, unitUnder, windowToApp, windowToStage } from './layout.js';
+import { encodeUnderWay } from './overlay/encodeAhead.js';
 import { AreaOverlay, type OverlayOptions } from './overlay/engine.js';
 import { Countdown } from './overlay/countdown.js';
 import { takenAsPicture } from './captureFeedback.js';
@@ -42,6 +46,7 @@ import type { Settings } from './settings.js';
 import { playShutter } from './sound.js';
 import { type CaptureMeta, type Rect, newEntry, writeTwin } from './spool.js';
 import { info } from './log.js';
+import { tellFailed } from './notice.js';
 import { tellPets } from './pets/events.js';
 import type { GifOverrides } from './recordChoices.js';
 
@@ -158,6 +163,14 @@ export async function runCapture(
     let countdown: Countdown | null = null;
     let frozen: FrozenScreen | null = null;
     let modifiers = options.modifiers ?? 0;
+    // Once the overlay or the picker is on screen, so opening it pays nothing for this. A
+    // capture with neither is armed further down, once the fly has set off. Once a capture,
+    // though All-In-One can end in the picker as well.
+    let armed = false;
+    const arm = () => {
+        if (!armed) armCapture(mode);
+        armed = true;
+    };
 
     // Everything the capture holds for the user's sake -- the grab, the chrome, the icons
     // it hid -- given back once, as soon as the pixels are read, or in the `finally` on
@@ -183,6 +196,10 @@ export async function runCapture(
     // Settled once the app has been told, or the flow has given up. The fly's landed
     // picture stands in for a card that is late until then (`fly.ts`).
     let handOver = () => {};
+    // The picture's file until all of it is written.
+    let unfinished: string | null = null;
+    // Whether the user has heard the capture happen, for what a failure says of it (D225).
+    let shuttered = false;
     const handedOver = new Promise<void>(resolve => {
         handOver = resolve;
     });
@@ -218,7 +235,7 @@ export async function runCapture(
                     // shortcut works for good.
                     info('no previous area to repeat; falling back to a selection');
                     overlay = new AreaOverlay();
-                    target = await selectArea(overlay, settings, wantsFreeze, wantsCursor, opened);
+                    target = await selectArea(overlay, settings, wantsFreeze, wantsCursor, opened, arm);
                     if (target !== null) modifiers |= overlay.confirmModifiers;
                     // A selection the user drew here, so it is remembered like an Area
                     // one: that is what makes the next press repeat it.
@@ -231,7 +248,7 @@ export async function runCapture(
 
             case 'window': {
                 picker = new WindowPicker();
-                const chosen = await picker.open();
+                const chosen = await picker.open(arm);
                 if (chosen === null) return null;
                 modifiers |= chosen.modifiers;
                 target = {
@@ -251,7 +268,7 @@ export async function runCapture(
                     overlay = new AreaOverlay();
                     // Over the live screen whatever `shot-freeze` says: what is captured is
                     // the screen when the count ends, never the frozen frame (D208).
-                    target = await selectArea(overlay, settings, false, wantsCursor, opened);
+                    target = await selectArea(overlay, settings, false, wantsCursor, opened, arm);
                     if (target !== null) modifiers |= overlay.confirmModifiers;
                 }
                 if (target === null) return null;
@@ -277,11 +294,22 @@ export async function runCapture(
                 // toolbar is a mode switcher, so what comes back is a mode as well as a
                 // rect and the flow has to honour whichever the user ended on.
                 overlay = new AreaOverlay();
-                target = await selectArea(overlay, settings, wantsFreeze, wantsCursor, opened, {
+                const initial = options.initialMode ?? settings.lastMode;
+                // The app opens what it reads text with as soon as Text is lit, as it does
+                // when Capture Text was asked for in the first place (D212).
+                const text = (lit: ToolbarModeName) => {
+                    if (lit === 'ocr') armCapture(lit);
+                };
+                const shown = () => {
+                    arm();
+                    text(initial);
+                };
+                target = await selectArea(overlay, settings, wantsFreeze, wantsCursor, opened, shown, {
                     allInOne: true,
                     initialRect: settings.lastArea,
-                    mode: options.initialMode ?? settings.lastMode,
+                    mode: initial,
                     gifDefaults: settings.appGifDefaults,
+                    onModeChanged: text,
                 });
                 if (target === null) return null;
                 modifiers |= overlay.confirmModifiers;
@@ -327,7 +355,7 @@ export async function runCapture(
                     overlay.destroy();
                     overlay = null;
                     picker = new WindowPicker();
-                    const chosenWindow = await picker.open();
+                    const chosenWindow = await picker.open(arm);
                     if (chosenWindow === null) return null;
                     modifiers |= chosenWindow.modifiers;
                     target = {
@@ -361,7 +389,7 @@ export async function runCapture(
                     target = rectTarget(options.rect);
                 } else {
                     overlay = new AreaOverlay();
-                    target = await selectArea(overlay, settings, wantsFreeze, wantsCursor, opened);
+                    target = await selectArea(overlay, settings, wantsFreeze, wantsCursor, opened, arm);
                     if (target !== null) modifiers |= overlay.confirmModifiers;
                 }
                 break;
@@ -380,11 +408,22 @@ export async function runCapture(
         // --- read the pixels -------------------------------------------------------
 
         // `spec/03` §3: hide the chrome and let the compositor paint before grabbing, or
-        // the dim and the frame end up in the capture.
+        // the dim and the frame end up in the capture. That is so of the live screen alone.
+        // A frozen capture, and one with the pointer in it, are cut from the snapshot the
+        // overlay took before it drew anything, and the wait was 34 ms of the 66 between the
+        // confirmation and the fly for nothing (D211). The fly cannot be seen beside the
+        // chrome either way: the chrome is hidden before the fly is put on the stage, so no
+        // frame has both.
         if (overlay !== null) {
             frozen = overlay.frozen;
-            await overlay.hideForCapture();
+            overlay.hideForCapture();
+            const fromSnapshot = frozen !== null || (wantsCursor && overlay.snapshot !== null);
+            if (!fromSnapshot) await waitForRedraw();
         }
+        // Kept from here, as `frozen` is: `disable()` can take the overlay down while the
+        // spool is made ready below, and a new snapshot would then be of the screen as the
+        // extension turns off, often because it is locking.
+        const snapshot = overlay?.snapshot ?? null;
         if (picker !== null && target.window !== undefined) {
             picker.focusForCapture(target.window);
             await waitForRedraw();
@@ -399,49 +438,95 @@ export async function runCapture(
         }
 
         const entry = await newEntry();
+        unfinished = entry.png;
         // Where the time went, for the paths that can say (`CaptureCost`).
         let cost: CaptureCost | null = null;
         // Every path but the window's reads the pixels on this turn and writes them on the
         // encoder's thread. D127: the user sees the first, and only the app waits for the
         // second.
         let started: StartedCapture | null = null;
+        // Whether the readback and the encode were begun before the confirmation.
+        let ahead = false;
+        // An encode of a selection that has since changed, or of a capture that was
+        // cancelled, cannot be stopped, and this capture's own waits behind it, as it does
+        // behind an early encode of its own that fails (D211). When this one got in line and
+        // when that one ended, for the log to say how often it happens and what it costs.
+        let queued = GLib.get_monotonic_time();
+        let staleEnded = 0;
+        void encodeUnderWay()?.then(() => {
+            staleEnded = GLib.get_monotonic_time();
+        });
 
         // The shutter sounds *here*, between hiding the chrome and reading the pixels,
         // because that instant is what the user perceives as the capture. `ACT-04`. Not
         // for a text capture, whose sound is the text's, when the read lands (D171).
         const picture = takenAsPicture(reported);
         if (picture) playShutter(settings.shutterSound);
+        shuttered = picture;
         // And the pets squint at the flash. They are never in the pixels (`pets/crew.ts`).
         tellPets({ kind: 'captured', rect: target.rect, mode: reported });
 
+        // What a window's capture is, in the app's pixels: told from its file.
+        let told: { rect: Rect; scale: number } | null = null;
         if (target.wholeWindow === true) {
             // The scale is the window's buffer's, told from the file among the scales of the
             // monitors it is on: the picker's monitor's scale was wrong for a window its
             // client draws at another, and for one across two monitors (D138).
-            const monitors = allMonitors().map(m => ({ rect: m.rect, scale: m.scale }));
-            const under = scalesUnder(target.rect, monitors);
+            //
+            // All of it in the app's pixels, which are the window's own, and the scale of each
+            // monitor is then the one GNOME gives it (`layout.ts`, D226).
+            const monitors = allMonitors();
+            const drawnFor = monitors[target.window?.get_monitor() ?? -1];
+            const unit = drawnFor?.unit ?? 1;
+            const own = (rect: Rect) => windowToApp(rect, monitors, drawnFor);
+            const window = own(target.rect);
+            const under = scalesUnder(
+                target.rect,
+                monitors.map(m => ({ rect: m.rect, scale: m.scale * m.unit })),
+            );
             const captured = await captureWindowToFile(
                 entry.png,
-                target.rect,
-                under.length > 0 ? under : [target.scale],
-                { includeCursor: wantsCursor },
+                window,
+                under.length > 0 ? under : [target.scale * unit],
+                { includeCursor: wantsCursor, toApp: own },
             );
             // The compositor's shadow puts the capture outside both the frame and the
             // buffer rect, so the twin takes the rect the call reports rather than the
             // window's own geometry. See `captureWindowToFile`.
             const { rect, scale } = captured;
-            if (rect.width !== target.rect.width || rect.height !== target.rect.height)
+            if (rect.width !== window.width || rect.height !== window.height)
                 info(
                     `window capture is ${rect.width}x${rect.height}; the ` +
-                    `window itself reports ${target.rect.width}x${target.rect.height}, ` +
+                    `window itself reports ${window.width}x${window.height}, ` +
                     "so Mutter's shadow margin is in the shot",
                 );
-            target = { ...target, rect, scale };
+            told = captured;
+            target = {
+                ...target,
+                rect: windowToStage(rect, monitors, drawnFor),
+                scale: scale / unit,
+            };
         } else if (frozen !== null) {
             // Freeze mode already holds the pixels, so this composites out of the
             // snapshot the user was actually looking at rather than re-reading a screen
             // that has moved on since.
-            started = startFrozenArea(frozen, target.rect, target.scale, entry.png, wantsCursor);
+            //
+            // All-In-One may have encoded this very selection while it was being adjusted
+            // (D211): then there is a file to write and nothing to read back, and the fly
+            // sets off at once.
+            const encoded = overlay?.takeEncoded(target.rect, target.scale, wantsCursor) ?? null;
+            const { rect, scale } = target;
+            const screen = frozen;
+            const fromFrozen = () => startFrozenArea(screen, rect, scale, entry.png, wantsCursor);
+            if (encoded !== null) {
+                ahead = true;
+                started = startEncoded(encoded, entry.png, () => {
+                    ahead = false;
+                    return fromFrozen();
+                });
+            } else {
+                started = fromFrozen();
+            }
         } else if (wantsCursor) {
             // `CAP-11` with no freeze. The pixels come from a snapshot because the live
             // path cannot include the pointer at all -- but *which* snapshot is the whole
@@ -457,11 +542,13 @@ export async function runCapture(
             // for the loupe), and that one has the real arrow in it. Falling back to a
             // fresh snapshot is still correct for the modes that never open an overlay,
             // where nothing has replaced the pointer. `docs/decisions.md` D25.
-            const snapshot = overlay?.snapshot ?? (await freezeScreen({ layers: true }));
-            started = startFrozenArea(snapshot, target.rect, target.scale, entry.png, true);
+            const before = snapshot ?? (await freezeScreen({ layers: true }));
+            started = startFrozenArea(before, target.rect, target.scale, entry.png, true);
         } else {
             started = startAreaCapture(target.rect, entry.png);
         }
+        // The readback is done by here and is not part of the wait.
+        if (started !== null) queued = GLib.get_monotonic_time();
         // With no copy of the pixels on the GPU, the fly has only the file to show.
         if (started !== null && started.pixels === null) cost = await started.written;
 
@@ -489,15 +576,27 @@ export async function runCapture(
         // and the desktop is the user's again while the file is written.
         release();
 
+        // Fullscreen and a repeated area had no selection for the app to get ready during,
+        // but the app is as idle while the picture is encoded (D211). Not before the fly,
+        // which it could hold up, and not for a text capture, which has no card.
+        if (picture) arm();
+
         // `spec/10` §8: on disk before the app hears of it.
         if (started !== null && cost === null) cost = await started.written;
+        unfinished = null;
 
+        // In the app's pixels, with how many of the picture's each is (`layout.ts`, D226).
+        const monitors = allMonitors();
+        const { rect, scale } = told ?? {
+            rect: toApp(target.rect, monitors),
+            scale: target.scale * unitUnder(target.rect, monitors),
+        };
         const meta: CaptureMeta = {
             path: entry.png,
             meta_path: entry.json,
             mode: reported,
-            rect: target.rect,
-            scale: target.scale,
+            rect,
+            scale,
             // The connector is resolved by the app from DisplayConfig, since the shell
             // does not expose one -- docs/spikes/15-monitor-metadata.md.
             display: '',
@@ -529,6 +628,7 @@ export async function runCapture(
         const captureMs = (done - confirmed) / 1000;
         const selectionMs = (confirmed - opened) / 1000;
         const flyMs = (flying - confirmed) / 1000;
+        const behindMs = ahead ? 0 : (staleEnded - queued) / 1000;
         info(
             `captured ${mode} ${target.rect.width}x${target.rect.height} logical ` +
             `at scale ${target.scale} -> ${entry.id}.png in ${captureMs.toFixed(1)} ms` +
@@ -540,7 +640,11 @@ export async function runCapture(
                 ? ''
                 : `; repaint ${cost.paintMs.toFixed(1)} ms and readback ` +
                   `${cost.readMs.toFixed(1)} ms on the main loop, encode ` +
-                  `${cost.encodeMs.toFixed(1)} ms on a thread`),
+                  `${cost.encodeMs.toFixed(1)} ms on a thread` +
+                  (ahead ? ', begun while selecting' : '')) +
+            (behindMs > 0
+                ? `; waited ${behindMs.toFixed(1)} ms behind an earlier encode`
+                : ''),
         );
         // `docs/spikes/17`: 60 ms holds for the sizes people select and breaks only for a
         // 4K fullscreen. Reported per megapixel so the log says which case this was.
@@ -553,10 +657,34 @@ export async function runCapture(
             );
         }
         return meta;
+    } catch (e) {
+        // Here and not where the flow was started from, so that every way in says it, and
+        // says it once (D225). Not for a caller that asked for the file and nothing else:
+        // `octosnap capture --output` waits for the answer and prints the reason itself.
+        if (options.requestedAction !== 'keep')
+            tellFailed(reported === 'ocr' ? 'text' : 'screenshot', e, shuttered);
+        if (unfinished !== null) removeUnfinished(unfinished);
+        throw e;
     } finally {
         release();
         handOver();
     }
+}
+
+/**
+ * Removes the beginning of a picture that did not fit. Nobody can open it, nothing looks for
+ * it before the app's janitor does a day later, and until then it holds the last of the
+ * space the next capture needs. One that was never made is nothing to remove.
+ */
+function removeUnfinished(path: string): void {
+    const file = Gio.File.new_for_path(path);
+    file.delete_async(GLib.PRIORITY_DEFAULT, null, (_file, result) => {
+        try {
+            file.delete_finish(result);
+        } catch (e) {
+            info(`left ${path}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+    });
 }
 
 /**
@@ -577,6 +705,7 @@ async function selectArea(
     freeze: boolean,
     cursor: boolean,
     requestedAt: number,
+    onVisible: () => void,
     extra: Partial<OverlayOptions> = {},
 ): Promise<Target | null> {
     const selection = await overlay.open({
@@ -585,6 +714,7 @@ async function selectArea(
         crosshair: settings.crosshair,
         magnifier: settings.magnifier,
         requestedAt,
+        onVisible,
         ...extra,
     });
     if (selection === null) return null;
@@ -614,9 +744,10 @@ function fullscreenTarget(explicit?: Rect): Target {
  * A caller-supplied rect, with the scale of the monitor it is actually on.
  *
  * Throws rather than guessing when `spec/01` §1 says the rect cannot be captured -- it
- * spans monitors at different scales, or it is off-screen entirely. The error reaches the
- * caller as `CaptureCancelled(handle, "error:...")`, which is `spec/10` §3.1's channel for
- * exactly this and is far better than a PNG whose size the twin cannot describe.
+ * spans monitors whose pictures have different scales, which in the physical layout none do
+ * (D226), or it is off-screen entirely. The error reaches the caller as
+ * `CaptureCancelled(handle, "error:...")`, which is `spec/10` §3.1's channel for exactly this
+ * and is far better than a PNG whose size the twin cannot describe.
  *
  * Not the monitor holding the *origin*, which is what an earlier version used: for a rect
  * that starts just off the left edge of a display, the origin's monitor and the rect's

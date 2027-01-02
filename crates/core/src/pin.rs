@@ -204,6 +204,18 @@ pub fn opening_rect(capture: Rect, work_area: Rect) -> Option<Rect> {
     ))
 }
 
+/// Where a pin comes back that was hidden: where it was, or in `work_area` if that has none of it.
+/// A monitor can have gone in between, or changed its size, and where it was shows nothing then
+/// (D231).
+#[must_use]
+pub fn returning_rect(was: Rect, work_area: Rect) -> Rect {
+    if was.overlap_area(work_area) > 0 {
+        return was;
+    }
+    opening_rect(was, work_area)
+        .map_or(was, |inside| Rect::new(inside.x, inside.y, was.width, was.height))
+}
+
 #[cfg(test)]
 // A failing assertion should panic, so expect() is the right tool here. The
 // workspace-wide ban exists to keep panics out of D-Bus handlers, not out of tests.
@@ -387,6 +399,20 @@ mod tests {
         assert!((zoom - 1.0).abs() < 1e-9, "and five back is exactly 1.0, got {zoom}");
         assert!((adjust_zoom(0.3, -1.0) - ZOOM_MIN).abs() < 1e-9);
         assert!((adjust_zoom(3.95, 1.0) - ZOOM_MAX).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_hidden_pin_comes_back_where_it_was_unless_nothing_shows_it_there() {
+        let work = Rect::new(1920, 0, 1280, 720);
+        // Over an edge, where the user had dragged it.
+        let over = Rect::new(3100, 600, 342, 415);
+        assert_eq!(returning_rect(over, work), over);
+        // Where the monitor was before it was made smaller.
+        let gone = Rect::new(4072, 847, 342, 415);
+        assert_eq!(returning_rect(gone, work), Rect::new(2858, 305, 342, 415));
+        // One that is larger than what is left keeps its size, from the corner.
+        let huge = Rect::new(-4000, 0, 3000, 900);
+        assert_eq!(returning_rect(huge, work), Rect::new(1920, 0, 3000, 900));
     }
 
     #[test]

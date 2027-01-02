@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * Waiting for a window's first frame before `PlaceWindow` places it (D34, D36, D49, D193).
+ * Waiting for a window's first frame before `PlaceWindow` places it (D34, D36, D49, D193, D230).
  *
  * A window can be found before it can be placed. Mutter learns its GTK object path with the
  * surface's first commit, and GTK's first commits carry no picture: the role, then the
@@ -13,6 +13,11 @@
  * middle of the work area, four times out of four in a nested shell, and its frame rect
  * read back has no size. So nothing is placed before the first frame, however long it takes
  * to come.
+ *
+ * Mutter says that it came with the window's `shown`: it has the picture then, has placed the
+ * window and has it in its stack, and has not painted it yet. Until D230 this waited for the
+ * actor's `first-frame`, which is a frame later and does not come at all while the overview is
+ * open, where no window is painted.
  *
  * No `gi://` imports, so the sequencing can be tested under Node: `dbus.ts` answers these
  * questions with Mutter, `firstFrame.test.ts` with fakes.
@@ -33,7 +38,10 @@ export const FIRST_FRAME_WAIT_MS = 10_000;
 
 /** What the wait asks of the compositor about one window. */
 export interface FirstFrameWindow {
-    /** Whether Mutter has the window's first buffer, which is when its frame rect has a size. */
+    /**
+     * Whether Mutter shows the window. That its frame rect has a size is not enough: GTK gives
+     * a pin that is shown again the size it had, before its first buffer (D230).
+     */
     drawn(): boolean;
     /**
      * Whether Mutter still manages the window: `isAlive`, which asks the window and never
@@ -41,10 +49,10 @@ export interface FirstFrameWindow {
      */
     alive(): boolean;
     /**
-     * Calls `then` when the window's actor has painted its first frame, from inside that
-     * frame. Returns the disconnect, which may only be called while the window is alive.
+     * Calls `then` when Mutter shows the window, from inside its own work on that. Returns the
+     * disconnect, which may only be called while the window is alive.
      */
-    onFirstFrame(then: () => void): () => void;
+    onShown(then: () => void): () => void;
     /** Calls `then` when Mutter unmanages the window. Returns the disconnect. */
     onUnmanaged(then: () => void): () => void;
     /** Runs `then` before the next redraw, outside any frame (D36). */
@@ -74,10 +82,8 @@ export interface FirstFrameEnds {
  *
  * Returns how to abandon the wait, for `disable()`, or `null` when it ended at once.
  *
- * Releases what it connected exactly once, on whichever path ends it. The actor's handler
- * is released only while the window is alive: once Mutter has unmanaged the window its
- * actor may be disposed, and touching a disposed actor is the half of D49 that crashed the
- * shell. The timer is not removed after it has fired: removing a fired GLib source is a
+ * Releases what it connected exactly once, on whichever path ends it. The window's handler
+ * is released only while the window is alive (D49). The timer is not removed after it has fired: removing a fired GLib source is a
  * `GLib-CRITICAL`, and the rule from D32 is that whichever side ends a one-shot source
  * releases its handle.
  */
@@ -98,18 +104,18 @@ export function waitForFirstFrame(
     }
 
     // `done` is "released"; `answered` is "one of `ends` has been called". They part only
-    // between the first frame and its later, when everything is released but the answer is
+    // between the window being shown and its later, when everything is released but the answer is
     // still to come.
     let done = false;
     let answered = false;
     let timerFired = false;
     // Replaced below, before anything can call them.
-    let stopFirstFrame = (): void => {};
+    let stopShown = (): void => {};
     let stopUnmanaged = (): void => {};
     let stopTimer = (): void => {};
 
     const release = (): void => {
-        if (window.alive()) stopFirstFrame();
+        if (window.alive()) stopShown();
         stopUnmanaged();
         if (!timerFired) stopTimer();
     };
@@ -125,13 +131,13 @@ export function waitForFirstFrame(
         answer(how);
     };
 
-    stopFirstFrame = window.onFirstFrame(() => {
+    stopShown = window.onShown(() => {
         if (done) return;
         done = true;
         release();
-        // `first-frame` is emitted while the frame is being painted, and placing restacks:
-        // that mid-paint takes the shell down (D36). A later runs outside the paint, and is
-        // a frame away, so whether the window is still there is asked again there (D49).
+        // Mutter is in the middle of showing it here, and placing restacks (D36). A later runs
+        // once that is done and before the frame is painted. Whether the window is still
+        // there is asked again in it (D49).
         window.later(() => {
             if (answered) return;
             answer(window.alive() ? ends.drawn : ends.gone);
@@ -144,7 +150,7 @@ export function waitForFirstFrame(
         timerFired = true;
         end(ends.late);
     });
-    // An abandon between the first frame and its later answers `stopped` at once: the
+    // An abandon between the two answers `stopped` at once: the
     // later still runs, since Mutter does not take it back, but it finds the wait answered
     // and places nothing for an extension that has been turned off.
     return () => (done ? answer(ends.stopped) : end(ends.stopped));

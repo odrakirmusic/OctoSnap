@@ -42,6 +42,7 @@ import Meta from 'gi://Meta';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
+import { allMonitors } from './capture.js';
 import { error, info } from './log.js';
 import { imageContent } from './shellCompat.js';
 import {
@@ -116,6 +117,11 @@ class WindowShadow {
     #handlers: [Emitter, number][] = [];
     #bindings: GObject.Binding[] = [];
     readonly #onGone: () => void;
+    /**
+     * How many of the stage's pixels one of the pin's is on its monitor (`layout.ts`, D226).
+     * The shadow is worked out in the pin's own and laid out in the stage's.
+     */
+    #unit = 1;
 
     constructor(window: Meta.Window, actor: Meta.WindowActor, look: ShadowLook, onGone: () => void) {
         this.window = window;
@@ -226,26 +232,15 @@ class WindowShadow {
     }
 
     /**
-     * Bound to the pin's frame rect, the rect the user sees, grown by the shadow's margins.
-     * The frame and the buffer are the same rect for a pin, which draws no shadow of its
-     * own; the offset is read rather than assumed all the same.
+     * Bound to the pin as it is drawn, grown by the shadow's margins. A pin draws no shadow of
+     * its own, so that is its frame too, the rect the user sees. It is not read from the
+     * frame, which GNOME 48 to 50 leave at the size it had on a monitor of another scale
+     * (`pinSize.ts`): a pin dragged there had a shadow twice as large as itself.
      */
     #bind(): void {
         const box = this.#box;
         if (box === null) return;
-        const frame = this.window.get_frame_rect();
-        const buffer = this.window.get_buffer_rect();
-        const dx = frame.x - buffer.x;
-        const dy = frame.y - buffer.y;
-        const dw = frame.width - buffer.width;
-        const dh = frame.height - buffer.height;
-        const m = this.#margins;
-        const bind = (coordinate: Clutter.BindCoordinate, offset: number) =>
-            box.add_constraint(new Clutter.BindConstraint({ source: this.#actor, coordinate, offset }));
-        bind(Clutter.BindCoordinate.X, dx - m.left);
-        bind(Clutter.BindCoordinate.Y, dy - m.top);
-        bind(Clutter.BindCoordinate.WIDTH, dw + m.left + m.right);
-        bind(Clutter.BindCoordinate.HEIGHT, dh + m.top + m.bottom);
+        this.#constrain(box);
 
         const flags = GObject.BindingFlags.SYNC_CREATE;
         this.#bindings.push(
@@ -256,10 +251,28 @@ class WindowShadow {
         this.#syncPivot();
     }
 
-    /** The pin's size without the shadow's margins. */
+    /** Ties the shadow's box to the pin's, with the shadow's margins round that. */
+    #constrain(box: Clutter.Actor): void {
+        this.#unit = this.#unitHere();
+        box.clear_constraints();
+        const unit = this.#unit;
+        const m = this.#margins;
+        const bind = (coordinate: Clutter.BindCoordinate, offset: number) =>
+            box.add_constraint(new Clutter.BindConstraint({ source: this.#actor, coordinate, offset }));
+        bind(Clutter.BindCoordinate.X, -m.left * unit);
+        bind(Clutter.BindCoordinate.Y, -m.top * unit);
+        bind(Clutter.BindCoordinate.WIDTH, (m.left + m.right) * unit);
+        bind(Clutter.BindCoordinate.HEIGHT, (m.top + m.bottom) * unit);
+    }
+
+    #unitHere(): number {
+        return allMonitors()[this.window.get_monitor()]?.unit ?? 1;
+    }
+
+    /** The pin's size without the shadow's margins, in its own pixels. */
     #pinSize(): { width: number; height: number } {
-        const frame = this.window.get_frame_rect();
-        return { width: frame.width, height: frame.height };
+        const { width, height } = this.window.get_buffer_rect();
+        return { width: width / this.#unit, height: height / this.#unit };
     }
 
     /**
@@ -306,12 +319,14 @@ class WindowShadow {
     #layOut(): void {
         const box = this.#box;
         if (box === null) return;
+        // The pin may have been taken to a monitor where its pixels are another size.
+        if (this.#unitHere() !== this.#unit) this.#constrain(box);
         const { width, height } = this.#pinSize();
         // Not yet known before the first paint on a view; its change lays out again.
         const reported = box.get_resource_scale();
-        const scale = reported > 0 ? reported : 1;
+        const scale = (reported > 0 ? reported : 1) * this.#unit;
         const radius = this.#look.radius;
-        const key = `${width}x${height}@${scale}r${radius}`;
+        const key = `${width}x${height}@${scale}/${this.#unit}r${radius}`;
         if (key === this.#laidOut) return;
         this.#laidOut = key;
         this.#syncPivot();
@@ -341,10 +356,10 @@ class WindowShadow {
     ): Clutter.Actor {
         const piece = new Clutter.Actor({
             reactive: false,
-            x: rect.x + m.left,
-            y: rect.y + m.top,
-            width: rect.width,
-            height: rect.height,
+            x: (rect.x + m.left) * this.#unit,
+            y: (rect.y + m.top) * this.#unit,
+            width: rect.width * this.#unit,
+            height: rect.height * this.#unit,
             content,
             content_gravity: Clutter.ContentGravity.RESIZE_FILL,
         });

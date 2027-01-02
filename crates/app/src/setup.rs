@@ -908,6 +908,7 @@ pub fn launched(app: &adw::Application) {
         return;
     };
     glib::spawn_future_local(async move {
+        let _busy = crate::busy::begin();
         let found = status(&connection).await;
         let welcomed = settings::Settings::load().welcomed();
         info!(?found, welcomed, "launched from the app grid");
@@ -927,8 +928,10 @@ pub fn present(connection: &gio::DBusConnection, found: Status) {
         return;
     }
     let (dialog, refresh) = build(connection, found);
+    crate::prefs::close_on_ctrl_w(&dialog);
     OPEN.with(|open| *open.borrow_mut() = Some((dialog.clone(), refresh)));
     dialog.present(None::<&gtk::Widget>);
+    crate::icons::hold_dialog(&dialog);
     info!("welcome window shown");
 }
 
@@ -1300,7 +1303,7 @@ pub fn after_handshake(app: &adw::Application, found: &Status) {
     let notification = gio::Notification::new(title);
     notification.set_body(Some(body));
     notification.add_button(button.0, button.1);
-    app.send_notification(Some("extension-stale"), &notification);
+    crate::notify::at_start(app, "extension-stale", notification);
     info!(?found, title, "told the user about the extension");
 }
 
@@ -1312,6 +1315,7 @@ pub fn register(app: &adw::Application) {
         welcome.connect_activate(move |_, _| {
             let Some(connection) = app.dbus_connection() else { return };
             glib::spawn_future_local(async move {
+                let _busy = crate::busy::begin();
                 let found = status(&connection).await;
                 present(&connection, found);
             });

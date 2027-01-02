@@ -19,7 +19,8 @@ use gtk::{cairo, gdk, graphene, gsk};
 use octosnap_scene::redact as ops;
 use octosnap_scene::style::{ArrowHead, RedactStyle, Rgba, SpotlightShape, arrowhead_length};
 use octosnap_scene::{
-    Background, BackgroundParams, Bounds, Geometry, Object, Placement, Point, Scene, magnifier,
+    Background, BackgroundParams, Bounds, Geometry, Object, Orientation, Placement, Point, Scene,
+    magnifier,
 };
 
 use super::redact::Raster;
@@ -357,37 +358,48 @@ fn on_the_picture(
 /// The pixels are never turned (D91): the file the editor opened is the file it still has,
 /// and the turns are a transform around the one `append_texture` that draws it. Which is
 /// also why a rotate costs nothing and undoes exactly -- there is no resample to undo.
+fn append_base(snapshot: &gtk::Snapshot, texture: &gdk::Texture, base: &octosnap_scene::Base) {
+    let whole = Bounds::new(0.0, 0.0, base.width, base.height);
+    laid(snapshot, base.orientation, whole, |snapshot, rect| {
+        snapshot.append_texture(texture, rect);
+    });
+}
+
+/// A picture drawn into `to` as `orientation` lays it: the capture, and an inserted picture
+/// (D222). `draw` is given the rect its pixels fill in their own axes.
 ///
 /// The order is the orientation's own: the mirror is innermost, in the texture's space,
 /// and the quarter turns are outside it. `Orientation::mirror` is the algebra that keeps
 /// composing them in that order honest.
 #[allow(clippy::cast_possible_truncation)]
-fn append_base(snapshot: &gtk::Snapshot, texture: &gdk::Texture, base: &octosnap_scene::Base) {
-    let orientation = base.orientation;
-    // The texture's own rect: the document's, with the axes put back.
-    let (tw, th) = if orientation.swaps_axes() {
-        (base.height, base.width)
-    } else {
-        (base.width, base.height)
-    };
+fn laid(
+    snapshot: &gtk::Snapshot,
+    orientation: Orientation,
+    to: Bounds,
+    draw: impl FnOnce(&gtk::Snapshot, &graphene::Rect),
+) {
     if orientation.is_upright() {
-        snapshot.append_texture(texture, &to_rect(Bounds::new(0.0, 0.0, tw, th)));
+        draw(snapshot, &to_rect(to));
         return;
     }
+    // The texture's own rect: the one it fills, with the axes put back.
+    let (tw, th) =
+        if orientation.swaps_axes() { (to.height, to.width) } else { (to.width, to.height) };
     snapshot.save();
-    // Each turn moves the texture's rect off the origin by one of the document's sides;
-    // the translate brings it back before the rotation happens.
+    snapshot.translate(&graphene::Point::new(to.x as f32, to.y as f32));
+    // Each turn moves the texture's rect off the origin by one of the rect's sides; the
+    // translate brings it back before the rotation happens.
     match orientation.quarter {
         1 => {
-            snapshot.translate(&graphene::Point::new(base.width as f32, 0.0));
+            snapshot.translate(&graphene::Point::new(to.width as f32, 0.0));
             snapshot.rotate(90.0);
         }
         2 => {
-            snapshot.translate(&graphene::Point::new(base.width as f32, base.height as f32));
+            snapshot.translate(&graphene::Point::new(to.width as f32, to.height as f32));
             snapshot.rotate(180.0);
         }
         3 => {
-            snapshot.translate(&graphene::Point::new(0.0, base.height as f32));
+            snapshot.translate(&graphene::Point::new(0.0, to.height as f32));
             snapshot.rotate(270.0);
         }
         _ => {}
@@ -396,7 +408,7 @@ fn append_base(snapshot: &gtk::Snapshot, texture: &gdk::Texture, base: &octosnap
         snapshot.translate(&graphene::Point::new(tw as f32, 0.0));
         snapshot.scale(-1.0, 1.0);
     }
-    snapshot.append_texture(texture, &to_rect(Bounds::new(0.0, 0.0, tw, th)));
+    draw(snapshot, &to_rect(Bounds::new(0.0, 0.0, tw, th)));
     snapshot.restore();
 }
 
@@ -696,13 +708,11 @@ pub fn append_object(
         // Scaled to the bounds rather than covered: §4.14 gives the object "move/resize
         // handles", so the rect the user dragged *is* the answer. The insert picks a rect
         // of the picture's own proportions, which is where the aspect is decided.
-        Geometry::Image { bounds, .. } => {
+        Geometry::Image { bounds, orientation, .. } => {
             if let Some(texture) = picture {
-                snapshot.append_scaled_texture(
-                    texture,
-                    gsk::ScalingFilter::Trilinear,
-                    &to_rect(bounds.normalised()),
-                );
+                laid(snapshot, *orientation, bounds.normalised(), |snapshot, rect| {
+                    snapshot.append_scaled_texture(texture, gsk::ScalingFilter::Trilinear, rect);
+                });
             }
         }
         // `spec/05` §4.13's background object, which after `spec/05` §4.11's crop has one
@@ -1468,6 +1478,73 @@ mod tests {
         assert_eq!(under(Point::new(60.0, 100.0)), 0xffff_0000, "red");
     }
 
+    /// D222: an inserted picture lies in its bounds as its orientation says, each of its
+    /// quarters where [`Orientation::place`] puts it, and so does the capture.
+    ///
+    /// In a nested shell, as the tests below: `--ignored a_turned_picture`.
+    #[gtk::test]
+    #[ignore = "draws through GTK, which needs a display"]
+    fn a_turned_picture_is_drawn_turned_and_not_squashed() {
+        use octosnap_scene::{Base, Scene};
+        // Four quarters of four colours, wider than it is high.
+        let (width, height) = (40_usize, 20_usize);
+        let colours = [0xffff_0000_u32, 0xff00_ff00, 0xff00_00ff, 0xffff_ffff];
+        let quarter = |x: f64, y: f64| colours[usize::from(x >= 20.0) + 2 * usize::from(y >= 10.0)];
+        #[allow(clippy::cast_precision_loss)]
+        let bytes: Vec<u8> = (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x as f64, y as f64)))
+            .flat_map(|(x, y)| quarter(x, y).to_le_bytes())
+            .collect();
+        let texture: gdk::Texture = gdk::MemoryTexture::new(
+            40,
+            20,
+            gdk::MemoryFormat::B8g8r8a8Premultiplied,
+            &glib::Bytes::from_owned(bytes),
+            width * 4,
+        )
+        .upcast();
+        for turns in 0..4 {
+            for mirrored in [false, true] {
+                let orientation = Orientation { quarter: turns, mirrored };
+                let (across, down) =
+                    if orientation.swaps_axes() { (20.0, 40.0) } else { (40.0, 20.0) };
+                let mut base = Base::new("base.png", across, down, 1.0);
+                base.orientation = orientation;
+                let scene = Scene::new(base);
+                let bounds = Bounds::new(8.0, 4.0, across, down);
+                let file = "a.png".to_owned();
+                let geometry = Geometry::Image { bounds, file, orientation };
+                let object = Object::new(1, 0, Style::default(), geometry);
+                for (name, origin) in [("picture", (8.0, 4.0)), ("capture", (0.0, 0.0))] {
+                    let snapshot = gtk::Snapshot::new();
+                    if name == "capture" {
+                        append_base(&snapshot, &texture, &scene.base);
+                    } else {
+                        append_object(&snapshot, &object, &scene, None, None, Some(&texture));
+                    }
+                    let node = snapshot.to_node().unwrap();
+                    let mut image =
+                        cairo::ImageSurface::create(cairo::Format::ARgb32, 56, 56).unwrap();
+                    {
+                        let cr = cairo::Context::new(&image).unwrap();
+                        node.draw(&cr);
+                    }
+                    let stride = usize::try_from(image.stride()).unwrap();
+                    let data = image.data().unwrap();
+                    // The middle of each quarter of the stored picture.
+                    for (x, y) in [(10.0, 5.0), (30.0, 5.0), (10.0, 15.0), (30.0, 15.0)] {
+                        let at = orientation.place(Point::new(x, y), across, down);
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let i =
+                            (at.y + origin.1) as usize * stride + (at.x + origin.0) as usize * 4;
+                        let got = u32::from_ne_bytes(data[i..i + 4].try_into().unwrap());
+                        assert_eq!(got, quarter(x, y), "{name} {orientation:?} at {x},{y}");
+                    }
+                }
+            }
+        }
+    }
+
     /// D189: a background over the right half of a picture red on the left and blue on the
     /// right, with a green margin of 20, at square corners and round, with and without a
     /// spotlight at full opacity on the picture's top-left. The margin is green, never the
@@ -1567,7 +1644,12 @@ mod tests {
             scene.add(Object::new(-1, 0, Style::new(green, 1, false), geometry));
             let bounds = Bounds::new(110.0, 10.0, 30.0, 30.0);
             let file = "assets/red.png".to_owned();
-            scene.add(Object::new(1, 0, Style::default(), Geometry::Image { bounds, file }));
+            scene.add(Object::new(
+                1,
+                0,
+                Style::default(),
+                Geometry::Image { bounds, file, orientation: Default::default() },
+            ));
             if spot {
                 let shape = SpotlightShape::Rectangle;
                 let bounds = Bounds::new(10.0, 10.0, 20.0, 20.0);
@@ -1628,7 +1710,12 @@ mod tests {
             scene.add(Object::new(-1, 0, Style::new(green, 1, false), geometry));
             let bounds = Bounds::new(110.0, 10.0, 30.0, 30.0);
             let file = "assets/red.png".to_owned();
-            scene.add(Object::new(1, 0, Style::default(), Geometry::Image { bounds, file }));
+            scene.add(Object::new(
+                1,
+                0,
+                Style::default(),
+                Geometry::Image { bounds, file, orientation: Default::default() },
+            ));
             let params = BackgroundParams {
                 background: Background::Color { color: Rgba::new(1.0, 1.0, 0.0, 1.0) },
                 padding: 20.0,

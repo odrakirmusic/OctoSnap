@@ -223,6 +223,8 @@ impl PackRow {
         let watched = progress.clone();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
+            // Settings can be closed meanwhile, and the download goes on.
+            let _busy = crate::busy::begin();
             let outcome =
                 gio::spawn_blocking(move || download::install(&home, script, &watched)).await;
             // Before the row, which is gone if Settings was closed during the download:

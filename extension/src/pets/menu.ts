@@ -25,6 +25,7 @@ import { icon } from '../icons.js';
 import { error, info } from '../log.js';
 import { TOOLBAR_MODES, type ToolbarMode } from '../overlay/toolbar.js';
 import type { Rect } from '../place.js';
+import { interfaceScale } from '../units.js';
 import { type MenuPlacement, placePill, placeRing } from './menuPlace.js';
 
 /** A rect as the log writes it: `x,y wxh`, whole logical pixels. */
@@ -246,13 +247,15 @@ export class PetMenu {
     }
 
     #buildRing(): void {
+        // The style's `px` are stretched by the shell; what is placed here has to follow.
+        const size = RING_BUTTON * interfaceScale();
         const entries = this.#entries().slice(0, TOOLBAR_MODES.length);
         const caption = new St.Label({ text: 'Choose a capture', style: CAPTION_STYLE });
         this.#backdrop?.add_child(caption);
         this.#pieces.push(caption);
         const [, captionWidth] = caption.get_preferred_width(-1);
         const [, captionHeight] = caption.get_preferred_height(captionWidth);
-        const ring = placeRing(this.#options.pet, entries.length, RING_BUTTON, this.#options.area, {
+        const ring = placeRing(this.#options.pet, entries.length, size, this.#options.area, {
             width: captionWidth + 40,
             height: captionHeight,
         });
@@ -267,13 +270,13 @@ export class PetMenu {
             const button = this.#button(content, entry, RING_STYLE, RING_FOCUS_STYLE);
             this.#backdrop?.add_child(button);
             this.#pieces.push(button);
-            button.set_position(centre.x - RING_BUTTON / 2, centre.y - RING_BUTTON / 2);
+            button.set_position(centre.x - size / 2, centre.y - size / 2);
         });
         caption.set_position(ring.caption.x + 20, ring.caption.y);
         this.#caption = caption;
         this.#side = 'around';
         const buttons = ring.centres.map(c =>
-            box({ x: c.x - RING_BUTTON / 2, y: c.y - RING_BUTTON / 2, width: RING_BUTTON, height: RING_BUTTON }),
+            box({ x: c.x - size / 2, y: c.y - size / 2, width: size, height: size }),
         );
         info(`pet menu: around opened as ${buttons.join('; ')}; the pet ${box(this.#options.pet)} in ${box(this.#options.area)}`);
     }

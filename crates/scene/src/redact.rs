@@ -362,17 +362,18 @@ fn secure_blur(source: &Pixels, cell: f64, seed: u64) -> Pixels {
     let columns = along(source.width, cols);
     let rows_w = along(source.height, rows);
     let mut out = Pixels::new(source.width, source.height);
-    for (y, &(r0, r1, fv)) in rows_w.iter().enumerate() {
+    // Written a row at a time, which checks the row's bounds once and not each pixel's.
+    for (row, &(r0, r1, fv)) in out.rgba.chunks_exact_mut(source.width * 4).zip(&rows_w) {
         let top = &blurred[r0 * cols..(r0 + 1) * cols];
         let bottom = &blurred[r1 * cols..(r1 + 1) * cols];
-        for (x, &(c0, c1, fu)) in columns.iter().enumerate() {
+        for (pixel, &(c0, c1, fu)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
             let mut px = [0.0f32; 4];
             for i in 0..4 {
                 let a = top[c0][i] * (1.0 - fu) + top[c1][i] * fu;
                 let b = bottom[c0][i] * (1.0 - fu) + bottom[c1][i] * fu;
                 px[i] = a * (1.0 - fv) + b * fv;
             }
-            out.set(x, y, unpremultiply(px));
+            *pixel = unpremultiply(px);
         }
     }
     out
@@ -413,16 +414,25 @@ fn premultiply(px: [u8; 4]) -> Px {
 
 fn unpremultiply(px: Px) -> [u8; 4] {
     let a = px[3].clamp(0.0, 255.0);
-    let to_byte = |v: f32| {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let b = v.round().clamp(0.0, 255.0) as u8;
-        b
-    };
     if a < 0.5 {
         return [0, 0, 0, 0];
     }
     let k = 255.0 / a;
     [to_byte(px[0] * k), to_byte(px[1] * k), to_byte(px[2] * k), to_byte(a)]
+}
+
+/// The nearest byte to `v`, halves upwards, held to 0..=255: for every `f32` what
+/// `v.round().clamp(0.0, 255.0) as u8` answers.
+///
+/// Written out because `round` is a call into the maths library on an x86-64 processor
+/// without SSE4.1, which the build allows for, and it was made four times a pixel: a
+/// sixth of a smooth blur's time and more than a third of a secure one's.
+fn to_byte(v: f32) -> u8 {
+    let v = if v >= 255.0 { 255.0 } else { v };
+    // Towards zero, and nought for what is below nought or not a number.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let whole = v as u8;
+    whole + u8::from(v - f32::from(whole) >= 0.5)
 }
 
 // --- Blur (smooth) ------------------------------------------------------------------------
@@ -658,6 +668,29 @@ mod tests {
         // Out-of-range values are clamped, not extrapolated.
         assert!((level(7.0) - 10.0).abs() < 1e-9);
         assert!((level(-3.0) - 1.0).abs() < 1e-9);
+    }
+
+    /// A redaction is re-rasterised from its seed when a project is opened again, so the
+    /// rounding must be the one it was saved with, to the bit.
+    #[test]
+    fn to_byte_rounds_as_round_and_clamp_did() {
+        let old = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+        let check = |v: f32| assert_eq!(to_byte(v), old(v), "{v} ({:#x})", v.to_bits());
+        // Every half, where the two could part, with the floats either side of it.
+        for whole in -3..260_i16 {
+            let half = f32::from(whole) + 0.5;
+            for v in [half.next_down(), half, half.next_up(), f32::from(whole)] {
+                check(v);
+            }
+        }
+        // And a stride through every float from nought to 300.
+        for bits in (0..=300.0_f32.to_bits()).step_by(997) {
+            check(f32::from_bits(bits));
+            check(-f32::from_bits(bits));
+        }
+        for v in [-0.0, f32::MAX, f32::MIN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            check(v);
+        }
     }
 
     /// `spec/05` §11 item 6: "Pixelate on the same region twice with different seeds

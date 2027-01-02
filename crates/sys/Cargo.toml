@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "octosnap-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# The one crate that may hold unsafe code (D221), so it cannot inherit the workspace's lints.
+# These are the workspace's with one change: unsafe code is denied where the workspace forbids
+# it, so that the two functions that need it can allow it, each saying why it is sound. Every
+# other crate keeps `forbid`.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+todo = "warn"
+
+[target.'cfg(target_env = "gnu")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"

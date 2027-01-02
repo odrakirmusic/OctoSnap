@@ -92,7 +92,8 @@ pub struct StreamSource {
     pub connector: String,
     pub rect: Rect,
     pub scale: f64,
-    /// Hertz, or `None` when not known. Only [`GifSettings::fps_for`] reads it.
+    /// Hertz, or `None` when not known. [`GifSettings::fps_for`] reads it, and so does what
+    /// the compositor is asked to send ([`stream_rate`], [`live_stream_rate`]).
     pub refresh: Option<f64>,
 }
 
@@ -144,6 +145,10 @@ pub struct GifPlan {
     pub quality: u8,
     /// Mutter's `cursor-mode`: 0 hidden, 1 embedded (2, metadata, is M9's Studio mode).
     pub cursor_mode: u32,
+    /// The most frames a second the compositor is asked to send, as a fraction, or `None`
+    /// to take every frame the monitor draws ([`stream_rate`]).
+    #[serde(default)]
+    pub max_framerate: Option<(u32, u32)>,
 }
 
 impl GifPlan {
@@ -204,6 +209,7 @@ impl GifPlan {
             output,
             quality: settings.quality,
             cursor_mode: u32::from(settings.cursor),
+            max_framerate: stream_rate(fps, source.refresh),
         })
     }
 
@@ -213,6 +219,61 @@ impl GifPlan {
     pub fn is_whole_monitor(&self) -> bool {
         self.region == self.stream
     }
+}
+
+/// The `max-framerate` to ask Mutter for when a recording at `fps` takes a monitor that
+/// draws `refresh` frames a second, as a numerator and a denominator.
+///
+/// Mutter paints the stage afresh and reads it back for every frame it sends, on the shell's
+/// own main loop, and `videorate` then throws most of them away: three in four at fifteen
+/// frames a second on a sixty-hertz screen (D215).
+///
+/// Asked only where a GIF frame is an even number of refreshes, four or more, to within half
+/// a percent: `every` of them. Mutter is then left to send two frames for each of the GIF's,
+/// `every / 2` refreshes apart, and the ones `videorate` keeps are `every` apart, so the
+/// GIF's cadence is D111's still. Any other pair is left to `videorate`, which has every
+/// refresh to choose from: fifteen on a 144 Hz screen has no such frames to ask for.
+///
+/// Two and not one. Mutter counts its interval from the last frame it sent, so one painted
+/// late pushes back every one after it, and with a single frame to a slot `videorate` has
+/// nothing to fill the gap with: the GIF holds a frame for two slots and then jumps. On a
+/// busy machine that happened two to five times as often as with every refresh to choose
+/// from, at fifteen frames a second of a sixty-hertz screen and at forty of a 120 Hz one.
+/// So two or three refreshes to a frame, thirty on sixty hertz for one, ask for nothing.
+///
+/// The number asked is half a refresh short of the spacing wanted, not the rate that spacing
+/// makes. Mutter refuses a frame that comes sooner than the interval after the last one, and
+/// refreshes are not to the microsecond: asked for exactly sixty's half, the second refresh
+/// would be refused whenever it came a moment early, and the third taken instead.
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn stream_rate(fps: u32, refresh: Option<f64>) -> Option<(u32, u32)> {
+    let hz = refresh.filter(|hz| hz.is_finite() && (1.0..=1000.0).contains(hz))?;
+    let every = (hz / f64::from(fps.max(1))).round();
+    if every < 4.0 || every % 2.0 != 0.0 || (hz - every * f64::from(fps)).abs() > hz * 0.005 {
+        return None;
+    }
+    // hz / (every / 2 - 1 / 2), with the refresh in thousandths.
+    Some(((hz * 2000.0).round() as u32, (every as u32 - 1) * 1000))
+}
+
+/// The `max-framerate` a live view ([`crate::live`]) asks for, when it wants `rate` frames a
+/// second of a monitor that draws `refresh`.
+///
+/// A third over the rate, because Mutter refuses a frame that comes sooner than the interval
+/// after the last one: at exactly thirty, a sixty-hertz screen's second refresh would be
+/// refused whenever it came a moment early. Forty is every second refresh of 60 Hz and every
+/// fourth of 144; on 120 Hz its interval is three refreshes exactly, so frames come three or
+/// four apart. A live view has no cadence to keep, as a GIF does: its reader takes whatever
+/// is newest.
+///
+/// Nothing is asked of a screen under twice the rate, or of one whose rate is not known:
+/// there is little to save, and a number above the refresh fails the stream. Every frame
+/// such a screen draws is then taken.
+#[must_use]
+pub fn live_stream_rate(rate: u32, refresh: Option<f64>) -> Option<(u32, u32)> {
+    let enough = f64::from(rate) * 2.0 - 1.0;
+    refresh.filter(|hz| hz.is_finite() && *hz >= enough).map(|_| (rate.saturating_mul(4), 3))
 }
 
 /// A logical offset in physical pixels, rounded to nearest (D23).
@@ -331,6 +392,7 @@ mod tests {
         assert_eq!(plan.crop, Crop { left: 640, top: 300, right: 640, bottom: 500 });
         assert_eq!(plan.output, Size { width: 640, height: 400 });
         assert_eq!(plan.connector, "Meta-0");
+        assert_eq!(plan.max_framerate, None, "a refresh not known holds nothing back");
         assert!(!plan.is_whole_monitor());
     }
 
@@ -459,6 +521,61 @@ mod tests {
             GifPlan::new(Rect::new(0, 0, 10, 10), &source, hidden).expect("plan").cursor_mode,
             0
         );
+    }
+
+    /// The compositor is held to refreshes `videorate` can keep evenly spaced, two for each
+    /// frame of the GIF, so that a late one does not leave a slot with nothing: and so only
+    /// where a GIF frame is an even number of refreshes, four or more.
+    #[test]
+    fn the_stream_is_held_to_two_frames_for_each_of_the_gifs() {
+        // The refreshes between two frames Mutter is left to send: the first that is not
+        // sooner than the interval it is held to.
+        let apart = |fps, hz| {
+            stream_rate(fps, Some(hz))
+                .map(|(n, d)| (hz / (f64::from(n) / f64::from(d))).ceil() as u32)
+        };
+        // Four refreshes to a frame: forty a second asked, which is every second one.
+        assert_eq!(stream_rate(15, Some(60.0)), Some((120_000, 3_000)));
+        assert_eq!(apart(15, 60.0), Some(2));
+        assert_eq!(apart(10, 60.0), Some(3));
+        assert_eq!(apart(30, 120.0), Some(2));
+        assert_eq!(apart(15, 120.0), Some(4));
+        assert_eq!(apart(24, 144.0), Some(3));
+        // A panel's own odd numbers are the whole fractions they are meant to be.
+        assert_eq!(apart(15, 59.94), Some(2));
+        assert_eq!(apart(15, 60.025901794433594), Some(2));
+        assert_eq!(apart(30, 119.99758911132812), Some(2));
+        // Every interval Mutter is held to sits between two refreshes, so that neither
+        // one is taken or refused by the jitter of a clock.
+        for (fps, hz) in [(15, 60.0), (10, 60.0), (15, 120.0), (30, 120.0), (24, 144.0)] {
+            let (n, d) = stream_rate(fps, Some(hz)).expect("an even fraction");
+            let interval = hz * f64::from(d) / f64::from(n);
+            assert!((interval.fract() - 0.5).abs() < 0.001, "{fps} of {hz}: {interval}");
+        }
+        // Two or three refreshes to a frame leave no second one to ask for, and an odd
+        // number has no whole half.
+        for (fps, hz) in [(30, 60.0), (40, 120.0), (48, 144.0), (24, 120.0), (10, 50.0)] {
+            assert_eq!(stream_rate(fps, Some(hz)), None, "{fps} of {hz}");
+        }
+        // Not a whole fraction: every refresh is left for `videorate` to choose from.
+        for (fps, hz) in [(24, 60.0), (50, 60.0), (15, 144.0), (30, 144.0), (38, 75.0)] {
+            assert_eq!(stream_rate(fps, Some(hz)), None, "{fps} of {hz}");
+        }
+        // Nothing to hold back, and nothing to hold it by.
+        assert_eq!(stream_rate(30, Some(30.0)), None);
+        assert_eq!(stream_rate(50, Some(50.0)), None);
+        assert_eq!(stream_rate(15, None), None);
+        assert_eq!(stream_rate(15, Some(f64::NAN)), None);
+    }
+
+    #[test]
+    fn a_live_view_is_held_to_a_third_over_its_rate_where_the_screen_is_twice_it() {
+        for hz in [59.94, 60.0, 75.0, 120.0, 143.98] {
+            assert_eq!(live_stream_rate(30, Some(hz)), Some((120, 3)), "{hz} Hz");
+        }
+        assert_eq!(live_stream_rate(30, Some(50.0)), None);
+        assert_eq!(live_stream_rate(30, Some(30.0)), None);
+        assert_eq!(live_stream_rate(30, None), None);
     }
 
     #[test]

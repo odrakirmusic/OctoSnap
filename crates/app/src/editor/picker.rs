@@ -18,7 +18,7 @@
 //! any colour red the moment the value slider passes through black. The `hue` cell here is
 //! the fix, and the test in `scene::style` states the trap.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -330,13 +330,15 @@ type Ping = RefCell<Option<Box<dyn Fn()>>>;
 pub struct Picker {
     popover: gtk::Popover,
     stack: gtk::Stack,
-    square: square::Square,
-    hue_bar: bar::Bar,
-    alpha_bar: bar::Bar,
-    round: Preview,
-    hex: gtk::Entry,
-    fields: [gtk::SpinButton; 4],
-    saved: gtk::Box,
+    /// The second stage, built the first time the wheel is pressed. It is the larger half
+    /// of the picker, and every options row has one or two pickers in it: built with the
+    /// picker, it was built and dropped a dozen times as each editor opened, to measure
+    /// rows nobody had asked to see.
+    expanded: OnceCell<Expanded>,
+    /// The "none" chip's name, on a picker that has one.
+    none: Option<String>,
+    /// `my-colors` as it was when the picker was made, which the second stage shows.
+    saved_colors: Vec<String>,
     color: Cell<Rgba>,
     /// Whether this is §2's one row with opacity, which decides what a colour chosen
     /// whole does with the alpha: see [`chosen_alpha`].
@@ -349,6 +351,38 @@ pub struct Picker {
     on_change: ColorSink,
     on_pick: Ping,
     on_none: Ping,
+}
+
+/// The widgets of §2's expanded stage that the current colour is shown in.
+struct Expanded {
+    square: square::Square,
+    hue_bar: bar::Bar,
+    alpha_bar: bar::Bar,
+    round: Preview,
+    hex: gtk::Entry,
+    fields: [gtk::SpinButton; 4],
+    saved: gtk::Box,
+}
+
+impl Expanded {
+    fn new(color: Rgba) -> Self {
+        Self {
+            square: square::Square::new(),
+            hue_bar: bar::Bar::new(bar::Mode::Hue),
+            alpha_bar: bar::Bar::new(bar::Mode::Alpha(color)),
+            round: Preview::new(Kind::Color(color)),
+            hex: gtk::Entry::new(),
+            fields: [
+                gtk::SpinButton::with_range(0.0, 255.0, 1.0),
+                gtk::SpinButton::with_range(0.0, 255.0, 1.0),
+                gtk::SpinButton::with_range(0.0, 255.0, 1.0),
+                // §2: "four numeric fields labelled R G B Alpha where **alpha is 0-100**
+                // rather than 0-255".
+                gtk::SpinButton::with_range(0.0, 100.0, 1.0),
+            ],
+            saved: gtk::Box::new(gtk::Orientation::Vertical, 4),
+        }
+    }
 }
 
 impl Picker {
@@ -380,20 +414,9 @@ impl Picker {
         let picker = Rc::new(Self {
             popover: gtk::Popover::new(),
             stack: gtk::Stack::new(),
-            square: square::Square::new(),
-            hue_bar: bar::Bar::new(bar::Mode::Hue),
-            alpha_bar: bar::Bar::new(bar::Mode::Alpha(color)),
-            round: Preview::new(Kind::Color(color)),
-            hex: gtk::Entry::new(),
-            fields: [
-                gtk::SpinButton::with_range(0.0, 255.0, 1.0),
-                gtk::SpinButton::with_range(0.0, 255.0, 1.0),
-                gtk::SpinButton::with_range(0.0, 255.0, 1.0),
-                // §2: "four numeric fields labelled R G B Alpha where **alpha is 0-100**
-                // rather than 0-255".
-                gtk::SpinButton::with_range(0.0, 100.0, 1.0),
-            ],
-            saved: gtk::Box::new(gtk::Orientation::Vertical, 4),
+            expanded: OnceCell::new(),
+            none: none.map(str::to_owned),
+            saved_colors,
             color: Cell::new(color),
             with_alpha,
             hue: Cell::new(hue),
@@ -404,7 +427,6 @@ impl Picker {
         });
 
         picker.stack.add_named(&picker.build_compact(none), Some("compact"));
-        picker.stack.add_named(&picker.build_expanded(none), Some("expanded"));
         // The stack takes the visible page's size, not the largest page's. Homogeneous is
         // the default and it made the compact palette as wide as the expanded picker --
         // a column of 20 px swatches in a 270 px popover, with nothing wrong in the
@@ -414,9 +436,20 @@ impl Picker {
         picker.stack.set_vhomogeneous(false);
         picker.stack.set_visible_child_name("compact");
         picker.popover.set_child(Some(&picker.stack));
-        picker.fill_saved(&saved_colors);
-        picker.sync();
         picker
+    }
+
+    /// The second stage, built if this is the first time it is asked for, and shown.
+    fn expand(self: &Rc<Self>) {
+        if self.expanded.get().is_none() {
+            let parts = self.expanded.get_or_init(|| Expanded::new(self.color.get()));
+            let page = self.build_expanded(parts);
+            self.stack.add_named(&page, Some("expanded"));
+            self.fill_saved(&self.saved_colors);
+            self.sync();
+            crate::icons::hold(&page);
+        }
+        self.stack.set_visible_child_name("expanded");
     }
 
     #[must_use]
@@ -466,25 +499,27 @@ impl Picker {
         }
     }
 
-    /// Pushes the current colour into every control that shows it.
+    /// Pushes the current colour into every control that shows it. None of them exists
+    /// before the second stage does, and it is filled as it is built.
     fn sync(&self) {
+        let Some(parts) = self.expanded.get() else { return };
         if self.syncing.replace(true) {
             return;
         }
         let color = self.color.get();
         let (_, saturation, value) = color.to_hsv();
-        self.square.set_hsv(self.hue.get(), saturation, value);
-        self.hue_bar.set_position(self.hue.get() / 360.0);
-        self.alpha_bar.set_mode(bar::Mode::Alpha(color));
-        self.alpha_bar.set_position(color.a);
-        self.round.set_kind(Kind::Color(color));
+        parts.square.set_hsv(self.hue.get(), saturation, value);
+        parts.hue_bar.set_position(self.hue.get() / 360.0);
+        parts.alpha_bar.set_mode(bar::Mode::Alpha(color));
+        parts.alpha_bar.set_position(color.a);
+        parts.round.set_kind(Kind::Color(color));
         // §2: "a **Hex** field written without a leading `#`".
-        self.hex.set_text(&color.to_hex());
+        parts.hex.set_text(&color.to_hex());
         let (r, g, b) = color.to_rgb8();
-        self.fields[0].set_value(f64::from(r));
-        self.fields[1].set_value(f64::from(g));
-        self.fields[2].set_value(f64::from(b));
-        self.fields[3].set_value((color.a * 100.0).round());
+        parts.fields[0].set_value(f64::from(r));
+        parts.fields[1].set_value(f64::from(g));
+        parts.fields[2].set_value(f64::from(b));
+        parts.fields[3].set_value((color.a * 100.0).round());
         self.syncing.set(false);
     }
 
@@ -524,7 +559,7 @@ impl Picker {
             let picker = Rc::downgrade(self);
             expand.connect_clicked(move |_| {
                 if let Some(picker) = picker.upgrade() {
-                    picker.stack.set_visible_child_name("expanded");
+                    picker.expand();
                 }
             });
         }
@@ -570,7 +605,7 @@ impl Picker {
     /// §2's expanded stage, in the order §2 lists it: the ten presets, the ten My Colors
     /// slots, then the square, the two sliders, the round preview, Hex, the eyedropper,
     /// R G B Alpha, and Add to My Colors.
-    fn build_expanded(self: &Rc<Self>, none: Option<&str>) -> gtk::Widget {
+    fn build_expanded(self: &Rc<Self>, parts: &Expanded) -> gtk::Widget {
         let with_alpha = self.with_alpha;
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         pad(&root);
@@ -595,7 +630,7 @@ impl Picker {
         header.append(&title);
         // At the end of the header, not above the presets: there it would push the two
         // columns of ten out of line with each other.
-        if let Some(name) = none {
+        if let Some(name) = self.none.as_deref() {
             let chip = self.none_button(name);
             chip.set_hexpand(true);
             chip.set_halign(gtk::Align::End);
@@ -612,7 +647,7 @@ impl Picker {
             presets.append(&self.swatch_button(color, name));
         }
         body.append(&presets);
-        body.append(&self.saved);
+        body.append(&parts.saved);
 
         let right = gtk::Box::new(gtk::Orientation::Vertical, 8);
 
@@ -624,43 +659,45 @@ impl Picker {
             drag.connect_drag_begin(move |_, x, y| {
                 start.set((x, y));
                 let Some(picker) = picker.upgrade() else { return };
-                let (s, v) = picker.square.at(x, y);
+                let Some(parts) = picker.expanded.get() else { return };
+                let (s, v) = parts.square.at(x, y);
                 picker.set_from_hsv(s, v);
             });
             let picker = Rc::downgrade(self);
             drag.connect_drag_update(move |gesture, dx, dy| {
                 let Some(picker) = picker.upgrade() else { return };
                 let Some((sx, sy)) = gesture.start_point() else { return };
-                let (s, v) = picker.square.at(sx + dx, sy + dy);
+                let Some(parts) = picker.expanded.get() else { return };
+                let (s, v) = parts.square.at(sx + dx, sy + dy);
                 picker.set_from_hsv(s, v);
             });
-            self.square.add_controller(drag);
+            parts.square.add_controller(drag);
         }
-        right.append(&self.square);
+        right.append(&parts.square);
 
         // The hue slider, then the alpha slider. §2 has both; the alpha one appears for
         // every tool here because the picker is one widget -- but only the row that §2
         // gives opacity opens it with a meaningful value, and the swatch buttons above
         // reset alpha to 100 % for the others.
-        self.wire_bar(&self.hue_bar, true);
-        right.append(&self.hue_bar);
+        self.wire_bar(&parts.hue_bar, true);
+        right.append(&parts.hue_bar);
         if with_alpha {
-            self.wire_bar(&self.alpha_bar, false);
-            right.append(&self.alpha_bar);
+            self.wire_bar(&parts.alpha_bar, false);
+            right.append(&parts.alpha_bar);
         }
 
         // The round preview, the Hex field and the eyedropper, on one line.
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        line.append(&self.round);
-        self.hex.set_max_width_chars(8);
-        self.hex.set_width_chars(8);
-        self.hex.set_placeholder_text(Some("RRGGBB"));
-        self.hex.set_tooltip_text(Some("Hex, without the #"));
+        line.append(&parts.round);
+        parts.hex.set_max_width_chars(8);
+        parts.hex.set_width_chars(8);
+        parts.hex.set_placeholder_text(Some("RRGGBB"));
+        parts.hex.set_tooltip_text(Some("Hex, without the #"));
         {
             let picker = Rc::downgrade(self);
             // On activate rather than on every keystroke: half a hex string is a valid
             // shorter one, so `E0` would be read as a colour the moment it was typed.
-            self.hex.connect_activate(move |entry| {
+            parts.hex.connect_activate(move |entry| {
                 let Some(picker) = picker.upgrade() else { return };
                 let text = entry.text();
                 match Rgba::from_hex(text.trim()) {
@@ -670,7 +707,7 @@ impl Picker {
                 }
             });
         }
-        line.append(&self.hex);
+        line.append(&parts.hex);
         let dropper = gtk::Button::builder()
             .icon_name("color-select-symbolic")
             .tooltip_text("Pick a colour from the picture")
@@ -698,7 +735,7 @@ impl Picker {
             caption.add_css_class("caption");
             caption.add_css_class("dim-label");
             cell.append(&caption);
-            let field = &self.fields[index];
+            let field = &parts.fields[index];
             field.set_width_chars(3);
             field.set_max_width_chars(4);
             {
@@ -772,9 +809,10 @@ impl Picker {
     }
 
     fn set_from_fields(self: &Rc<Self>) {
+        let Some(parts) = self.expanded.get() else { return };
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let channel = |i: usize| self.fields[i].value().round() as u8;
-        let alpha = self.fields[3].value() / 100.0;
+        let channel = |i: usize| parts.fields[i].value().round() as u8;
+        let alpha = parts.fields[3].value() / 100.0;
         let color =
             Rgba { a: alpha, ..self.color.get() }.with_rgb8(channel(0), channel(1), channel(2));
         // Typed channels are a colour arriving from elsewhere, so the hue is re-read --
@@ -784,13 +822,14 @@ impl Picker {
 
     /// §2's My Colors column: ten slots, "dashed empty circles until filled".
     fn fill_saved(self: &Rc<Self>, colors: &[String]) {
-        while let Some(child) = self.saved.first_child() {
-            self.saved.remove(&child);
+        let Some(parts) = self.expanded.get() else { return };
+        while let Some(child) = parts.saved.first_child() {
+            parts.saved.remove(&child);
         }
         for slot in 0..MY_COLORS {
             let color = colors.get(slot).and_then(|hex| Rgba::from_hex(hex));
             match color {
-                Some(color) => self.saved.append(&self.swatch_button(color, "Saved colour")),
+                Some(color) => parts.saved.append(&self.swatch_button(color, "Saved colour")),
                 None => {
                     let empty = Preview::new(Kind::Empty);
                     let button = gtk::Button::builder()
@@ -799,7 +838,7 @@ impl Picker {
                         .sensitive(false)
                         .tooltip_text("Empty slot")
                         .build();
-                    self.saved.append(&button);
+                    parts.saved.append(&button);
                 }
             }
         }

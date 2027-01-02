@@ -23,10 +23,12 @@ use crate::{Bounds, Gray};
 /// not the side, and thirty-ish rows is what `resize_long` was aiming at all along.
 ///
 /// Measured on a 1920x1200 desktop screenshot: at 11 px a box the read is unusable, at
-/// 22 px it is half there, at 30 px every label and button on it comes back.
+/// 22 px it is half there, at 30 px every label and button on it comes back. Twenty-four rows
+/// are a third less to look at, and read Latin type as well over 365,000 characters, but twice
+/// as much of long Arabic lines wrongly. Thirty-six and forty-two are no better (D212).
 const TALL: u32 = 30;
-/// The most pixels worth handing the detector. Detection costs about 0.4 us a pixel on an
-/// ordinary laptop, so this is `spec/10` §7's 1.5 s with the recogniser's share left over.
+/// The most pixels worth handing the detector, which is what a whole screen gets. With three
+/// quarters of it a 3840 x 2160 screen of 13 px type loses three times as much (D212).
 const AREA: f64 = 4_200_000.0;
 /// And the most worth handing the first, throwaway look.
 ///
@@ -47,6 +49,11 @@ const RANGE: (f64, f64) = (0.4, 4.0);
 const ENOUGH: f64 = 1.2;
 /// And how many boxes the first look has to have found for its answer to mean anything.
 const FEW: usize = 3;
+/// How small a capture is, across or down, to be given room around it before it is looked
+/// at. [P]
+const SMALL: u32 = 100;
+/// And how much, on every side.
+const ROOM: u32 = 32;
 /// PaddleOCR's `min_size`: a region thinner than this either way is a speck.
 const SPECK: usize = 3;
 /// The model's stride: both sides have to be a multiple of it.
@@ -77,6 +84,46 @@ pub fn fit(width: u32, height: u32, wanted: f64) -> (u32, u32, f64) {
         (scaled.div_ceil(STRIDE) * STRIDE).max(STRIDE)
     };
     (round(width), round(height), ratio)
+}
+
+/// A small capture with room around it, or `None` for one that is large enough.
+///
+/// The detector knows a line by what is around it, and whoever selects one line, or a column
+/// of figures, cuts it close. Of 710 captures of one line a third came back with most of the
+/// line missing, or all of it (D212). The room is of the background, which is the commonest
+/// grey along the edge, and [`unroomy`] takes it off the boxes again.
+#[must_use]
+pub fn roomy(image: &Gray) -> Option<Gray> {
+    if image.width().min(image.height()) > SMALL {
+        return None;
+    }
+    let (width, room) = (image.width() as usize, ROOM as usize);
+    let rows = image.pixels().chunks_exact(width);
+    let mut greys = [0u32; 256];
+    for (at, row) in rows.clone().enumerate() {
+        let whole = at == 0 || at + 1 == rows.len();
+        let ends = [row.first(), row.last()].into_iter().flatten();
+        for grey in row.iter().filter(|_| whole).chain(ends) {
+            greys[usize::from(*grey)] += 1;
+        }
+    }
+    let (ground, _) = greys.iter().enumerate().max_by_key(|(_, many)| **many)?;
+    let (wide, tall) = (width + 2 * room, rows.len() + 2 * room);
+    let mut pixels = vec![ground as u8; wide * tall];
+    for (to, from) in pixels.chunks_exact_mut(wide).skip(room).zip(rows) {
+        to[room..room + width].copy_from_slice(from);
+    }
+    Gray::new(wide as u32, tall as u32, pixels).ok()
+}
+
+/// A box found in what [`roomy`] made, in the pixels of the capture it was made from.
+#[must_use]
+pub fn unroomy(found: Bounds, image: &Gray) -> Option<Bounds> {
+    let room = ROOM as i32;
+    let (x, y) = ((found.x - room).max(0), (found.y - room).max(0));
+    let right = (found.x + found.width - room).min(image.width() as i32);
+    let bottom = (found.y + found.height - room).min(image.height() as i32);
+    (right > x && bottom > y).then(|| Bounds::new(x, y, right - x, bottom - y))
 }
 
 /// The first, cheap look.
@@ -316,6 +363,44 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A line cut close, dark on light, with a dark pixel on its edge: the room is light.
+    #[test]
+    fn a_capture_of_one_line_is_given_room_of_its_own_background() {
+        let mut pixels = vec![230u8; 60 * 20];
+        pixels[..9].fill(20);
+        pixels[700..720].fill(20);
+        let line = Gray::new(60, 20, pixels).expect("a line");
+        let roomy = roomy(&line).expect("room");
+        assert_eq!((roomy.width(), roomy.height()), (60 + 2 * ROOM, 20 + 2 * ROOM));
+        let whole = Bounds::new(ROOM as i32, ROOM as i32, 60, 20);
+        assert_eq!(roomy.crop(whole), Some(line.clone()), "the line is in the middle, as it was");
+        let around = [(0, 0), (ROOM - 1, ROOM), (ROOM + 60, ROOM + 19), (ROOM + 5, ROOM + 20)];
+        assert!(around.iter().all(|(x, y)| roomy.at(*x, *y) == 230));
+    }
+
+    #[test]
+    fn a_capture_that_is_large_both_ways_is_looked_at_as_it_is() {
+        let given = |width: u32, height: u32| {
+            let page = Gray::new(width, height, vec![255; (width * height) as usize]);
+            roomy(&page.expect("a page")).is_some()
+        };
+        assert!(given(900, SMALL), "a line or two");
+        assert!(given(SMALL, 900), "a column of figures");
+        assert!(!given(SMALL + 1, SMALL + 1));
+    }
+
+    #[test]
+    fn a_box_from_the_roomy_capture_comes_back_in_the_captures_own_pixels() {
+        let line = Gray::new(60, 20, vec![255; 1200]).expect("a line");
+        let room = ROOM as i32;
+        let inside = Bounds::new(room + 4, room + 3, 50, 14);
+        assert_eq!(unroomy(inside, &line), Some(Bounds::new(4, 3, 50, 14)));
+        // The detector's boxes are larger than the ink, and here that is into the room.
+        let over = Bounds::new(room - 5, room - 4, 70, 28);
+        assert_eq!(unroomy(over, &line), Some(Bounds::new(0, 0, 60, 20)));
+        assert_eq!(unroomy(Bounds::new(0, 0, room, room), &line), None, "nothing of it is left");
     }
 
     #[test]

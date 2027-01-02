@@ -265,7 +265,7 @@ impl Scene {
     pub fn stack(&self) -> Vec<&Object> {
         let mut ordered: Vec<&Object> = self.objects.iter().collect();
         // Stable, so `z` ties keep creation order and the output is reproducible.
-        ordered.sort_by_key(|o| (render_group(o.kind()), o.z));
+        ordered.sort_by_key(|o| level_of(o));
         ordered
     }
 
@@ -291,12 +291,22 @@ impl Scene {
     #[must_use]
     pub fn beneath(&self, id: ObjectId) -> Vec<ObjectId> {
         let Some(subject) = self.get(id) else { return Vec::new() };
-        let key = (render_group(subject.kind()), subject.z);
-        self.render_order()
+        let level = level_of(subject);
+        self.render_list()
             .into_iter()
-            .take_while(|other| *other != id)
-            .filter(|other| self.get(*other).is_some_and(|o| (render_group(o.kind()), o.z) < key))
+            .take_while(|other| other.id != id)
+            .filter(|other| level_of(other) < level)
+            .map(|other| other.id)
             .collect()
+    }
+
+    /// [`Self::render_list`] cut where one level ends and the next begins: everything in
+    /// the levels before an object's own is [`Self::beneath`] it, and nothing beside it in
+    /// its level is. One walk of these answers that for every object at once, where
+    /// asking object by object walks the document again for each.
+    #[must_use]
+    pub fn levels(&self) -> Vec<Vec<&Object>> {
+        self.render_list().chunk_by(|a, b| level_of(a) == level_of(b)).map(<[_]>::to_vec).collect()
     }
 
     /// `spec/05` §4.13's background object, if the document has one: every background but
@@ -621,6 +631,12 @@ impl ObjectKind {
     }
 }
 
+/// Where an object stands in the drawing order: its group, then its `z`. Objects that
+/// share both are on one level.
+fn level_of(object: &Object) -> (u8, i32) {
+    (render_group(object.kind()), object.z)
+}
+
 /// `spec/05` §5.3's groups, bottom to top. The number is the layer, not a `z`.
 pub(crate) const fn render_group(kind: ObjectKind) -> u8 {
     match kind {
@@ -843,6 +859,7 @@ mod tests {
             Geometry::Image {
                 bounds: Bounds::new(0.0, 0.0, 10.0, 10.0),
                 file: "assets/a.png".into(),
+                orientation: Default::default(),
             },
         );
         let objects = [counter_at(1), rect_at(2, 0.0), redact_at(70), spotlight_at(60, 0.0), image];
@@ -890,6 +907,38 @@ mod tests {
         s.add(above);
         assert_eq!(s.beneath(second_id), vec![first_id]);
         assert!(s.beneath(first_id).is_empty(), "the lowest redaction has nothing below it");
+    }
+
+    /// The levels are [`Scene::beneath`] for every object at once: what is under one is
+    /// the levels passed before its own.
+    #[test]
+    fn what_is_beneath_an_object_is_the_levels_before_its_own() {
+        let mut s = scene();
+        for object in [
+            redact_at(1),
+            rect_at(5, 0.0),
+            redact_at(1),
+            counter_at(0),
+            redact_at(2),
+            spotlight_at(0, 0.0),
+            rect_at(5, 50.0),
+        ] {
+            s.add(object);
+        }
+        let mut hidden = rect_at(0, 10.0);
+        hidden.hidden = true;
+        let hidden_id = hidden.id;
+        s.add(hidden);
+        let mut passed = Vec::new();
+        for level in s.levels() {
+            for object in &level {
+                assert_eq!(s.beneath(object.id), passed, "{:?}", object.kind());
+            }
+            passed.extend(level.iter().map(|object| object.id));
+        }
+        assert_eq!(passed, s.render_order());
+        assert!(!passed.contains(&hidden_id), "a hidden mark is under nothing");
+        assert_eq!(s.levels().len(), 5, "two pairs share a level");
     }
 
     #[test]

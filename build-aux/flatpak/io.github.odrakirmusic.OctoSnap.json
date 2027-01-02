@@ -29,7 +29,8 @@
         "append-path": "/usr/lib/sdk/rust-stable/bin",
         "env": {
             "CARGO_HOME": "/run/build/octosnap/cargo",
-            "CARGO_NET_OFFLINE": "true"
+            "CARGO_NET_OFFLINE": "true",
+            "RUSTFLAGS": "-C link-arg=-Wl,-z,pack-relative-relocs"
         }
     },
     "cleanup": [
@@ -38,7 +39,6 @@
         "/share/doc"
     ],
     "modules": [
-        "libonnxruntime.json",
         {
             "name": "octosnap",
             "buildsystem": "meson",

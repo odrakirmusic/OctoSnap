@@ -41,6 +41,7 @@ import { APP_BUS_NAME } from './protocol.js';
 import { type Rect } from './spool.js';
 import { framesDir } from './spoolRule.js';
 import { error, info } from './log.js';
+import { interfaceScale } from './units.js';
 
 /** `spec/07` §1.1: vertical and horizontal, in both senses. */
 export type ScrollDirection = 'down' | 'up' | 'right' | 'left';
@@ -93,7 +94,7 @@ export class ScrollFrame {
     #host: St.Widget | null;
 
     constructor(rect: Rect) {
-        const outer = outlineRect(rect, FRAME_BORDER, allMonitors(), stageSize());
+        const outer = outlineRect(rect, FRAME_BORDER * interfaceScale(), allMonitors(), stageSize());
         this.#host = createOverlayHost('octosnap-scroll-frame');
         const frame = new St.Widget({ style: FRAME_STYLE, reactive: false });
         frame.set_position(outer.x, outer.y);
@@ -165,7 +166,7 @@ export class ScrollSession {
             const [cx, cy] = centreOf(this.rect);
             this.#device.notify_absolute_motion(GLib.get_monotonic_time(), cx, cy);
             this.#frame = new ScrollFrame(this.rect);
-            this.#touch();
+            this.touch();
         } catch (e) {
             this.end();
             throw e;
@@ -175,7 +176,7 @@ export class ScrollSession {
 
     /** One frame of the selection, as a PNG, and where it landed. */
     async grab(): Promise<string> {
-        this.#touch();
+        this.touch();
         const path = GLib.build_filenamev([this.#dir, `${String(this.#frames).padStart(4, '0')}.png`]);
         this.#frames += 1;
         await captureAreaToFile(this.rect, path);
@@ -201,8 +202,11 @@ export class ScrollSession {
         info(`scroll assist ${this.handle}: ended after ${this.#frames} frames`);
     }
 
-    /** Restarts the idle watchdog. Every call the app makes counts as a sign of life. */
-    #touch(): void {
+    /**
+     * Restarts the idle watchdog. Every call the app makes counts as a sign of life, and
+     * `TouchScrollAssist` is nothing else.
+     */
+    touch(): void {
         if (this.#idle !== 0) GLib.source_remove(this.#idle);
         this.#idle = GLib.timeout_add(GLib.PRIORITY_DEFAULT, IDLE_MS, () => {
             this.#idle = 0;

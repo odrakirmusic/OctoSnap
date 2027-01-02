@@ -16,7 +16,7 @@
  * sits on, and its monitor's work area the desk's edges. A throw there is a slide, slowed
  * by friction and off the edges, rather than a fall.
  *
- * Everything here is in logical pixels and seconds, on the stage's coordinates.
+ * Everything here is in the stage's pixels (`layout.ts`) and in seconds.
  */
 
 import type { Rect } from '../place.js';
@@ -26,7 +26,13 @@ export interface WorldMonitor {
     rect: Rect;
     /** Its work area: the rect less panels and a dock that holds space. */
     work: Rect;
+    /** What its windows are drawn at, and so how large an art pixel is meant to look. */
     scale: number;
+    /**
+     * How many of the monitor's pixels one of the stage's is, where that is not `scale`: 1
+     * in Mutter's physical layout (`layout.ts`, D226).
+     */
+    viewScale?: number;
 }
 
 /** Something a pet can stand on besides the floor: a pin, by the app's id for it. */

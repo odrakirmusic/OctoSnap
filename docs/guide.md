@@ -39,8 +39,9 @@ Capture Area, Capture Previous Area, Capture Fullscreen, Capture Window, Self-Ti
 Record GIF. After them come History…, Hide Desktop Icons (shown only when the desktop has
 icons), the Desktop Pets switch and Settings…. Each item shows its shortcut when it has one.
 When a newer release of the Flatpak is out, **Update OctoSnap** comes before Settings… and
-installs it, as Settings → General → Updates does. OctoSnap starts the new release once none
-of its windows is open, and the next logout finishes the extension.
+installs it, as Settings → General → Updates does. OctoSnap starts the new release once its
+windows, cards and pins, hidden ones too, have been closed for a while, and the next logout
+finishes the extension.
 
 While something is under way, the item that ends it comes first. That is **Cancel
 Countdown** during a countdown, **Start Scrolling Capture** or **Finish Scrolling Capture**
@@ -242,13 +243,16 @@ says Never until you choose a time. A card the pointer is over never closes on i
 A save is a PNG unless Settings → Screenshots → File format says JPEG or WebP. JPEG makes
 the smallest files, at the quality set below it, and puts white wherever the capture is
 see-through, as a window's shadow is. WebP is lossless and keeps the transparency, in files
-smaller than PNG's. Save As writes the format its name ends in, so `shot.webp` is a WebP
+usually smaller than PNG's. Save As writes the format its name ends in, so `shot.webp` is a WebP
 whatever the setting, and a name with no format in it gets the setting's. A capture taller
 or wider than the format can hold, 65,535 pixels for JPEG and 16,384 for WebP, is saved as
 a PNG.
 
 A closed card is not gone. Restore Recently Closed brings back the last one, and the
 [history](#the-history) keeps the rest.
+
+When a capture cannot be saved, for example because the disk is full, a notification says so
+and why.
 
 ## The editor
 
@@ -548,11 +552,6 @@ language packs, with the pack for your language ready to install. Press Install 
 and the text you captured is read as soon as the pack is in. Settings says when it is
 copied.
 
-The Flatpak brings ONNX Runtime, the library the packs run on. The app built natively uses
-the system's, and when it has none, a read says which package to install. **How to Install**
-opens the README's list, and its way for a distribution with no package. The next read after the
-install finds it.
-
 The notification that says the text was copied has **Show**, which opens the text in a
 window:
 
@@ -564,10 +563,14 @@ window:
 | Ctrl+C | Copies what is selected |
 | A click on a link | Opens it |
 | Esc | Closes the find bar, and then the window |
+| Ctrl+W | Closes the window |
 
 A QR code's address has an Open button. Settings → Advanced → Language packs installs and
 removes the packs. Text recognition, above it, chooses the language and says whether to keep
-line breaks and whether to detect links.
+line breaks and whether to detect links. Left on automatic, with several packs installed, each
+capture is read with the one its text is written in. Arabic, Persian and Urdu are copied in the
+order they are read. A line that mixes them with Latin names or code can still come out in the
+wrong order.
 
 ## Recording a GIF
 
@@ -584,7 +587,10 @@ The countdown is Settings → Recording → Countdown, 3 seconds unless you chan
 page, and the toolbar in Record mode, choose the frame rate, the largest width and the
 quality.
 
-The GIF lands in a card. Trim, Ctrl+E or Space opens it in the GIF editor:
+The GIF lands in a card. A recording that runs out of disk space, or that GNOME ends
+because the screen is locked, is kept up to that point, and a notification says that it was cut
+short. One that was running when OctoSnap or the session ended is in the history the next time
+OctoSnap starts. Trim, Ctrl+E or Space opens the GIF in the GIF editor:
 
 | Key or gesture | What it does |
 |---|---|

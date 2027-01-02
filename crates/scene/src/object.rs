@@ -17,6 +17,7 @@ use crate::handle::Handle;
 use crate::style::{
     ArrowHead, ArrowStyle, CounterStyle, RedactStyle, Rgba, SpotlightShape, Style, TextStyle,
 };
+use crate::transform::Orientation;
 
 /// `spec/05` §5.1's `"id": "01J…"`: a ULID, so ids sort by creation and never collide
 /// across a merge of two projects.
@@ -211,6 +212,11 @@ pub enum Geometry {
         /// A name inside the project's `assets/`, never a path into the user's
         /// filesystem: `spec/05` §8 makes the project self-contained.
         file: String,
+        /// How `spec/05` §4.12's Rotate and Flip have left the picture in its bounds, as
+        /// [`crate::Base`] has it for the capture (D222). An upright one writes no key, so a
+        /// project older than this reads as it was drawn then.
+        #[serde(default, skip_serializing_if = "Orientation::is_upright")]
+        orientation: Orientation,
     },
     Background {
         params: BackgroundParams,
@@ -899,7 +905,11 @@ mod resize_tests {
                 intensity: 0.5,
                 seed: 1,
             },
-            Geometry::Image { bounds: before, file: "a.png".into() },
+            Geometry::Image {
+                bounds: before,
+                file: "a.png".into(),
+                orientation: Orientation::UPRIGHT,
+            },
         ];
         for geometry in kinds {
             let mut o = object(geometry);

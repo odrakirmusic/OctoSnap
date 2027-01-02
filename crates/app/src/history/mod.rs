@@ -31,8 +31,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
-use gtk::glib;
+use gtk::{gio, glib};
 use octosnap_core::CaptureResult;
 use octosnap_core::history::{self as core, ENTRY_FILE, Entry, Retention, THUMB_FILE};
 use octosnap_media::reel;
@@ -45,9 +47,23 @@ const ABANDONED_AFTER_US: u64 = 60 * 1_000_000;
 /// capture rather than being one -- is kept once nothing holds it. A day, because a
 /// drop target or a pin can still be reading it for as long as a session lasts.
 const DERIVED_KEPT_US: u64 = 24 * 3600 * 1_000_000;
+/// How long a file that was dragged out of a card or a pin stays in the spool ([`History::lend`]).
+const LENT_FOR_US: u64 = 10 * 60 * 1_000_000;
+/// How long the pictures unpacked from an opened project are kept in the cache once nothing
+/// holds them. They are copies of what the project file holds: opening it again unpacks
+/// them again.
+const UNPACKED_KEPT_US: u64 = 7 * 24 * 3600 * 1_000_000;
 /// How often the janitor runs after the one at launch (`spec/07` §4.1: "at launch and
 /// hourly").
 const JANITOR_INTERVAL_S: u32 = 3600;
+/// And once more this long after a start, for a capture whose card went with the last
+/// process. It was too young for the run at the start ([`ABANDONED_AFTER_US`]), and was
+/// missing from the history for an hour (D218).
+const JANITOR_AGAIN_S: u32 = 90;
+/// Where a directory waits to be removed: a recording's frames in the store or the spool
+/// ([`discard_reel`]), an opened project's pictures in the cache ([`History::sweep_projects`]).
+/// No entry and no capture, so nothing that reads either sees it.
+const RETIRED: &str = ".removing";
 
 /// Where every closed capture goes, and what the strip and "Restore recently closed" read.
 pub struct History {
@@ -61,11 +77,11 @@ pub struct History {
     /// What [`Self::start_janitor`] was told answers the paths windows still hold, for a
     /// sweep between its hourly runs ([`Self::sweep_now`]).
     open: RefCell<Option<Open>>,
-    /// The texts read in the captures, by id, as `search.rs` has read them from their
-    /// files (`HIS-05`). `None` is a capture looked at and found not read yet, so the
-    /// reader's tick and every search do not open its missing file again; writing its
-    /// text, filing it again or forgetting it clears that.
-    texts: RefCell<HashMap<String, Option<Rc<str>>>>,
+    /// What was dragged out, and when ([`Self::lend`]).
+    lent: RefCell<HashMap<PathBuf, u64>>,
+    /// Which captures have been read, and what was read in them once it has been searched
+    /// (`HIS-05`, `search.rs`).
+    texts: search::Texts,
 }
 
 /// Answers every path some window still holds.
@@ -99,6 +115,7 @@ impl History {
     /// skipped and reported rather than deleted: the files are the user's captures and
     /// the record is the recovery path, so a bad record must not take them with it.
     pub fn open(root: PathBuf, spool: PathBuf, retention: Retention, keep_saved: bool) -> Rc<Self> {
+        let started = std::time::Instant::now();
         if let Err(e) = std::fs::create_dir_all(&root) {
             warn!(root = %root.display(), "could not create the history directory: {e}");
         }
@@ -107,6 +124,23 @@ impl History {
         // there is made private here as well, whoever made it.
         if spool.is_dir() {
             make_private(&spool);
+        }
+        // What a removal was still on when the app last stopped. Never through a link, the
+        // bin turned into one or the folder of projects: what is behind it is not the
+        // app's to remove.
+        let projects = spool.parent().map(|cache| cache.join("projects"));
+        let projects = projects.filter(|dir| is_real_dir(dir));
+        for base in
+            [Some(root.as_path()), Some(spool.as_path()), projects.as_deref()].into_iter().flatten()
+        {
+            let bin = base.join(RETIRED);
+            if is_real_dir(&bin)
+                && let Ok(left) = std::fs::read_dir(&bin)
+            {
+                for dir in left.flatten() {
+                    remove_on_a_worker(dir.path());
+                }
+            }
         }
         let mut entries = Vec::new();
         let mut unreadable = 0usize;
@@ -128,7 +162,8 @@ impl History {
             }
         }
         core::sort_newest_first(&mut entries);
-        info!(root = %root.display(), entries = entries.len(), unreadable, retention = retention.label(), "history opened");
+        let ms = started.elapsed().as_millis();
+        info!(root = %root.display(), entries = entries.len(), unreadable, retention = retention.label(), ms, "history opened");
         Rc::new(Self {
             root,
             spool,
@@ -137,7 +172,8 @@ impl History {
             keep_saved: Cell::new(keep_saved),
             listeners: RefCell::new(Vec::new()),
             open: RefCell::new(None),
-            texts: RefCell::new(HashMap::new()),
+            lent: RefCell::default(),
+            texts: search::Texts::default(),
         })
     }
 
@@ -248,14 +284,15 @@ impl History {
         }
         if dir.exists() {
             debug!(id, "replacing an earlier history entry for the same capture");
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = remove_entry_dir(&dir, &self.root);
         }
         if let Err(e) = std::fs::create_dir_all(&dir) {
             warn!(dir = %dir.display(), "could not create the history entry: {e}");
+            self.not_filed(&id, &dir);
             return None;
         }
         // A capture filed again is read again: its directory, text and all, was replaced.
-        self.texts.borrow_mut().remove(&id);
+        self.texts.forget(&id);
         let entry = Entry::filed(capture, &dir, now_us(), saved_to, project);
         // A recording is filed as its GIF once one has been written, and as its frames until
         // then (D113): a second's frames at full size are megabytes, and the history keeps
@@ -269,7 +306,7 @@ impl History {
         };
         if let Err(e) = linked {
             warn!(from = %capture.path.display(), "could not file the capture: {e}");
-            let _ = std::fs::remove_dir_all(&dir);
+            self.not_filed(&id, &dir);
             return None;
         }
         if let Some(meta) = &entry.meta_path {
@@ -283,7 +320,13 @@ impl History {
                 write_json(meta, capture);
             }
         }
-        write_json(&dir.join(ENTRY_FILE), &entry);
+        // An entry with no record is not in the history after the next start, so with no room
+        // for one the capture stays in the spool. The janitor files it again later, by its
+        // twin; a capture that had no room for a twin either is there for a day.
+        if !write_json(&dir.join(ENTRY_FILE), &entry) {
+            self.not_filed(&id, &dir);
+            return None;
+        }
         if !keep_source {
             remove_spool_copy(&self.spool, &capture.path, &capture.meta_path);
         }
@@ -305,6 +348,17 @@ impl History {
         );
         self.changed();
         Some(entry)
+    }
+
+    /// Takes back what was begun of a filing that failed. An entry the same capture had goes
+    /// from the list too, since its directory was removed to make way for the new one. Still
+    /// listed, it told the janitor that the history has the capture, and the janitor removed
+    /// the spool's copy, the only one left.
+    fn not_filed(&self, id: &str, dir: &Path) {
+        let _ = remove_entry_dir(dir, &self.root);
+        if self.get(id).is_some() {
+            self.forget(id);
+        }
     }
 
     /// Takes an entry out of the history and puts its files back in the spool, as the
@@ -354,7 +408,7 @@ impl History {
         // and a capture is in exactly one place (D47). The directory is the one the id
         // names under the root, never the record's own idea of where its files are.
         if let Some(dir) = core::entry_dir(&self.root, id)
-            && let Err(e) = remove_entry_dir(&dir)
+            && let Err(e) = remove_entry_dir(&dir, &self.root)
         {
             warn!(dir = %dir.display(), "could not remove the restored entry's directory: {e}");
         }
@@ -375,7 +429,7 @@ impl History {
     fn remove_with(&self, id: &str, held: &HashSet<PathBuf>) -> bool {
         let Some(entry) = self.get(id) else { return false };
         if let Some(dir) = core::entry_dir(&self.root, id)
-            && let Err(e) = remove_entry_dir(&dir)
+            && let Err(e) = remove_entry_dir(&dir, &self.root)
         {
             warn!(dir = %dir.display(), "could not delete the history entry: {e}");
         }
@@ -405,6 +459,27 @@ impl History {
     #[must_use]
     pub fn owns(&self, path: &Path) -> bool {
         owned_by(&self.spool, path)
+    }
+
+    /// Leaves a file that was dragged out of a card or a pin, whose window goes with the
+    /// drag, to whoever took it: a web form reads the file it was given when it is sent,
+    /// not when it is dropped. The janitor keeps it for ten minutes, and a restart for an
+    /// update waits as long, since the next release's janitor runs at once and knows of no
+    /// drag (D218).
+    pub fn lend(&self, path: &Path) {
+        self.lent.borrow_mut().insert(path.to_path_buf(), now_us());
+    }
+
+    /// Whether a file that was dragged out may still have to be read.
+    #[must_use]
+    pub fn lends(&self) -> bool {
+        !self.lent(now_us()).is_empty()
+    }
+
+    fn lent(&self, now_us: u64) -> HashSet<PathBuf> {
+        let mut lent = self.lent.borrow_mut();
+        lent.retain(|_, since| now_us.saturating_sub(*since) < LENT_FOR_US);
+        lent.keys().cloned().collect()
     }
 
     /// Every path some window still holds, as [`Self::start_janitor`] was told to ask;
@@ -451,28 +526,33 @@ impl History {
     /// twin and no window, older than a minute, is a capture nothing will ever show and
     /// is filed; one with no twin -- an editor's `-annotated.png` export, derived from a
     /// capture -- is removed once it is a day old and nothing holds it, because it is not
-    /// a capture and nothing else will ever clear it. Answers `(filed, removed)`.
+    /// a capture and nothing else will ever clear it. One whose twin cannot be read, such as
+    /// the empty one a full disk used to leave, goes the same way: it can never be filed, and
+    /// a recording's is a whole folder of frames. Answers `(filed, removed)`.
     ///
     /// A recording's reel is looked after as the GIF it will be written to, `<id>.gif`,
     /// is: through that GIF's file once there is one, and through its own directory until
-    /// then (D113).
+    /// then (D113). One whose twin knows no length was being recorded when the app ended: it
+    /// is filed at once, with the length its frames have (D222).
     pub fn sweep_spool(&self, open: &HashSet<PathBuf>, now_us: u64) -> (usize, usize) {
         let Ok(files) = std::fs::read_dir(&self.spool) else { return (0, 0) };
+        let lent = self.lent(now_us);
         let (mut filed, mut removed) = (0, 0);
         for file in files.flatten() {
             let found = file.path();
-            // A GIF render's partial, `<id>.gif.part`. A render that ends removes or renames
-            // its own, so one is left only by a render that died with the app, and nothing
-            // will ever finish it. A render under way holds its `<id>.gif` in `open`.
+            // A GIF render's partial, `<id>.gif.part`, or a twin's, `<id>.json.part`. A write
+            // that ends removes or renames its own, so one is left only by a write that died
+            // with the app, and nothing will ever finish it. A render under way holds its
+            // `<id>.gif` in `open`.
             if found.extension().is_some_and(|ext| ext == "part") {
-                let gif = found.with_extension("");
-                if gif.extension().is_some_and(|ext| ext == "gif")
-                    && !open.contains(&gif)
+                let whole = found.with_extension("");
+                if whole.extension().is_some_and(|ext| ext == "gif" || ext == "json")
+                    && !open.contains(&whole)
                     && age_us(&file, now_us) >= DERIVED_KEPT_US
                 {
                     let _ = std::fs::remove_file(&found);
                     removed += 1;
-                    debug!(path = %found.display(), "a GIF render's leftover part was removed");
+                    debug!(path = %found.display(), "the leftover part of a write was removed");
                 }
                 continue;
             }
@@ -483,7 +563,11 @@ impl History {
             let path = if is_reel { found.with_extension("gif") } else { found.clone() };
             let is_capture =
                 is_reel || path.extension().is_some_and(|ext| ext == "png" || ext == "gif");
-            if !is_capture || open.contains(&path) || (is_reel && path.exists()) {
+            if !is_capture
+                || open.contains(&path)
+                || lent.contains(&path)
+                || (is_reel && path.exists())
+            {
                 continue;
             }
             let Some(id) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
@@ -499,7 +583,7 @@ impl History {
                 {
                     match link_or_copy(&path, &entry.path) {
                         Ok(()) => {
-                            reel::remove(&reel::beside(&entry.path));
+                            discard_reel(&reel::beside(&entry.path), &self.root);
                             debug!(id, "the history keeps the GIF written since, not its frames");
                         }
                         Err(e) => warn!(id, "could not file the GIF written since: {e}"),
@@ -507,25 +591,41 @@ impl History {
                 }
                 let _ = std::fs::remove_file(&path);
                 let _ = std::fs::remove_file(&twin);
-                reel::remove(&reel::beside(&path));
+                discard_reel(&reel::beside(&path), &self.spool);
                 removed += 1;
                 debug!(id, "spool copy removed; the history has it");
                 continue;
             }
             let age = age_us(&file, now_us);
-            if !twin.is_file() {
-                if age >= DERIVED_KEPT_US && !derived_from_held(&path, open) {
-                    let _ = std::fs::remove_file(&path);
-                    reel::remove(&reel::beside(&path));
-                    removed += 1;
-                    debug!(id, "a derived spool file nobody holds was removed");
+            // Nothing else has a twin without a length, and the recording under way is in
+            // `open`, so this one's app is gone. No need to wait out the minute that keeps
+            // a capture on its way to a card.
+            let interrupted = is_reel.then(|| interrupted(&found, &twin)).flatten();
+            if age < ABANDONED_AFTER_US && interrupted.is_none() {
+                continue;
+            }
+            if let Some(capture) = interrupted {
+                write_json(&twin, &capture);
+                if self.file(&capture, None, None, false).is_some() {
+                    filed += 1;
+                    info!(id, "a recording the app did not live to stop was filed in history");
+                    crate::recording::tell_interrupted();
                 }
                 continue;
             }
-            if age < ABANDONED_AFTER_US {
+            // A recording's without a length has no frame, or `interrupted` had taken it.
+            let capture = twin.is_file().then(|| read_twin(&twin)).flatten();
+            let capture = capture.filter(|c| !is_reel || c.duration_ms.is_some());
+            let Some(capture) = capture else {
+                if age >= DERIVED_KEPT_US && !derived_from_held(&path, open) {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(&twin);
+                    discard_reel(&reel::beside(&path), &self.spool);
+                    removed += 1;
+                    debug!(id, "a spool file with no readable twin that nobody holds was removed");
+                }
                 continue;
-            }
-            let Some(capture) = read_twin(&twin) else { continue };
+            };
             if self.file(&capture, None, None, false).is_some() {
                 filed += 1;
                 info!(id, "a spool file with no card was filed in history");
@@ -534,7 +634,65 @@ impl History {
         (filed, removed)
     }
 
-    /// Runs the janitor now and every hour. `open` answers which paths windows still hold.
+    /// The pictures unpacked from opened projects (`qao`'s `open_project_from`), which
+    /// nothing else ever clears. A project's folder goes when nothing in it has been
+    /// written for a week and nothing in it is held: by an editor on the project, by a card
+    /// or a pin of its export, or by a background preset saved from it. For a launch only
+    /// ([`Self::start_janitor`]). Answers how many went (D216).
+    ///
+    /// Only a directory that is one of those, by where it is and what it is named, and
+    /// never through a link: not `projects` itself turned into one, and not one inside it.
+    pub fn sweep_projects(&self, open: &HashSet<PathBuf>, now_us: u64) -> usize {
+        let Some(cache) = self.spool.parent() else { return 0 };
+        let projects = cache.join("projects");
+        if !is_real_dir(&projects) {
+            return 0;
+        }
+        let Ok(dirs) = std::fs::read_dir(&projects) else { return 0 };
+        // A held path as it is written and as it resolves, so that a cache reached through
+        // a link is still recognised.
+        let held: Vec<PathBuf> = open
+            .iter()
+            .flat_map(|path| [Some(path.clone()), path.canonicalize().ok()])
+            .flatten()
+            .collect();
+        let mut removed = 0;
+        for dir in dirs.flatten() {
+            let path = dir.path();
+            // The kind of the name in the folder itself, so a link is not a directory.
+            if !dir.file_type().is_ok_and(|kind| kind.is_dir())
+                || !is_unpacked(&dir.file_name())
+                || newest_us(&path)
+                    .is_none_or(|newest| now_us.saturating_sub(newest) <= UNPACKED_KEPT_US)
+            {
+                continue;
+            }
+            let resolved = path.canonicalize().ok();
+            if held.iter().any(|held| {
+                held.starts_with(&path)
+                    || resolved.as_deref().is_some_and(|dir| held.starts_with(dir))
+            }) {
+                continue;
+            }
+            // Gone from its name at once, so that the project opened again just now is
+            // unpacked afresh and not into a folder being removed. It waits inside
+            // `projects`, which is private where the cache around it need not be.
+            if retire(&path, &projects) {
+                removed += 1;
+                info!(dir = %path.display(), "an opened project's unpacked pictures were removed");
+            }
+        }
+        removed
+    }
+
+    /// Runs the janitor now, once more after [`JANITOR_AGAIN_S`], and every hour. `open`
+    /// answers which paths are still held.
+    ///
+    /// The unpacked projects are swept by the first run only. A picture copied out of one
+    /// project and pasted into another document still names its file in the first one's
+    /// folder, and no window is listed as holding that: it is on the object clipboard or
+    /// inside a document. Neither outlives the app, so at launch no such name is left. A
+    /// background preset's does, and `open` answers with those too.
     pub fn start_janitor(self: &Rc<Self>, open: impl Fn() -> HashSet<PathBuf> + 'static) {
         let open: Open = Rc::new(open);
         *self.open.borrow_mut() = Some(Rc::clone(&open));
@@ -543,16 +701,28 @@ impl History {
             let open = Rc::clone(&open);
             move || {
                 let Some(history) = history.upgrade() else { return glib::ControlFlow::Break };
+                let started = std::time::Instant::now();
                 let purged = history.purge(now_us());
                 let (filed, removed) = history.sweep_spool(&open(), now_us());
-                debug!(purged, filed, removed, "janitor ran");
+                let ms = started.elapsed().as_millis();
+                debug!(purged, filed, removed, ms, "janitor ran");
                 glib::ControlFlow::Continue
             }
         };
-        // Once soon, off the startup path, then hourly.
+        // Once soon, off the startup path, once more for what was too young then, and hourly.
         {
             let run = run.clone();
+            let history: Weak<Self> = Rc::downgrade(self);
             glib::idle_add_local_once(move || {
+                let _ = run();
+                if let Some(history) = history.upgrade() {
+                    history.sweep_projects(&open(), now_us());
+                }
+            });
+        }
+        {
+            let run = run.clone();
+            glib::timeout_add_seconds_local_once(JANITOR_AGAIN_S, move || {
                 let _ = run();
             });
         }
@@ -570,7 +740,7 @@ impl History {
 
     fn forget(&self, id: &str) {
         self.entries.borrow_mut().retain(|e| e.id != id);
-        self.texts.borrow_mut().remove(id);
+        self.texts.forget(id);
         self.changed();
     }
 }
@@ -590,14 +760,86 @@ fn now_us() -> u64 {
     glib::real_time().unsigned_abs()
 }
 
-/// An entry's directory, gone. Twice if need be: the thumbnail filing started is written
-/// into it on a worker, and a restore or a delete that comes quickly enough can find that
-/// file arriving between emptying the directory and removing it.
-fn remove_entry_dir(dir: &Path) -> std::io::Result<()> {
+/// An entry's directory, gone. One that holds a recording's frames leaves as a reel does
+/// ([`discard_reel`]). Otherwise removed here, twice if need be: the thumbnail filing
+/// started is written into it on a worker, and a restore or a delete that comes quickly
+/// enough can find that file arriving between emptying the directory and removing it.
+fn remove_entry_dir(dir: &Path, root: &Path) -> std::io::Result<()> {
+    let holds_frames = std::fs::read_dir(dir).is_ok_and(|files| {
+        files.flatten().any(|f| f.path().extension().is_some_and(|ext| ext == reel::EXTENSION))
+    });
+    if holds_frames && retire(dir, root) {
+        return Ok(());
+    }
     std::fs::remove_dir_all(dir).or_else(|e| match e.kind() {
         std::io::ErrorKind::DirectoryNotEmpty => std::fs::remove_dir_all(dir),
         _ => Err(e),
     })
+}
+
+/// A reel's directory, gone from where it is at once and removed on a worker.
+///
+/// A minute of recording is up to 900 frames and hundreds of megabytes, and unlinking
+/// them took the main loop for every saved, deleted or expired recording. A rename into
+/// `base`'s `.removing` costs one call; what a stop of the app leaves there goes at the
+/// next start. Where the rename cannot be done, the frames are removed here as before
+/// (D216).
+pub(crate) fn discard_reel(dir: &Path, base: &Path) {
+    if dir.symlink_metadata().is_ok() && !retire(dir, base) {
+        reel::remove(dir);
+    }
+}
+
+/// Whether `path` is a directory itself, and not a link to one.
+fn is_real_dir(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+}
+
+/// Moves `dir` into `base`'s `.removing` and has it removed there. Whether it went: not
+/// where `.removing` is a link, which a start of the app would not clear.
+fn retire(dir: &Path, base: &Path) -> bool {
+    // With the clock, a name no earlier run's leftover and no other removal has.
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    let Some(name) = dir.file_name() else { return false };
+    let bin = base.join(RETIRED);
+    let turn = TURN.fetch_add(1, Ordering::Relaxed);
+    let to = bin.join(format!("{}.{}.{turn}", name.to_string_lossy(), now_us()));
+    let moved = std::fs::create_dir_all(&bin).and_then(|()| {
+        if !is_real_dir(&bin) {
+            return Err(std::io::Error::other(".removing is not a directory"));
+        }
+        std::fs::rename(dir, &to)
+    });
+    if let Err(e) = &moved {
+        debug!(dir = %dir.display(), "removed where it is, not moved aside: {e}");
+        return false;
+    }
+    remove_on_a_worker(to);
+    true
+}
+
+/// Removes a retired directory on a worker: one at a time, so that clearing a history of
+/// recordings does not take every thread a card's picture is waiting for.
+fn remove_on_a_worker(dir: PathBuf) {
+    /// The directories waiting, and whether a worker is on them.
+    static WAITING: Mutex<(Vec<PathBuf>, bool)> = Mutex::new((Vec::new(), false));
+    let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+    waiting.0.push(dir);
+    if std::mem::replace(&mut waiting.1, true) {
+        return;
+    }
+    gio::spawn_blocking(|| {
+        loop {
+            let next = {
+                let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+                let next = waiting.0.pop();
+                waiting.1 = next.is_some();
+                next
+            };
+            let Some(dir) = next else { break };
+            reel::remove(&dir);
+        }
+    });
 }
 
 /// The reel beside the capture at `from`, linked beside `to` frame by frame, as the capture's
@@ -630,15 +872,38 @@ fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-fn write_json<T: serde::Serialize>(path: &Path, value: &T) {
-    match serde_json::to_vec_pretty(value) {
-        Ok(bytes) => {
-            if let Err(e) = std::fs::write(path, bytes) {
-                warn!(path = %path.display(), "could not write: {e}");
-            }
+/// Whether it was written. Why it was not is in the log.
+///
+/// Through a temporary name, as a recording's own description is: written in place, a disk
+/// that fills leaves an empty file, or half of one, where a twin or a record should be, and
+/// loses the one that was there before.
+pub(crate) fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> bool {
+    let bytes = match serde_json::to_vec_pretty(value) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            warn!(path = %path.display(), "could not serialise: {e}");
+            return false;
         }
-        Err(e) => warn!(path = %path.display(), "could not serialise: {e}"),
+    };
+    let part = path.with_extension("json.part");
+    let placed = std::fs::write(&part, bytes).and_then(|()| std::fs::rename(&part, path));
+    if let Err(e) = placed {
+        let _ = std::fs::remove_file(&part);
+        warn!(path = %path.display(), "could not write: {e}");
+        return false;
     }
+    true
+}
+
+/// The recording in `reel` if it was never stopped: its twin, written as it began, has no
+/// length, and the frames say what it is. `None` for one that was, and for one with no frame.
+fn interrupted(reel: &Path, twin: &Path) -> Option<CaptureResult> {
+    let capture = twin.is_file().then(|| read_twin(twin)).flatten()?;
+    if capture.duration_ms.is_some() {
+        return None;
+    }
+    let frames = reel::Reel::open(reel).ok()?;
+    Some(CaptureResult { duration_ms: Some(frames.timeline().duration_ms()), ..capture })
 }
 
 fn read_twin(path: &Path) -> Option<CaptureResult> {
@@ -708,7 +973,7 @@ fn remove_spool_copy(spool: &Path, path: &Path, meta_path: &Path) {
     }
     let reel = reel::beside(path);
     if owned_by(spool, &reel) {
-        reel::remove(&reel);
+        discard_reel(&reel, spool);
     }
 }
 
@@ -744,6 +1009,29 @@ fn age_us(file: &std::fs::DirEntry, now_us: u64) -> u64 {
         .map_or(u64::MAX, |d| {
             now_us.saturating_sub(u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
         })
+}
+
+/// Whether `name` is one `project::unpack_name` gives: something, a dash and sixteen hex
+/// digits. Anything else in the folder was not unpacked there, and is left.
+fn is_unpacked(name: &std::ffi::OsStr) -> bool {
+    name.to_str().and_then(|name| name.rsplit_once('-')).is_some_and(|(stem, hash)| {
+        !stem.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// When anything at or under `path` was last written, in microseconds since the epoch.
+/// A link is dated as itself and never followed. `None` when any of it cannot be read,
+/// which keeps the folder: what cannot be dated is not known to be old.
+fn newest_us(path: &Path) -> Option<u64> {
+    let meta = path.symlink_metadata().ok()?;
+    let written = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let mut newest = u64::try_from(written.as_micros()).ok()?;
+    if meta.is_dir() {
+        for inside in std::fs::read_dir(path).ok()? {
+            newest = newest.max(newest_us(&inside.ok()?.path())?);
+        }
+    }
+    Some(newest)
 }
 
 /// Whether `path` is a picture made for a capture a window still holds: the editor writes
@@ -818,6 +1106,130 @@ mod tests {
         assert!(!capture.meta_path.exists());
         assert_eq!(history.len(), 1);
         assert_eq!((entry.width, entry.height), (80, 60));
+    }
+
+    /// A full disk takes the link, which needs no room, and not the record, which does. The
+    /// capture was then in the history until the next start, and nowhere after it.
+    #[test]
+    fn a_capture_whose_record_cannot_be_written_stays_in_the_spool() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (history, spool) = store(&temp);
+        // The picture takes the name the record is written under, and cannot be written to.
+        let mut capture = capture(&spool, "01A");
+        capture.path = spool.join(ENTRY_FILE).with_extension("json.part");
+        std::fs::write(&capture.path, "a picture").expect("the picture");
+        let read_only = std::fs::Permissions::from_mode(0o400);
+        std::fs::set_permissions(&capture.path, read_only).expect("read-only");
+        assert_eq!(history.file(&capture, None, None, false), None);
+        assert!(capture.path.is_file(), "the only copy there is");
+        assert!(capture.meta_path.is_file());
+        assert_eq!(history.len(), 0);
+        assert_eq!(std::fs::read_dir(temp.path().join("history")).expect("a root").count(), 0);
+    }
+
+    /// The entry a capture had goes to make way for the new one. Listed all the same when the
+    /// new one failed, it had the janitor remove the spool's copy, which was the last.
+    #[test]
+    fn a_capture_filed_again_with_no_room_is_not_lost_with_its_earlier_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        for no_room_for_the_record in [true, false] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let (history, spool) = store(&temp);
+            let capture = capture(&spool, "entry.json");
+            history.file(&capture, None, None, true).expect("filed");
+            // The same id from a file that cannot be filed: one under the name the record is
+            // written under and not to be written to, or one that can be neither linked nor
+            // copied.
+            let mut again = capture.clone();
+            if no_room_for_the_record {
+                again.path = spool.join("entry.json.part");
+                std::fs::write(&again.path, "a picture").expect("the picture");
+                let read_only = std::fs::Permissions::from_mode(0o400);
+                std::fs::set_permissions(&again.path, read_only).expect("read-only");
+            } else {
+                again.path = spool.join("entry.json.folder");
+                std::fs::create_dir(&again.path).expect("a folder");
+            }
+            assert_eq!(history.file(&again, None, None, false), None);
+            assert!(history.is_empty(), "its files are gone, so it is not listed");
+
+            let later = now_us() + 2 * ABANDONED_AFTER_US;
+            assert_eq!(history.sweep_spool(&HashSet::new(), later), (1, 0));
+            let entry = history.get("entry.json").expect("filed again");
+            assert_eq!(std::fs::read(&entry.path).expect("a picture"), b"not really a png");
+        }
+    }
+
+    /// A disk that fills used to leave an empty twin, which is worse than none: the janitor
+    /// tried to read it at every run and never cleared what it described.
+    #[test]
+    fn a_twin_that_cannot_be_written_leaves_the_one_before_or_none() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_history, spool) = store(&temp);
+        let capture = capture(&spool, "01A");
+        let before = std::fs::read(&capture.meta_path).expect("a twin");
+        assert!(write_json(&capture.meta_path, &capture));
+        assert!(!spool.join("01A.json.part").exists());
+
+        // Nothing can be written under a name that a folder has.
+        std::fs::create_dir(spool.join("01A.json.part")).expect("a folder");
+        assert!(!write_json(&capture.meta_path, &capture));
+        assert_eq!(std::fs::read(&capture.meta_path).expect("a twin"), before);
+        std::fs::remove_file(&capture.meta_path).expect("removed");
+        assert!(!write_json(&capture.meta_path, &capture));
+        assert!(!capture.meta_path.exists());
+    }
+
+    #[test]
+    fn a_spool_file_with_a_twin_that_cannot_be_read_is_cleared_after_a_day() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (history, spool) = store(&temp);
+        let capture = capture(&spool, "01A");
+        std::fs::write(&capture.meta_path, "").expect("an empty twin");
+        // And what a write that died with the app leaves of a twin.
+        let part = spool.join("01B.json.part");
+        std::fs::write(&part, "{").expect("half a twin");
+        let nobody = HashSet::new();
+        assert_eq!(history.sweep_spool(&nobody, now_us() + 2 * ABANDONED_AFTER_US), (0, 0));
+        assert!(capture.path.is_file() && part.is_file());
+
+        let later = now_us() + DERIVED_KEPT_US + 1_000_000;
+        assert_eq!(history.sweep_spool(&HashSet::from([capture.path.clone()]), later), (0, 1));
+        assert!(capture.path.is_file(), "a window holds it");
+        assert_eq!(history.sweep_spool(&nobody, later), (0, 1));
+        assert_eq!(std::fs::read_dir(&spool).expect("the spool").count(), 0);
+    }
+
+    /// The drop target reads the file at its own pace, and no window holds it by then.
+    #[test]
+    fn a_file_that_was_dragged_out_is_left_for_ten_minutes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (history, spool) = store(&temp);
+        assert!(!history.lends());
+        let capture = capture(&spool, "01D");
+        history.lend(&capture.path);
+        assert!(history.lends(), "a restart for an update waits");
+        history.file(&capture, None, None, true).expect("filed");
+
+        assert_eq!(history.sweep_spool(&HashSet::new(), now_us()), (0, 0));
+        assert!(capture.path.is_file());
+        assert_eq!(history.sweep_spool(&HashSet::new(), now_us() + LENT_FOR_US), (0, 1));
+        assert!(!capture.path.exists());
+        assert!(!history.lends());
+    }
+
+    /// Deleted from the history, it goes at once: a file with a twin and no entry would be
+    /// filed again.
+    #[test]
+    fn a_file_that_was_dragged_out_goes_when_its_entry_is_deleted() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (history, spool) = store(&temp);
+        let capture = capture(&spool, "01E");
+        history.lend(&capture.path);
+        history.file(&capture, None, None, true).expect("filed");
+        assert!(history.remove("01E"));
+        assert!(!capture.path.exists());
     }
 
     #[test]
@@ -1044,6 +1456,32 @@ mod tests {
         assert_eq!(frames_in(&reel::beside(&entry.path)), 3);
         assert!(!reel::beside(&abandoned.path).exists());
 
+        // One the app did not live to stop (D222): its twin is from its start and has no
+        // length. Left while it is being recorded, and filed by the next start's first run.
+        let cut_off = recording(&spool, "01K");
+        write_json(&cut_off.meta_path, &CaptureResult { duration_ms: None, ..cut_off.clone() });
+        let held: HashSet<PathBuf> = [cut_off.path.clone()].into_iter().collect();
+        assert_eq!(history.sweep_spool(&held, now() + 2 * ABANDONED_AFTER_US), (0, 0));
+        assert_eq!(history.sweep_spool(&HashSet::new(), now()), (1, 0));
+        let entry = history.get("01K").expect("filed");
+        assert_eq!(frames_in(&reel::beside(&entry.path)), 3);
+        let length =
+            reel::Reel::open(&reel::beside(&entry.path)).expect("whole").timeline().duration_ms();
+        assert_eq!(history.capture_of("01K").and_then(|c| c.duration_ms), Some(length));
+        assert!(length > 0 && !cut_off.meta_path.exists());
+
+        // And one that has no frame yet is nothing to file.
+        let empty = recording(&spool, "01L");
+        write_json(&empty.meta_path, &CaptureResult { duration_ms: None, ..empty.clone() });
+        for file in std::fs::read_dir(reel::beside(&empty.path)).expect("frames").flatten() {
+            if file.path().extension().is_some_and(|ext| ext == "png") {
+                std::fs::remove_file(file.path()).expect("removed");
+            }
+        }
+        assert_eq!(history.sweep_spool(&HashSet::new(), now() + 2 * ABANDONED_AFTER_US), (0, 0));
+        assert_eq!(history.sweep_spool(&HashSet::new(), now() + 2 * DERIVED_KEPT_US), (0, 1));
+        assert!(history.get("01L").is_none() && !empty.meta_path.exists());
+
         // Frames with no twin to say what they are: a day, like any derived file.
         let stray = spool.join("01J.reel");
         crate::recording::render::tests::write_reel(&stray, 1);
@@ -1052,6 +1490,43 @@ mod tests {
         assert_eq!(history.sweep_spool(&HashSet::new(), now() + 2 * DERIVED_KEPT_US), (0, 1));
         assert!(!stray.exists());
         assert!(history.get("01J").is_none(), "stray frames are never filed as a capture");
+    }
+
+    /// Waits for the worker to have removed everything retired under `base`.
+    fn emptied(base: &Path) -> bool {
+        (0..500).any(|_| {
+            let left = std::fs::read_dir(base.join(RETIRED)).map_or(0, Iterator::count);
+            if left > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            left == 0
+        })
+    }
+
+    /// Frames leave the store and the spool at once, by a rename, and are removed behind
+    /// it: from a filing, a delete, and whatever a stop of the app left half removed.
+    #[test]
+    fn a_recordings_frames_are_gone_at_once_and_removed_on_a_worker() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (history, spool) = store(&temp);
+        let root = temp.path().join("history");
+        let recording = recording(&spool, "01W");
+        let entry = history.file(&recording, None, None, false).expect("filed");
+        assert!(!reel::beside(&recording.path).exists(), "the spool's frames are gone at once");
+        assert!(emptied(&spool));
+        assert_eq!(frames_in(&reel::beside(&entry.path)), 3, "the history's own are untouched");
+
+        assert!(history.remove("01W"));
+        assert!(!root.join("01W").exists(), "the entry is gone at once");
+        assert!(emptied(&root));
+        assert_eq!(history.sweep_spool(&HashSet::new(), u64::MAX), (0, 0));
+
+        for base in [&root, &spool] {
+            crate::recording::render::tests::write_reel(&base.join(RETIRED).join("left"), 2);
+        }
+        let reopened = History::open(root.clone(), spool.clone(), Retention::Week, true);
+        assert!(reopened.is_empty(), "nothing retired is read as an entry");
+        assert!(emptied(&root) && emptied(&spool));
     }
 
     #[test]
@@ -1126,6 +1601,140 @@ mod tests {
 
         assert_eq!(history.sweep_spool(&HashSet::new(), later), (0, 1));
         assert!(!pasted.exists());
+    }
+
+    fn epoch_us(time: std::time::SystemTime) -> u64 {
+        time.duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_micros()).unwrap_or(0))
+            .unwrap_or(0)
+    }
+
+    /// A project's folder as `open_project` leaves it: the base, an inserted picture.
+    fn unpacked(projects: &Path, name: &str) -> PathBuf {
+        let dir = projects.join(name);
+        std::fs::create_dir_all(dir.join("assets")).expect("assets");
+        std::fs::write(dir.join("base.png"), b"base").expect("base");
+        std::fs::write(dir.join("assets").join("logo.png"), b"logo").expect("logo");
+        dir
+    }
+
+    /// Projects unpacked to be opened are cleared once a week old and held by nothing.
+    #[test]
+    fn an_unpacked_project_goes_after_a_week_unless_a_window_holds_something_in_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (history, _spool) = store(&temp);
+        let projects = temp.path().join("projects");
+        let free = unpacked(&projects, "free-0123456789abcdef");
+        let edited = unpacked(&projects, "edited-0123456789abcdef");
+        let carded = unpacked(&projects, "carded-0123456789abcdef");
+        let pasted = unpacked(&projects, "pasted-0123456789abcdef");
+        let touched = unpacked(&projects, "touched-0123456789abcdef");
+        let not_one = unpacked(&projects, "not-one-of-them");
+        // The names that are swept are the ones a project is unpacked to.
+        let name = octosnap_scene::project::unpack_name(Path::new("/nowhere/work.octosnap"));
+        assert!(is_unpacked(std::ffi::OsStr::new(&name)), "{name}");
+        let now = epoch_us(std::time::SystemTime::now());
+        let day = 24 * 3600 * 1_000_000;
+        // Something written into one since: its newest file is what dates it.
+        let written = std::time::SystemTime::now() + std::time::Duration::from_secs(5 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(touched.join("assets").join("logo.png"))
+            .and_then(|file| file.set_modified(written))
+            .expect("dated");
+        let held: HashSet<PathBuf> = [
+            edited.join("base.png"),
+            carded.join("base-annotated.png"),
+            pasted.join("assets").join("logo.png"),
+        ]
+        .into_iter()
+        .collect();
+
+        assert_eq!(history.sweep_projects(&held, now + 6 * day), 0, "not a week yet");
+        assert_eq!(history.sweep_projects(&held, now + 8 * day), 1);
+        assert!(!free.exists(), "gone from its name at once");
+        for kept in [&edited, &carded, &pasted, &touched, &not_one] {
+            assert!(kept.join("base.png").is_file(), "{}", kept.display());
+        }
+        assert!(emptied(&projects), "and removed behind it");
+        assert!(!temp.path().join(RETIRED).exists(), "it never leaves the private folder");
+
+        // Opened again, it is unpacked into the same name.
+        unpacked(&projects, "free-0123456789abcdef");
+        assert!(free.join("base.png").is_file());
+        assert_eq!(history.sweep_projects(&HashSet::new(), now + 30 * day), 5);
+        assert!(not_one.join("base.png").is_file(), "not a name a project is unpacked to");
+    }
+
+    /// Nothing outside the cache is removed, whatever links are in the way.
+    #[test]
+    fn clearing_unpacked_projects_never_follows_a_link() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (history, _spool) = store(&temp);
+        let documents = temp.path().join("Documents");
+        let theirs = unpacked(&documents, "theirs-0123456789abcdef");
+        let projects = temp.path().join("projects");
+        std::fs::create_dir_all(&projects).expect("projects");
+        // A link with a project folder's name, and links inside a folder that does go.
+        symlink(&theirs, projects.join("linked-0123456789abcdef")).expect("link");
+        let ours = unpacked(&projects, "ours-0123456789abcdef");
+        symlink(&theirs, ours.join("a-directory")).expect("link");
+        symlink(theirs.join("base.png"), ours.join("a-file")).expect("link");
+        let later = epoch_us(std::time::SystemTime::now()) + 2 * UNPACKED_KEPT_US;
+
+        assert_eq!(history.sweep_projects(&HashSet::new(), later), 1);
+        assert!(!ours.exists());
+        assert!(emptied(&projects));
+        assert!(projects.join("linked-0123456789abcdef").symlink_metadata().is_ok());
+        assert!(theirs.join("base.png").is_file());
+        assert!(theirs.join("assets").join("logo.png").is_file());
+
+        // And the folder of projects itself turned into a link: nothing behind it goes.
+        std::fs::remove_dir_all(&projects).expect("cleared");
+        symlink(&documents, &projects).expect("link");
+        assert_eq!(history.sweep_projects(&HashSet::new(), later), 0);
+        assert!(theirs.join("base.png").is_file());
+    }
+
+    /// The bins are emptied at a start and filled by a removal, neither through a link.
+    #[test]
+    fn a_bin_that_is_a_link_is_neither_emptied_nor_filled() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (root, spool) = (temp.path().join("history"), temp.path().join("spool"));
+        let projects = temp.path().join("projects");
+        let documents = temp.path().join("Documents");
+        let theirs = unpacked(&documents, "thesis");
+        for base in [&root, &spool, &projects] {
+            std::fs::create_dir_all(base).expect("base");
+            symlink(&documents, base.join(RETIRED)).expect("link");
+        }
+        let open = || History::open(root.clone(), spool.clone(), Retention::Week, true);
+        let history = open();
+        assert!(theirs.join("base.png").is_file());
+
+        // What would have waited there is removed where it is.
+        let reel = spool.join("01Z.reel");
+        crate::recording::render::tests::write_reel(&reel, 2);
+        discard_reel(&reel, &spool);
+        assert!(!reel.exists());
+        let ours = unpacked(&projects, "ours-0123456789abcdef");
+        let later = epoch_us(std::time::SystemTime::now()) + 2 * UNPACKED_KEPT_US;
+        assert_eq!(history.sweep_projects(&HashSet::new(), later), 0);
+        assert!(ours.join("base.png").is_file(), "left, not moved behind the link");
+        assert_eq!(std::fs::read_dir(&documents).expect("documents").count(), 1);
+
+        // And the folder of projects turned into a link to one that has a bin of its own.
+        std::fs::remove_dir_all(&projects).expect("cleared");
+        let elsewhere = temp.path().join("Elsewhere");
+        let kept = unpacked(&elsewhere.join(RETIRED), "kept");
+        symlink(&elsewhere, &projects).expect("link");
+        open();
+        // Nothing was handed to the worker, so there is nothing to wait for but time.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(kept.join("base.png").is_file());
+        assert!(theirs.join("base.png").is_file());
     }
 
     #[test]
@@ -1264,6 +1873,77 @@ mod tests {
         assert_eq!(history.text_of(&entry).as_deref(), Some("invoice 42"));
         assert!(history.unread().is_empty());
         assert_eq!(history.search(&["invoice".to_owned()]).len(), 1);
+    }
+
+    /// The reader only asks whether a capture has been read, so it opens no text and keeps
+    /// none; a search does both.
+    #[test]
+    fn only_a_search_loads_the_texts() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (history, spool) = store(&temp);
+        history.file(&capture(&spool, "01T"), None, None, false).expect("filed");
+        assert!(history.set_text("01T", "invoice 42"));
+        history.file(&capture(&spool, "02T"), None, None, false).expect("filed");
+        // As the app finds them at its next start.
+        let history = History::open(temp.path().join("history"), spool, Retention::Week, true);
+
+        let unread: Vec<String> = history.unread().into_iter().map(|entry| entry.id).collect();
+        assert_eq!(unread, ["02T"]);
+        assert_eq!(history.texts.kept(), 0);
+
+        assert_eq!(history.search(&["invoice".to_owned()]).len(), 1);
+        assert_eq!(history.texts.kept(), 1);
+        // A text read while they are kept is found by the next search.
+        assert!(history.set_text("02T", "invoice 43"));
+        assert_eq!(history.search(&["invoice".to_owned()]).len(), 2);
+
+        assert!(history.unread().is_empty());
+        assert_eq!(history.forget_texts(), 2);
+        assert_eq!(history.texts.kept(), 0);
+        assert_eq!(history.unread().len(), 2);
+        assert!(history.search(&["invoice".to_owned()]).is_empty());
+    }
+
+    /// The strip reads the texts on a worker as it opens. One deleted while it did is not
+    /// brought back.
+    #[test]
+    fn the_texts_are_read_ahead_and_a_deleted_one_stays_deleted() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (history, spool) = store(&temp);
+        history.file(&capture(&spool, "01T"), None, None, false).expect("filed");
+        assert!(history.set_text("01T", "Invoice 42"));
+        let context = glib::MainContext::new();
+
+        context.block_on(Rc::clone(&history).read_texts_ahead());
+        assert_eq!(history.texts.kept(), 1);
+        assert_eq!(history.search(&["invoice".to_owned()]).len(), 1);
+
+        assert!(history.set_text("01T", "Invoice 43"));
+        assert_eq!(history.texts.kept(), 0);
+        let mut ahead = std::pin::pin!(Rc::clone(&history).read_texts_ahead());
+        // Begun, and then the text goes. Its file stays here, so that the worker always has
+        // something to read, and only what it read being out of date keeps it out.
+        context.block_on(std::future::poll_fn(|cx| {
+            let _ = ahead.as_mut().poll(cx);
+            std::task::Poll::Ready(())
+        }));
+        history.texts.forget("01T");
+        context.block_on(ahead);
+        assert_eq!(history.texts.kept(), 0);
+    }
+
+    /// A search keeps its texts lower-cased; what a result quotes is the text as it was
+    /// read, whether or not a search has been through it.
+    #[test]
+    fn a_search_ignores_case_and_the_text_keeps_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (history, spool) = store(&temp);
+        let entry = history.file(&capture(&spool, "01T"), None, None, false).expect("filed");
+        assert!(history.set_text("01T", "Facture \u{c9}T\u{c9} 42"));
+        let terms = octosnap_core::search::terms("\u{e9}t\u{e9} FACTURE");
+        assert_eq!(history.search(&terms).len(), 1);
+        assert_eq!(history.text_of(&entry).as_deref(), Some("Facture \u{c9}T\u{c9} 42"));
+        assert_eq!(history.search(&terms).len(), 1, "and again, from what is kept");
     }
 
     /// The history and the spool are the owner's alone, whatever mode they were made with.

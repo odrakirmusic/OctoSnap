@@ -245,11 +245,17 @@ impl Editor {
         popover.set_has_arrow(false);
         #[allow(clippy::cast_possible_truncation)]
         popover.set_pointing_to(Some(&gdk::Rectangle::new(hx as i32, hy as i32, 1, 1)));
-        popover.connect_closed(|popover| {
+        let editor = Rc::downgrade(self);
+        popover.connect_closed(move |popover| {
             // On the next turn, so the entry it closed for has run whatever order GTK does
             // the two in: the entry finds its action through this parent.
-            let popover = popover.clone();
-            glib::idle_add_local_once(move || popover.unparent());
+            let (popover, editor) = (popover.clone(), editor.clone());
+            glib::idle_add_local_once(move || {
+                popover.unparent();
+                if let Some(editor) = editor.upgrade() {
+                    editor.take_the_keyboard_back();
+                }
+            });
         });
         popover.popup();
         info!(selected = selection.len(), "canvas context menu opened");

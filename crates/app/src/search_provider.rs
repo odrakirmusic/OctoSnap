@@ -95,6 +95,13 @@ mod imp {
     impl ObjectImpl for Application {}
 
     impl ApplicationImpl for Application {
+        /// Only the process that has the app's name comes this far.
+        fn startup(&self) {
+            let replaces = self.obj().flags().contains(gio::ApplicationFlags::REPLACE);
+            crate::diagnostics::start_run(replaces);
+            self.parent_startup();
+        }
+
         fn dbus_register(
             &self,
             connection: &gio::DBusConnection,

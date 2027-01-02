@@ -78,6 +78,8 @@ export interface Surroundings {
     temperament: Temperament;
     /** A recording is on: quiet tricks only, and none that leave the ground. */
     quiet: boolean;
+    /** The user is away and the pets have dozed off: one with nothing left to do sleeps. */
+    dozing: boolean;
     /** A recorded area to stay out of. */
     avoid: Box | null;
     /**
@@ -507,6 +509,10 @@ export class Pet {
         if (this.#runner === null) {
             const queued = this.#queue.shift();
             if (queued !== undefined) this.play(queued[0], now, s, queued[1]);
+            else if (s.dozing) {
+                info(`${this.spec.name} dozes off, with the user still away`);
+                this.sleep(now, s);
+            }
             // Infinity is Silent's never, asked again each step, so a pet starts again when Silent ends.
             else if (this.#nextThink === 0 || this.#nextThink === Infinity) this.#nextThink = now + pause(this.rng, s.temperament);
             else if (now >= this.#nextThink) this.#think(now, s);
@@ -548,7 +554,7 @@ export class Pet {
                 }
                 this.#lastAct = act;
                 this.#nextThink = now + pause(this.rng, s.temperament);
-                next = this.#queue.length > 0 ? now : this.#nextThink;
+                next = this.#queue.length > 0 || s.dozing ? now : this.#nextThink;
             } else {
                 next = runner.nextAt(now);
             }
@@ -815,10 +821,10 @@ export class Pet {
         const probe: Body = { ...this.body, x: middle - this.body.width / 2, y: y + this.body.height / 2 };
         const monitor = monitorOf(world, probe) ?? world.monitors[0] ?? null;
         const scale = monitor?.scale ?? 1;
-        // GNOME lays the stage out in logical pixels for a fractional scale, so the
-        // stage's own scale on a monitor is the monitor's (`frames.ts`).
-        this.#viewScale = scale;
-        this.#unit = artPixel(size, scale) / scale;
+        // The stage's own scale on a monitor, whose grid the sprite is put on: the monitor's
+        // in the logical layout, and 1 in the physical one (`frames.ts`, `layout.ts`).
+        this.#viewScale = monitor?.viewScale ?? scale;
+        this.#unit = artPixel(size, scale) / this.#viewScale;
         this.#origin = { x: monitor?.rect.x ?? 0, y: monitor?.rect.y ?? 0 };
         this.body.width = this.spec.width * this.#unit;
         this.body.height = this.#baselines[this.#view] * this.#unit;

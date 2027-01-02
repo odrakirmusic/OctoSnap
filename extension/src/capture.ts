@@ -19,13 +19,16 @@ import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import System from 'system';
 
+import { unitOf } from './layout.js';
 import type { Size } from './place.js';
 import type { ViewRate } from './recordChoices.js';
 import { bufferScale, imageScale } from './overlay/selection.js';
+import { writeBytes } from './files.js';
 import { type PixelRect, type Sides, origin, pastPainted, repaintPlan } from './repaint.js';
 import type { Rect } from './spool.js';
 import { error, info } from './log.js';
 import { coglContextOf, paintToContent } from './shellCompat.js';
+import { pictureScale } from './units.js';
 
 // GJS turns the GAsyncResult pair into a promise. Done once, at module load, because
 // promisifying the same prototype method twice throws.
@@ -113,21 +116,29 @@ function pixelsOf(texture: Cogl.Texture, crop: PixelRect): Clutter.Content | nul
     }
 }
 
-/** `toFile` around `composite_to_stream`, its synchronous half timed apart from its thread. */
+/** One `composite_to_stream` into `stream`, its synchronous half timed apart from its thread. */
+async function timedComposite(
+    stream: Gio.OutputStream,
+    composite: (stream: Gio.OutputStream) => Promise<unknown>,
+): Promise<Omit<CaptureCost, 'paintMs'>> {
+    const called = GLib.get_monotonic_time();
+    const pending = composite(stream);
+    const returned = GLib.get_monotonic_time();
+    await pending;
+    const settled = GLib.get_monotonic_time();
+    return { readMs: (returned - called) / 1000, encodeMs: (settled - returned) / 1000 };
+}
+
+/** `toFile` around [`timedComposite`]. */
 async function compositeToFile(
     path: string,
     composite: (stream: Gio.OutputStream) => Promise<unknown>,
 ): Promise<Omit<CaptureCost, 'paintMs'>> {
-    let called = 0;
-    let returned = 0;
-    await toFile(path, stream => {
-        called = GLib.get_monotonic_time();
-        const pending = composite(stream);
-        returned = GLib.get_monotonic_time();
-        return pending;
+    let cost = { readMs: 0, encodeMs: 0 };
+    await toFile(path, async stream => {
+        cost = await timedComposite(stream, composite);
     });
-    const settled = GLib.get_monotonic_time();
-    return { readMs: (returned - called) / 1000, encodeMs: (settled - returned) / 1000 };
+    return cost;
 }
 
 /**
@@ -156,7 +167,7 @@ async function toFile(path: string, write: (stream: Gio.OutputStream) => Promise
  *
  * The fast path, and the one `docs/spikes/17` measured: fixed 6.6 ms plus ~80.8 ms per
  * megapixel on this hardware. It cannot include the pointer and it reads the screen as it
- * is *now*, so freeze mode and `CAP-11` go through [`captureFrozenArea`] instead.
+ * is *now*, so freeze mode and `CAP-11` go through [`startFrozenArea`] instead.
  *
  * This is `Shell.Screenshot.screenshot_area` made again from the calls it makes, because
  * it left the last column or row unpainted at a scale that is not a whole number
@@ -240,8 +251,8 @@ function mtkRect(rect: Rect): Mtk.Rectangle {
 }
 
 /**
- * How many bytes of texture the captures here have left for the garbage collector since it
- * last ran, and how many they may leave.
+ * How many bytes the captures here have left for the garbage collector since it last ran,
+ * nearly all of them textures, and how many they may leave.
  *
  * `screenshot_area` freed its texture in C the moment it had read it. A repaint's texture,
  * and the one its edges are filled in, belong to JavaScript instead, and only a collection
@@ -397,6 +408,9 @@ function filled(source: Cogl.Texture, crop: PixelRect, sides: Sides | 'clear'): 
  * monitor's scale is what the window's buffer is at only when its client draws at that
  * scale.
  *
+ * `buffer` and `scales` are in the app's pixels, which are the window's own, and so is what
+ * comes back. `toApp` turns the rect Mutter reports, which is the stage's (`layout.ts`, D226).
+ *
  * `include_frame` stays on: it is what keeps a legacy X11 window's server-side title bar
  * in the shot. Whether OctoSnap should be *removing* the compositor's shadow so its own
  * `window-shadow` setting (`spec/08` §2) can add one back is an M6 question for the
@@ -406,7 +420,7 @@ export async function captureWindowToFile(
     path: string,
     buffer: Rect,
     scales: readonly number[],
-    options: { includeFrame?: boolean; includeCursor?: boolean } = {},
+    options: { includeFrame?: boolean; includeCursor?: boolean; toApp?: (rect: Rect) => Rect } = {},
 ): Promise<{ rect: Rect; scale: number }> {
     const shooter = new Shell.Screenshot() as PromisifiedShooter;
     let reported: Rect | null = null;
@@ -416,7 +430,8 @@ export async function captureWindowToFile(
             options.includeCursor ?? false,
             stream,
         );
-        reported = rectFromResult(result);
+        const rect = rectFromResult(result);
+        reported = rect === null ? null : (options.toApp?.(rect) ?? rect);
     });
     const said = reported as Rect | null;
     const window: Rect = said ?? buffer;
@@ -523,7 +538,7 @@ function rectFromResult(
  * magnifier samples the same content instead of reading the screen per frame.
  *
  * `scale` is the content's own scale, and `content` is in **physical** pixels while every
- * rect this module takes is logical (`spec/01` §1). [`captureFrozenArea`] is the only
+ * rect this module takes is logical (`spec/01` §1). [`cutFrozen`] is the only
  * place that conversion happens.
  */
 export interface FrozenScreen {
@@ -629,7 +644,8 @@ function inside(inner: Rect, outer: Rect): boolean {
 }
 
 /**
- * Writes a logical rect out of a [`FrozenScreen`], optionally with the pointer in it.
+ * A logical rect of a [`FrozenScreen`], optionally with the pointer in it, ready to be
+ * encoded: [`startFrozenArea`] writes it to a file, and [`encodeFrozenArea`] keeps it.
  *
  * **`composite_to_stream` takes its rectangle in texture pixels, not logical ones**, and
  * that is the whole reason this function exists rather than the call being inlined.
@@ -651,17 +667,13 @@ function inside(inner: Rect, outer: Rect): boolean {
  * the frozen screen's is cut from that scale's layer (D138), and without one it is refused
  * rather than written at a scale its twin would not say.
  */
-export function startFrozenArea(
+function cutFrozen(
     frozen: FrozenScreen,
     rect: Rect,
     rectScale: number,
-    path: string,
     includeCursor: boolean,
-): StartedCapture {
-    // A monitor at a larger scale than the frozen screen is one at 200 % where GNOME lays the
-    // stage out in the monitors' own pixels, as 46 to 49 do with fractional scaling off. The
-    // frozen screen has every pixel of it at 1, and this was refused (D228).
-    if (rectScale < frozen.scale - 1e-6) {
+): Cut {
+    if (Math.abs(rectScale - frozen.scale) > 1e-6) {
         const layer = frozen.layers.find(
             l => Math.abs(l.scale - rectScale) < 1e-6 && inside(rect, l.rect),
         );
@@ -670,7 +682,7 @@ export function startFrozenArea(
                 `the frozen screen is at scale ${frozen.scale}, and has nothing at ${rectScale}`,
             );
         }
-        return startLayerArea(frozen, layer, rect, path, includeCursor);
+        return cutLayer(frozen, layer, rect, includeCursor);
     }
     const started = GLib.get_monotonic_time();
     const texture = textureOf(frozen.content);
@@ -690,7 +702,6 @@ export function startFrozenArea(
             `scale=${frozen.cursorScale}`,
         );
     }
-    const compositor = Shell.Screenshot as unknown as PromisifiedCompositor;
 
     const scale = frozen.scale;
     const physical = {
@@ -723,52 +734,35 @@ export function startFrozenArea(
     const edged = sides.left || sides.right || sides.top || sides.bottom
         ? withEdges(texture, physical, sides)
         : { texture, x: physical.x, y: physical.y };
-    const paintMs = (GLib.get_monotonic_time() - started) / 1000;
-
-    const encoding = compositeToFile(path, stream =>
-        compositor.composite_to_stream(
-            edged.texture,
-            edged.x,
-            edged.y,
-            physical.width,
-            physical.height,
-            scale,
-            cursorTexture,
-            // The pointer goes where it did in the frozen screen, wherever the crop is cut.
-            cursorAt(frozen.cursorPoint?.x, scale, 0) - physical.x + edged.x,
-            cursorAt(frozen.cursorPoint?.y, scale, 0) - physical.y + edged.y,
-            frozen.cursorScale,
-            stream,
-        ),
-    );
-    const written = encoding.then(cost => {
-        if (edged.texture !== texture) leftForCollector(bytesOf(edged.texture));
-        return { paintMs, ...cost };
-    });
     return {
-        pixels: pixelsOf(edged.texture, {
-            x: edged.x,
-            y: edged.y,
-            width: physical.width,
-            height: physical.height,
-        }),
-        written,
+        edged,
+        source: texture,
+        width: physical.width,
+        height: physical.height,
+        scale,
+        cursor: {
+            texture: cursorTexture,
+            // The pointer goes where it did in the frozen screen, wherever the crop is cut.
+            x: cursorAt(frozen.cursorPoint?.x, scale, 0) - physical.x + edged.x,
+            y: cursorAt(frozen.cursorPoint?.y, scale, 0) - physical.y + edged.y,
+            scale: frozen.cursorScale,
+        },
+        paintMs: (GLib.get_monotonic_time() - started) / 1000,
     };
 }
 
 /**
- * [`startFrozenArea`] for a rect on monitors at a scale of their own: cut from that scale's
+ * [`cutFrozen`] for a rect on monitors at a scale of their own: cut from that scale's
  * [`FrozenLayer`] at the pixels `startAreaCapture` keeps from its repaint (`repaintPlan`),
  * the layer being a repaint of the same kind over a larger region. Its edges are filled the
  * same way, since it was cleared first, and the pointer goes where the frozen screen had it.
  */
-function startLayerArea(
+function cutLayer(
     frozen: FrozenScreen,
     layer: FrozenLayer,
     rect: Rect,
-    path: string,
     includeCursor: boolean,
-): StartedCapture {
+): Cut {
     const started = GLib.get_monotonic_time();
     const { scale } = layer;
     const keep: PixelRect = {
@@ -779,36 +773,130 @@ function startLayerArea(
     };
     const cursorTexture = includeCursor ? textureOf(frozen.cursorContent) : null;
     const edged = withEdges(layer.texture, keep, 'clear');
-    const paintMs = (GLib.get_monotonic_time() - started) / 1000;
-    const compositor = Shell.Screenshot as unknown as PromisifiedCompositor;
-    const encoding = compositeToFile(path, stream =>
-        compositor.composite_to_stream(
-            edged.texture,
-            edged.x,
-            edged.y,
-            keep.width,
-            keep.height,
-            scale,
-            cursorTexture,
-            cursorAt(frozen.cursorPoint?.x, scale, layer.rect.x) - keep.x + edged.x,
-            cursorAt(frozen.cursorPoint?.y, scale, layer.rect.y) - keep.y + edged.y,
-            frozen.cursorScale,
-            stream,
-        ),
-    );
-    const written = encoding.then(cost => {
-        if (edged.texture !== layer.texture) leftForCollector(bytesOf(edged.texture));
-        return { paintMs, ...cost };
-    });
     return {
-        pixels: pixelsOf(edged.texture, {
-            x: edged.x,
-            y: edged.y,
-            width: keep.width,
-            height: keep.height,
-        }),
-        written,
+        edged,
+        source: layer.texture,
+        width: keep.width,
+        height: keep.height,
+        scale,
+        cursor: {
+            texture: cursorTexture,
+            x: cursorAt(frozen.cursorPoint?.x, scale, layer.rect.x) - keep.x + edged.x,
+            y: cursorAt(frozen.cursorPoint?.y, scale, layer.rect.y) - keep.y + edged.y,
+            scale: frozen.cursorScale,
+        },
+        paintMs: (GLib.get_monotonic_time() - started) / 1000,
     };
+}
+
+/** A capture cut from the frozen screen, on the GPU, with everything its encode is given. */
+interface Cut {
+    edged: Edged;
+    /** What it was cut from. An `edged` texture that is not this one is the cut's own. */
+    source: Cogl.Texture;
+    /** Physical pixels. */
+    width: number;
+    height: number;
+    scale: number;
+    /** The pointer, in `edged`'s pixels; no texture when it is not wanted. */
+    cursor: { texture: Cogl.Texture | null; x: number; y: number; scale: number };
+    paintMs: number;
+}
+
+/** Reads `cut` back and encodes it into `stream`: the readback before this returns. */
+function compositeCut(cut: Cut, stream: Gio.OutputStream): Promise<unknown> {
+    const compositor = Shell.Screenshot as unknown as PromisifiedCompositor;
+    const { edged, cursor } = cut;
+    return compositor.composite_to_stream(
+        edged.texture,
+        edged.x,
+        edged.y,
+        cut.width,
+        cut.height,
+        cut.scale,
+        cursor.texture,
+        cursor.x,
+        cursor.y,
+        cursor.scale,
+        stream,
+    );
+}
+
+/** `cut` for the fly. */
+function pixelsOfCut({ edged, width, height }: Cut): Clutter.Content | null {
+    return pixelsOf(edged.texture, { x: edged.x, y: edged.y, width, height });
+}
+
+/** Writes a logical rect of the frozen screen to a PNG file ([`cutFrozen`]). */
+export function startFrozenArea(
+    frozen: FrozenScreen,
+    rect: Rect,
+    rectScale: number,
+    path: string,
+    includeCursor: boolean,
+): StartedCapture {
+    const cut = cutFrozen(frozen, rect, rectScale, includeCursor);
+    const written = compositeToFile(path, stream => compositeCut(cut, stream)).then(cost => {
+        if (cut.edged.texture !== cut.source) leftForCollector(bytesOf(cut.edged.texture));
+        return { paintMs: cut.paintMs, ...cost };
+    });
+    return { pixels: pixelsOfCut(cut), written };
+}
+
+/** A capture encoded into memory before it was confirmed (D211). */
+export interface EncodedCapture {
+    /** As [`StartedCapture`]'s. */
+    pixels: Clutter.Content | null;
+    /** Settles with the finished PNG, and where the time went. */
+    png: Promise<{ bytes: GLib.Bytes; cost: CaptureCost }>;
+}
+
+/**
+ * [`startFrozenArea`] into memory and not a file, for a capture that may never be
+ * confirmed: a cancelled one leaves nothing on disk. The same call on the same pixels, so
+ * the same file, but for the time its header says it was made.
+ */
+export function encodeFrozenArea(
+    frozen: FrozenScreen,
+    rect: Rect,
+    rectScale: number,
+    includeCursor: boolean,
+): EncodedCapture {
+    const cut = cutFrozen(frozen, rect, rectScale, includeCursor);
+    const stream = Gio.MemoryOutputStream.new_resizable();
+    const png = timedComposite(stream, into => compositeCut(cut, into)).then(cost => {
+        stream.close(null);
+        // The PNG as well, by the room its stream made for it: whether the capture is
+        // confirmed or not, only a collection frees it.
+        leftForCollector(
+            stream.get_size() + (cut.edged.texture === cut.source ? 0 : bytesOf(cut.edged.texture)),
+        );
+        return { bytes: stream.steal_as_bytes(), cost: { paintMs: cut.paintMs, ...cost } };
+    });
+    return { pixels: pixelsOfCut(cut), png };
+}
+
+/**
+ * Writes a capture encoded ahead to its file, off the main loop, once it is encoded.
+ *
+ * It may still be encoding when it is confirmed, and an encode can fail. `instead` then
+ * makes the file from the frozen screen, as a capture with nothing encoded ahead does: the
+ * user has confirmed this one, and its pixels are still there. A write that fails is not
+ * tried again, because a second one would fail the same way.
+ */
+export function startEncoded(
+    encoded: EncodedCapture,
+    path: string,
+    instead: () => StartedCapture,
+): StartedCapture {
+    const written = encoded.png.then(
+        async ({ bytes, cost }) => {
+            await writeBytes(path, bytes, Gio.FileCreateFlags.NONE);
+            return cost;
+        },
+        () => instead().written,
+    );
+    return { pixels: encoded.pixels, written };
 }
 
 /**
@@ -844,7 +932,13 @@ function textureOf(content: Clutter.Content | null): Cogl.Texture | null {
 export interface MonitorInfo {
     index: number;
     rect: Rect;
+    /**
+     * How many pixels a picture of it has for each of the stage's. The scale its windows are
+     * drawn at is `scale * unit`, and in the logical layout that is the same number.
+     */
     scale: number;
+    /** How many of the stage's pixels one of the app's is on it (`layout.ts`, D226). */
+    unit: number;
 }
 
 /**
@@ -879,7 +973,7 @@ export function currentMonitor(): MonitorInfo {
 }
 
 /**
- * Every monitor, in logical stage coordinates (`spec/01` §1).
+ * Every monitor, in the stage's coordinates (`spec/01` §1, `layout.ts`).
  *
  * Note what is deliberately *not* alongside this: a lookup by connector name. The
  * extension cannot see connector names at all (`docs/spikes/15-monitor-metadata.md`), so
@@ -887,25 +981,16 @@ export function currentMonitor(): MonitorInfo {
  * `org.gnome.Mutter.DisplayConfig`, before the request ever arrives here.
  */
 export function allMonitors(): MonitorInfo[] {
-    return Main.layoutManager.monitors.map((monitor, index) => ({
-        index,
-        rect: { x: monitor.x, y: monitor.y, width: monitor.width, height: monitor.height },
-        scale: global.display.get_monitor_scale(index),
-    }));
+    return Main.layoutManager.monitors.map((monitor, index) => {
+        const rect = { x: monitor.x, y: monitor.y, width: monitor.width, height: monitor.height };
+        const windows = global.display.get_monitor_scale(index);
+        const scale = pictureScale(rect) ?? windows;
+        return { index, rect, scale, unit: unitOf(windows, scale) };
+    });
 }
 
 /**
- * How many pixels a picture or a stream of a monitor has for each of the stage's. That is the
- * monitor's scale, but not where GNOME 46 to 49 lay the stage out in the monitors' own pixels,
- * with fractional scaling off: it is 1 there, at 200 % too (D228).
- */
-export function pictureScale(index: number, monitor: Rect): number {
-    const [onScreen, , , scale] = global.stage.get_capture_final_size(mtkRect(monitor));
-    return onScreen && scale > 0 ? scale : global.display.get_monitor_scale(index);
-}
-
-/**
- * The stage's logical size: the box around every monitor, which is what the compositor
+ * The stage's size: the box around every monitor, which is what the compositor
  * repaints a capture from (`outline.ts`).
  */
 export function stageSize(): Size {

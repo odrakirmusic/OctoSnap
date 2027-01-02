@@ -16,6 +16,8 @@
  */
 export class OverlayGate {
     #held = false;
+    /** What is to run as soon as the gate is given back. */
+    #waiting: (() => void)[] = [];
 
     /** Whether something has the gate now. */
     get held(): boolean {
@@ -36,6 +38,13 @@ export class OverlayGate {
             if (given) return;
             given = true;
             this.#held = false;
+            for (const then of this.#waiting.splice(0)) then();
         };
+    }
+
+    /** Runs `then` once nothing has the gate: now, or as it is given back. */
+    whenFree(then: () => void): void {
+        if (this.#held) this.#waiting.push(then);
+        else then();
     }
 }

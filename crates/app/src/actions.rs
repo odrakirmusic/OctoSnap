@@ -22,6 +22,7 @@ use adw::prelude::*;
 use gtk::gio;
 use gtk::glib;
 use octosnap_core::ScrollDirection;
+use octosnap_core::capture::CaptureMode;
 use octosnap_shell::{Cue, ShellBridge, capture};
 use tracing::{error, info, warn};
 
@@ -40,6 +41,9 @@ const REGISTERED: &[&str] = &[
     // The countdown's half of the same request: set the recording up while the numbers
     // count, then begin it or throw it away (D70).
     "arm-record",
+    // The same for a card: a capture has begun, and its selection is time to get ready in
+    // (D211).
+    "arm-capture",
     "cancel-record",
     "stop-recording",
     // `spec/07` §1 (M6): the extension delivers a scrolling-capture selection; the pill's
@@ -54,7 +58,7 @@ const REGISTERED: &[&str] = &[
     "copy-last",
     "save-last",
     "reveal-last",
-    // The same for a file that is not a capture: the diagnostics report's notification.
+    // The same for the file it names, which a notification's button does.
     "reveal-file",
     // `spec/04` §5's overlay-wide commands, which `spec/08` §2 also binds to global
     // shortcuts. Actions rather than methods on the overlay because the panel menu, the
@@ -90,9 +94,6 @@ const REGISTERED: &[&str] = &[
     // "also works on a file" -- `capture-text?filepath=` and `octosnap text FILE`.
     "show-text",
     "read-text",
-    // The README's section on ONNX Runtime, the button on a read that could not load it
-    // (D172).
-    "runtime-help",
     // `SYS-12`'s keyboard shortcuts, Ctrl+? in every window (D179).
     "shortcuts",
     "quit",
@@ -164,6 +165,7 @@ pub fn register(app: &adw::Application) {
                                 capture_window::show(&app, &result);
                             }
                         }
+                        notify::selecting(false);
                     });
                 }
                 // An action activation has no reply channel, so the error can only be
@@ -253,7 +255,10 @@ pub fn register(app: &adw::Application) {
             error!("no recorder available; cannot start recording");
             return;
         };
-        glib::spawn_future_local(async move { recorder.start(request).await });
+        glib::spawn_future_local(async move {
+            recorder.start(request).await;
+            notify::selecting(false);
+        });
     });
     app.add_action(&record);
 
@@ -277,11 +282,26 @@ pub fn register(app: &adw::Application) {
     });
     app.add_action(&arm_record);
 
+    // A capture has begun and the user is still selecting: what the first card of a run costs
+    // is paid now, while nothing waits for it (D211), and what a text capture is read with is
+    // opened (D212). Ignorable, as `arm-record` is.
+    let arm_capture = gio::SimpleAction::new("arm-capture", Some(glib::VariantTy::VARDICT));
+    arm_capture.connect_activate(|_, parameter| {
+        let mode = glib::VariantDict::new(parameter).lookup::<String>("mode").ok().flatten();
+        notify::selecting(true);
+        crate::warm::arm(mode.as_deref());
+        if mode.as_deref() == Some(CaptureMode::Ocr.as_wire()) {
+            crate::ocr::get_ready();
+        }
+    });
+    app.add_action(&arm_capture);
+
     // The countdown was cancelled, or the overlay closed: give the session back rather
     // than leaving Mutter's recording indicator lit over a recording that will not happen.
     let cancel_record = gio::SimpleAction::new("cancel-record", None);
     cancel_record.connect_activate(|_, _| {
         info!("cancel-record");
+        notify::selecting(false);
         if let Some(recorder) = crate::recorder() {
             recorder.disarm();
         }
@@ -303,7 +323,10 @@ pub fn register(app: &adw::Application) {
             error!("no scroller available; cannot start a scrolling capture");
             return;
         };
-        glib::spawn_future_local(async move { scroller.begin(request).await });
+        glib::spawn_future_local(async move {
+            scroller.begin(request).await;
+            notify::selecting(false);
+        });
     });
     app.add_action(&scroll_capture);
 
@@ -383,11 +406,11 @@ pub fn register(app: &adw::Application) {
                 return;
             };
             info!(path = %path.display(), "pin-file");
-            let (Some(pins), Some(capture)) = (crate::pins(), crate::import::import_file(&path))
-            else {
-                return;
-            };
-            pins.pin(&capture, None);
+            crate::import::import_file(&path, |capture| {
+                if let Some(pins) = crate::pins() {
+                    pins.pin(&capture, None);
+                }
+            });
         });
         app.add_action(&pin_file);
 
@@ -404,9 +427,7 @@ pub fn register(app: &adw::Application) {
                 overlay.open_project(&path);
                 return;
             }
-            if let Some(capture) = crate::import::import_file(&path) {
-                overlay.open_editor(&capture);
-            }
+            crate::import::import_file(&path, move |capture| overlay.open_editor(&capture));
         });
         app.add_action(&annotate_file);
 
@@ -417,12 +438,11 @@ pub fn register(app: &adw::Application) {
                 return;
             };
             info!(path = %path.display(), "add-overlay");
-            let (Some(overlay), Some(capture)) =
-                (crate::overlay(), crate::import::import_file(&path))
-            else {
-                return;
-            };
-            overlay.show(&capture, None);
+            crate::import::import_file(&path, |capture| {
+                if let Some(overlay) = crate::overlay() {
+                    overlay.show(&capture, None);
+                }
+            });
         });
         app.add_action(&add_overlay);
 
@@ -463,11 +483,23 @@ pub fn register(app: &adw::Application) {
                 let (Some(flow), Some(overlay)) = (capture_flow(), crate::overlay()) else {
                     return;
                 };
-                match flow.last_capture() {
-                    Some(capture) => overlay.open_editor(&capture),
-                    None => {
-                        notify::action_failed(&app, "Annotate the last capture", "No capture yet")
+                let failed = |why| notify::action_failed(&app, "Annotate the last capture", why);
+                let Some(capture) = flow.last_capture() else { return failed("No capture yet") };
+                if crate::recording::render::present(&capture.path) {
+                    return overlay.open_editor(&capture);
+                }
+                // Its card was closed, so it is in the history, and comes out of it as it
+                // does from the strip: the editor is never on a file in there.
+                let id = octosnap_core::history::id_of(&capture).unwrap_or_default();
+                let Some(history) = crate::history() else { return };
+                match history.take(&id) {
+                    Some((capture, saved_to)) => {
+                        overlay.open_editor_with(&capture, saved_to.as_deref());
                     }
+                    None if history.get(&id).is_some() => {
+                        failed("It could not be taken out of the history");
+                    }
+                    None => failed("It is not in the history"),
                 }
             });
         }
@@ -706,10 +738,7 @@ pub fn register(app: &adw::Application) {
     }
     app.add_action(&save_last);
 
-    // The button on `ACT-05`'s save notification. `GtkFileLauncher` is what asks the
-    // file manager to open the folder *with the file selected*, going through the
-    // FileManager1 interface where it exists and falling back to opening the folder
-    // where it does not. Doing that by hand would mean reimplementing both halves.
+    // The button on the editor's "Saved" toast.
     let reveal_last = gio::SimpleAction::new("reveal-last", None);
     reveal_last.connect_activate(move |_, _| {
         let Some(flow) = capture_flow() else { return };
@@ -721,8 +750,8 @@ pub fn register(app: &adw::Application) {
     });
     app.add_action(&reveal_last);
 
-    // The path comes back from the notification server as the button's target, which is
-    // all a button can carry.
+    // The button on `ACT-05`'s save notification and on the report's. The path comes back
+    // from the notification server as the button's target, which is all a button can carry.
     let reveal_file = gio::SimpleAction::new("reveal-file", Some(glib::VariantTy::STRING));
     reveal_file.connect_activate(|_, target| {
         match target.and_then(|v| v.str().map(std::path::PathBuf::from)) {
@@ -757,25 +786,6 @@ pub fn register(app: &adw::Application) {
         });
     }
     app.add_action(&show_text);
-
-    // D172: a native install with no ONNX Runtime is told the package in the refusal, and
-    // this opens the README's section with the rest -- the other distributions, and a copy
-    // put by hand. A page in the browser, only ever on a click, like a link in the text
-    // window (D84).
-    let runtime_help = gio::SimpleAction::new("runtime-help", None);
-    {
-        let app = app.clone();
-        runtime_help.connect_activate(move |_, _| {
-            let uri = crate::ocr::runtime::HELP;
-            info!(uri, "runtime-help");
-            let opened = gio::AppInfo::launch_default_for_uri(uri, None::<&gio::AppLaunchContext>);
-            if let Err(e) = opened {
-                warn!("could not open {uri}: {e}");
-                notify::action_failed(&app, "How to Install", &e.to_string());
-            }
-        });
-    }
-    app.add_action(&runtime_help);
 
     // `spec/07` §2.1's file source. A vardict rather than a plain path because the two
     // shortcuts differ by one boolean and `octosnap text --linebreaks FILE` has to be

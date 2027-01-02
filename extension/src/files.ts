@@ -47,10 +47,16 @@ export async function readHead(path: string, length: number): Promise<Uint8Array
     }
 }
 
-/** Writes `bytes` to a file that only its owner can read, off the main loop. */
-export async function writeBytes(path: string, bytes: GLib.Bytes): Promise<void> {
-    await Gio.File.new_for_path(path).replace_contents_bytes_async(
-        bytes, null, false, Gio.FileCreateFlags.PRIVATE, null);
+/**
+ * Writes `bytes` to a file off the main loop: one that only its owner can read, unless
+ * `flags` says otherwise.
+ */
+export async function writeBytes(
+    path: string,
+    bytes: GLib.Bytes,
+    flags: Gio.FileCreateFlags = Gio.FileCreateFlags.PRIVATE,
+): Promise<void> {
+    await Gio.File.new_for_path(path).replace_contents_bytes_async(bytes, null, false, flags, null);
 }
 
 /**

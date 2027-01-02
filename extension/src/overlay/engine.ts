@@ -20,37 +20,46 @@ import St from 'gi://St';
 import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import { type FrozenScreen, freezeScreen, viewRates } from '../capture.js';
-import { waitForRedraw } from '../later.js';
+import { type EncodedCapture, type FrozenScreen, freezeScreen, viewRates } from '../capture.js';
+import { afterNextPaint, waitForRedraw } from '../later.js';
+import type { Screen } from '../layout.js';
+import { interfaceScale } from '../units.js';
 import { CardsAside } from './aside.js';
+import { EncodeAhead } from './encodeAhead.js';
 import { Crosshair } from './magnifier.js';
-import { createOverlayHost } from './host.js';
-import { OverlayRoot, type MonitorGeometry } from './root.js';
+import { createOverlayHost, untilMonitorsChange } from './host.js';
+import { OverlayRoot, type MonitorGeometry, monitorGeometries } from './root.js';
 import { OVERLAY_CANCEL, OVERLAY_OPEN, type Motion, fadeIn, fadeOutAndDrop, settle } from './motion.js';
 import {
     type Direction,
+    type Drag,
     type Handle,
     type Modifiers,
     type Point,
     type Rect,
+    HANDLE_HIT_RADIUS,
+    NO_MODIFIERS,
     STEP,
     STEP_FAST,
-    clampToMonitor,
-    clipToMonitor,
     cycle,
     dominantMonitor,
     dragRatio,
-    fixedPoint,
+    drawnSelection,
+    handleCentre,
     hitTest,
     isClick,
+    isEmpty,
     middleHalf,
+    middleOf,
     nudge,
     openingSelection,
-    rectFromDrag,
-    resizeByHandle,
+    placeIn,
+    pointAt,
+    reachedBy,
     resizeByKey,
     restoredRect,
-    setHeight,
+    setWidth,
+    settledSelection,
     typedSize,
 } from './selection.js';
 import { TOOLBAR_MODES, Toolbar, type ToolbarMode } from './toolbar.js';
@@ -69,8 +78,7 @@ import { setCursor } from '../shellCompat.js';
  * and the captured cursor need is taken before anything is drawn, so its share is named.
  */
 function reportVisible(requestedAt: number, snapshotUs: number | null): void {
-    const handler = global.stage.connect('after-paint', () => {
-        global.stage.disconnect(handler);
+    afterNextPaint(() => {
         const ms = (GLib.get_monotonic_time() - requestedAt) / 1000;
         const snapshot = snapshotUs === null ? '' : `, ${(snapshotUs / 1000).toFixed(1)} ms of it the snapshot`;
         info(`overlay visible ${ms.toFixed(1)} ms after the request${snapshot}; spec/10 §7 budgets 100 ms`);
@@ -154,6 +162,13 @@ export interface OverlayOptions {
      * against `spec/10` §7's first row.
      */
     requestedAt?: number;
+    /**
+     * Called once the overlay has been painted: for what a capture can have ready while the
+     * user selects, started where the shortcut-to-overlay budget no longer pays for it (D211).
+     */
+    onVisible?: () => void;
+    /** `CAP-01`: called when another of the toolbar's modes has been chosen. */
+    onModeChanged?: (mode: ToolbarMode) => void;
 }
 
 /**
@@ -208,6 +223,8 @@ export class AreaOverlay {
     /** See `host.ts`: `screenshotUIGroup` cannot lay a positioned actor out. */
     #host: St.Widget | null = null;
     #grab: Clutter.Grab | null = null;
+    /** Ends the watch on the monitors, which closes a selection they change under (`host.ts`). */
+    #unwatch: (() => void) | null = null;
     #resolve: ((value: AreaSelection | null) => void) | null = null;
     #settled = false;
     /**
@@ -218,10 +235,23 @@ export class AreaOverlay {
     #outcome: 'pending' | 'cancelled' | 'selected' = 'pending';
 
     #phase: Phase = 'idle';
-    #anchor: readonly [number, number] = [0, 0];
-    #pointer: readonly [number, number] = [0, 0];
-    /** Offset from the pointer to the selection origin while Space-moving. */
-    #moveOffset: readonly [number, number] = [0, 0];
+    /**
+     * The pixel that was pressed, by which a click is told from a drag. After a move with Space,
+     * the one that would have been, for the drag to be as it is.
+     */
+    #pressed: Point = [0, 0];
+    /** What a drag draws from: that, or the edge of the screen it is at ([`reachedBy`]). */
+    #anchor: Point = [0, 0];
+    /** How far the drag is from the pointer, where an edge has stopped a move with Space ([`Drag`]). */
+    #behind: Point = [0, 0];
+    /** Whether the hand has moved across, and up or down, since it took a handle ([`Drag`]). */
+    #stirred: readonly [boolean, boolean] = [false, false];
+    #pointer: Point = [0, 0];
+    /**
+     * While Space is held: the selection as it went down, the pointer's offset to its corner,
+     * and where in it the drag's held point was, for the drag to go on from.
+     */
+    #spaceMove: { from: Rect; offset: Point; held: Point } | null = null;
     #rect: Rect | null = null;
     #lockedRatio: number | null = null;
 
@@ -250,10 +280,13 @@ export class AreaOverlay {
     #activeHandle: Handle | null = null;
     /** True when the toolbar's lock or ratio holds the ratio across drags. */
     #toolbarRatioLocked = false;
-    /** Where the pointer sat inside the selection when a move began. */
+    /** From the press to the selection's corner when it is moved, or to the middle of the handle taken. */
     #dragOffset: readonly [number, number] = [0, 0];
     /** The selection when a press inside it began, so a click can confirm it unmoved. */
     #rectAtPress: Rect | null = null;
+
+    /** What a distance on the screen is multiplied by, to keep up with the styles (D226). */
+    readonly #interface = interfaceScale();
     /**
      * What Fullscreen replaced, and the monitor it put there. Fullscreen's selection is
      * the whole monitor, and Tab on its way to Window or Scrolling passes through it, so
@@ -261,11 +294,20 @@ export class AreaOverlay {
      * the monitor untouched gives the area back, after a click as after a Tab (D137).
      */
     #beforeFullscreen: { replaced: Rect | null; monitor: Rect } | null = null;
+    /** All-In-One over a frozen screen: its selection's picture, encoded early (D211). */
+    #ahead: EncodeAhead | null = null;
+    /** The last selection, as this overlay opened with it. */
+    #restored: Rect | null = null;
+    /** `CAP-11`, as the options had it. */
+    #cursor = false;
 
     /** The mode the toolbar was on when the capture was confirmed. */
     get mode(): ToolbarMode {
         return this.#mode;
     }
+
+    /** `OverlayOptions.onModeChanged`. */
+    #modeWatcher: ((mode: ToolbarMode) => void) | null = null;
 
     /** What the recording row was changed to, if anything (D101). Empty unless Record. */
     #gifOverrides: GifOverrides = {};
@@ -311,6 +353,14 @@ export class AreaOverlay {
         return this.#snapshot;
     }
 
+    /**
+     * The confirmed selection's PNG, encoded while it was being adjusted or still being
+     * encoded, or `null` when the capture has to make its own (D211).
+     */
+    takeEncoded(rect: Rect, scale: number, cursor: boolean): EncodedCapture | null {
+        return this.#ahead?.take({ rect, scale, cursor }) ?? null;
+    }
+
     /** `CAP-15`: Ctrl and Shift as they were when the drag was released. */
     get confirmModifiers(): number {
         return this.#confirmModifiers;
@@ -337,6 +387,7 @@ export class AreaOverlay {
         // built separately below, gated on the real All-In-One flag.
         this.#allInOne = options.allInOne === true || this.#record;
         this.#mode = options.mode ?? 'area';
+        this.#modeWatcher = options.onModeChanged ?? null;
 
         this.#freezeRequested = options.freeze === true;
         const wantsLoupe = options.magnifier !== false && this.#crosshairMode !== 'off';
@@ -358,6 +409,13 @@ export class AreaOverlay {
         // From here and not from the grab, so `disable()` during the waits below finds the
         // cards to put back.
         open.add(this);
+        // From here too: a frame frozen before the monitors changed is a picture of screens
+        // that are no longer there, and the check after the waits below finds it settled.
+        this.#unwatch = untilMonitorsChange(() => {
+            if (this.#settled) return;
+            info('the monitors changed under the selection, which closes and takes nothing');
+            this.#settle(null);
+        });
         if (this.#freezeRequested || wantsLoupe || wantsCursor) {
             // And a frame is painted without them. What a card covered is left unpainted by
             // the frame it was in, and a snapshot goes by that frame's reckoning: read at
@@ -390,14 +448,7 @@ export class AreaOverlay {
         return new Promise(resolve => {
             this.#resolve = resolve;
 
-            const monitors: MonitorGeometry[] = Main.layoutManager.monitors.map((m, index) => ({
-                index,
-                x: m.x,
-                y: m.y,
-                width: m.width,
-                height: m.height,
-                scale: global.display.get_monitor_scale(index),
-            }));
+            const monitors = monitorGeometries();
 
             const stage = {
                 width: global.stage.width,
@@ -503,15 +554,19 @@ export class AreaOverlay {
                     },
                 );
                 this.#toolbar.setFieldsFocusable(true);
+                this.#cursor = wantsCursor;
+                if (this.frozen !== null) this.#ahead = new EncodeAhead(this.frozen);
             }
 
             // `spec/03` §1: All-In-One opens with the last selection restored, handles
             // and all, so the common case of "the same region again" is one keypress.
             // One that is on no monitor any more -- drawn on a screen since unplugged -- is
             // dropped rather than restored as an invisible selection Enter would confirm.
-            const restored = this.#allInOne
+            const remembered = this.#allInOne
                 ? restoredRect(options.initialRect, this.#monitorRects())
                 : null;
+            const restored = remembered === null ? null : this.#keptInside(remembered);
+            this.#restored = restored;
             // Except in Fullscreen, whose selection is the monitor (D207).
             const opening = openingSelection(
                 this.#mode === 'fullscreen',
@@ -541,6 +596,7 @@ export class AreaOverlay {
                 ` crosshair=${this.#crosshairMode}`,
             );
             if (options.requestedAt !== undefined) reportVisible(options.requestedAt, snapshotUs);
+            if (options.onVisible !== undefined) afterNextPaint(options.onVisible);
         });
     }
 
@@ -589,32 +645,46 @@ export class AreaOverlay {
         }
 
         const point: readonly [number, number] = [Math.round(rawX), Math.round(rawY)];
+        this.#pressed = point;
+        this.#behind = [0, 0];
+        this.#stirred = [false, false];
 
         // `spec/03` §5.1: "inside selection -> move, on a handle -> resize, anywhere else
         // -> begin a new selection". A hit test, not a modifier, which is what makes an
         // existing selection feel like an object rather than a mode.
         if (this.#allInOne && this.#phase === 'adjusting') {
-            const hit = hitTest(this.#rect, point);
+            const hit = hitTest(this.#rect, point, HANDLE_HIT_RADIUS * this.#interface);
             if (hit.kind === 'handle') {
                 this.#activeHandle = hit.handle;
+                // What the whole drag is measured from. Measured from the selection as the
+                // last step of it left it, a handle taken past the far edge lost that edge:
+                // the selection turned over, its near edge was then the one the handle moved,
+                // and it followed the pointer as a strip a few pixels wide (D226).
+                this.#rectAtPress = this.#rect;
+                // By as much as the pointer moves, not to where it is: a handle taken ten pixels
+                // beside its middle went those ten with the first motion, even one of nothing.
+                if (this.#rect !== null) {
+                    const [x, y] = handleCentre(this.#rect, hit.handle);
+                    this.#dragOffset = [x - point[0], y - point[1]];
+                }
                 this.#phase = 'resizing';
                 this.#pointer = point;
+                this.#considerAhead();
                 return Clutter.EVENT_STOP;
             }
             if (hit.kind === 'inside' && this.#rect !== null) {
                 this.#dragOffset = [this.#rect.x - point[0], this.#rect.y - point[1]];
-                // Where the press was, and the selection it found, so the release can
-                // tell a click, which confirms, from a move.
-                this.#anchor = point;
+                // The selection the press found, which a click confirms.
                 this.#rectAtPress = this.#rect;
                 this.#phase = 'dragging-inside';
                 this.#pointer = point;
                 this.#setCursor('move');
+                this.#considerAhead();
                 return Clutter.EVENT_STOP;
             }
         }
 
-        this.#anchor = point;
+        this.#anchor = reachedBy(point, this.#screens());
         this.#pointer = point;
         this.#phase = 'sizing';
         // A fresh drag starts a fresh ratio lock, captured when Shift is first pressed --
@@ -660,41 +730,28 @@ export class AreaOverlay {
 
         if (this.#phase === 'resizing' && this.#rect !== null && this.#activeHandle !== null) {
             const modifiers = this.#modifiersFrom(event);
-            const fixed = fixedPoint(this.#rect, this.#activeHandle);
-            this.#rect = resizeByHandle(
-                this.#rect,
-                this.#activeHandle,
-                this.#pointer,
-                modifiers,
-                this.#lockedRatio,
-            );
-            this.#applyClamp(fixed, modifiers.aspectLock ? this.#lockedRatio : null);
-            this.#draw();
+            const from = this.#rectAtPress ?? this.#rect;
+            // Nothing until the hand has moved: a handle pressed on the last pixel, its middle a
+            // few pixels inside, went to the edge with a motion of nothing.
+            const stirred = this.#stirred = [
+                this.#stirred[0] || this.#pointer[0] !== this.#pressed[0],
+                this.#stirred[1] || this.#pointer[1] !== this.#pressed[1],
+            ] as const;
+            if (!stirred[0] && !stirred[1]) return Clutter.EVENT_STOP;
+            this.#drawn({ from, handle: this.#activeHandle, stirred }, modifiers, this.#dragOffset);
             return Clutter.EVENT_STOP;
         }
 
+        // The size is the one the move began with, at every step. Taken from the step before, it
+        // stayed what the smallest screen on the way had left of it.
         if (this.#phase === 'dragging-inside' && this.#rect !== null) {
-            this.#rect = {
-                x: this.#pointer[0] + this.#dragOffset[0],
-                y: this.#pointer[1] + this.#dragOffset[1],
-                width: this.#rect.width,
-                height: this.#rect.height,
-            };
-            this.#applyClamp();
-            this.#draw();
+            this.#moveTo(this.#rectAtPress ?? this.#rect, this.#dragOffset);
             return Clutter.EVENT_STOP;
         }
 
-        if (this.#phase === 'moving' && this.#rect !== null) {
-            // Space-move: the size is frozen and the whole selection follows the pointer.
-            this.#rect = {
-                x: this.#pointer[0] + this.#moveOffset[0],
-                y: this.#pointer[1] + this.#moveOffset[1],
-                width: this.#rect.width,
-                height: this.#rect.height,
-            };
-            this.#applyClamp();
-            this.#draw();
+        // Space: the size is frozen and the whole selection follows the pointer.
+        if (this.#phase === 'moving' && this.#spaceMove !== null) {
+            this.#moveTo(this.#spaceMove.from, this.#spaceMove.offset, this.#reached());
             return Clutter.EVENT_STOP;
         }
 
@@ -720,7 +777,7 @@ export class AreaOverlay {
             this.#phase === 'dragging-inside' &&
             !this.#record &&
             this.#rectAtPress !== null &&
-            isClick(this.#anchor, release)
+            isClick(this.#pressed, release, this.#interface)
         ) {
             this.#rect = this.#rectAtPress;
             this.#rectAtPress = null;
@@ -729,11 +786,14 @@ export class AreaOverlay {
             return Clutter.EVENT_STOP;
         }
 
-        // Finishing a move or a resize returns to Adjusting; it never confirms.
+        // Finishing a move or a resize returns to Adjusting; it never confirms. A handle let go
+        // on the edge it holds leaves nothing, as a drag can, and nothing is no selection: it had
+        // no frame and no handles to see, and the next press close by still took hold of one.
         if (this.#phase === 'dragging-inside' || this.#phase === 'resizing') {
             this.#rectAtPress = null;
             this.#activeHandle = null;
-            this.#enterAdjusting();
+            if (this.#rect === null || isEmpty(this.#rect)) this.#clearSelection();
+            else this.#enterAdjusting();
             return Clutter.EVENT_STOP;
         }
 
@@ -742,7 +802,7 @@ export class AreaOverlay {
         // capturing a 1 px region the user did not mean, and a window is one key away
         // (D137). In All-In-One a click on an existing selection is the confirm gesture
         // instead, which is handled above: the hit test put the press in `dragging-inside`.
-        if (this.#phase === 'sizing' && isClick(this.#anchor, release)) {
+        if (this.#phase === 'sizing' && isClick(this.#pressed, release, this.#interface)) {
             if (this.#allInOne) {
                 // A stray click on the dim clears any selection rather than cancelling
                 // the whole overlay: All-In-One is a place the user stays in.
@@ -815,19 +875,23 @@ export class AreaOverlay {
     /** `spec/03` §6: Dragging -> Adjusting. The selection gains handles and a toolbar. */
     #enterAdjusting(): void {
         this.#phase = 'adjusting';
+        // Shift's ratio is its drag's. It was kept, and a size typed afterwards took the other
+        // side with it while the toolbar's lock was off.
+        if (!this.#toolbarRatioLocked) this.#lockedRatio = null;
         this.#setCursor('crosshair');
         this.#draw();
     }
 
     /**
      * A selection for the keyboard to work on when there is none: the middle half of the
-     * pointer's monitor, with handles, as if it had just been drawn (D137).
+     * pointer's monitor, in the toolbar's ratio if it has one, with handles, as if it had just
+     * been drawn (D137).
      */
     #startFromKeyboard(): void {
         const root = this.#roots[this.#pointerMonitorIndex()] ?? this.#roots[0];
         if (root === undefined) return;
-        this.#rect = middleHalf(root.monitor);
-        this.#applyClamp();
+        const ratio = this.#toolbarRatioLocked ? this.#lockedRatio : null;
+        this.#rect = this.#keptInside(middleHalf(root.monitor), own => middleOf(own, ratio));
         this.#enterAdjusting();
     }
 
@@ -850,7 +914,11 @@ export class AreaOverlay {
      */
     #updateAdjustCursor(x: number, y: number): void {
         if (this.#toolbar?.containsStagePoint(x, y) === true) return;
-        const hit = hitTest(this.#rect, [Math.round(x), Math.round(y)]);
+        const hit = hitTest(
+            this.#rect,
+            [Math.round(x), Math.round(y)],
+            HANDLE_HIT_RADIUS * this.#interface,
+        );
         this.#setCursor(
             hit.kind === 'inside' ? 'move' : 'crosshair',
         );
@@ -884,6 +952,8 @@ export class AreaOverlay {
         } else if (leaving === 'fullscreen') {
             this.#giveBackFullscreen();
         }
+        this.#considerAhead();
+        this.#modeWatcher?.(mode);
     }
 
     /** See `#beforeFullscreen`. A monitor the user has since resized or moved stays. */
@@ -891,15 +961,8 @@ export class AreaOverlay {
         const kept = this.#beforeFullscreen;
         this.#beforeFullscreen = null;
         if (kept === null || kept.replaced === null || this.#rect === null) return;
-        const [now, monitor] = [this.#rect, kept.monitor];
-        const untouched =
-            now.x === monitor.x &&
-            now.y === monitor.y &&
-            now.width === monitor.width &&
-            now.height === monitor.height;
-        if (!untouched) return;
-        this.#rect = kept.replaced;
-        this.#applyClamp();
+        if (!sameRect(this.#rect, kept.monitor)) return;
+        this.#rect = this.#keptInside(kept.replaced);
         this.#enterAdjusting();
     }
 
@@ -932,14 +995,9 @@ export class AreaOverlay {
     #onSizeTyped(physicalWidth: number | null, physicalHeight: number | null): void {
         // A settled overlay keeps the selection it confirmed.
         if (this.#rect === null || this.#settled) return;
-        this.#rect = typedSize(
-            this.#rect,
-            physicalWidth,
-            physicalHeight,
-            this.#toolbarScale(),
-            this.#lockedRatio,
-        );
-        this.#applyClamp();
+        const scale = this.#toolbarScale();
+        this.#rect = this.#keptInside(this.#rect, (own, unit) =>
+            typedSize(own, physicalWidth, physicalHeight, scale * unit, this.#lockedRatio));
         this.#phase = 'adjusting';
         this.#draw();
     }
@@ -962,8 +1020,7 @@ export class AreaOverlay {
         // Apply it immediately: choosing 16:9 and seeing nothing happen would read as a
         // broken control. Width is kept and height follows, which is the less surprising
         // of the two.
-        this.#rect = setHeight(this.#rect, Math.round(this.#rect.width / ratio), null);
-        this.#applyClamp();
+        this.#rect = this.#keptInside(this.#rect, own => setWidth(own, own.width, ratio));
         this.#draw();
     }
 
@@ -1073,9 +1130,8 @@ export class AreaOverlay {
             const step = fast ? STEP_FAST : STEP;
             const resizing = (state & Clutter.ModifierType.CONTROL_MASK) !== 0;
             this.#rect = resizing
-                ? resizeByKey(this.#rect, direction, step)
-                : nudge(this.#rect, direction, step);
-            this.#applyClamp();
+                ? this.#keptInside(this.#rect, own => resizeByKey(own, direction, step, this.#lockedRatio))
+                : this.#keptInside(nudge(this.#rect, direction, step * (this.#monitorForRect(this.#rect)?.unit ?? 1)));
             this.#draw();
             return Clutter.EVENT_STOP;
         }
@@ -1095,10 +1151,12 @@ export class AreaOverlay {
         if (symbol === Clutter.KEY_space && this.#phase === 'sizing' && this.#rect !== null) {
             // Freeze the size and remember where the pointer sits inside the selection,
             // so the selection does not jump when the move begins.
-            this.#moveOffset = [
-                this.#rect.x - this.#pointer[0],
-                this.#rect.y - this.#pointer[1],
-            ];
+            const [x, y] = this.#reached();
+            this.#spaceMove = {
+                from: this.#rect,
+                offset: [this.#rect.x - x, this.#rect.y - y],
+                held: placeIn(this.#rect, this.#anchor),
+            };
             this.#phase = 'moving';
             this.#setCursor('move');
             return Clutter.EVENT_STOP;
@@ -1120,17 +1178,23 @@ export class AreaOverlay {
         if (released === Clutter.KEY_space && this.#phase === 'moving') {
             this.#phase = 'sizing';
             this.#setCursor('crosshair');
-            // Re-anchor to the corner furthest from the pointer, so continuing the drag
-            // resizes from where the selection now is rather than snapping back to the
-            // original press.
-            if (this.#rect !== null) {
-                const nearRight = this.#pointer[0] > this.#rect.x + this.#rect.width / 2;
-                const nearBottom = this.#pointer[1] > this.#rect.y + this.#rect.height / 2;
-                this.#anchor = [
-                    nearRight ? this.#rect.x : this.#rect.x + this.#rect.width,
-                    nearBottom ? this.#rect.y : this.#rect.y + this.#rect.height,
-                ];
+            // The drag goes on from the point it held, which has moved with the selection: a
+            // corner, or with Alt the middle. It was the corner furthest from the pointer, which
+            // is another one where a ratio had taken the selection past the pointer.
+            //
+            // It goes on by as much as the hand does. Where an edge has stopped the selection and
+            // not the hand, going on to the pointer took all that the hand had gone past the edge
+            // off the selection, and with the pointer at the edge nothing was left (D229).
+            if (this.#rect !== null && this.#spaceMove !== null) {
+                const { from, offset, held } = this.#spaceMove;
+                const [x, y] = this.#reached();
+                const free = pointAt({ ...from, x: x + offset[0], y: y + offset[1] }, held);
+                const anchor = pointAt(this.#rect, held);
+                this.#behind = [this.#behind[0] + anchor[0] - free[0], this.#behind[1] + anchor[1] - free[1]];
+                this.#pressed = [anchor[0] - this.#behind[0], anchor[1] - this.#behind[1]];
+                this.#anchor = anchor;
             }
+            this.#spaceMove = null;
             return Clutter.EVENT_STOP;
         }
         return Clutter.EVENT_STOP;
@@ -1149,27 +1213,39 @@ export class AreaOverlay {
         return { aspectLock: this.#lockedRatio !== null, fromCentre };
     }
 
-    #update(modifiers: Modifiers = { aspectLock: false, fromCentre: false }): void {
-        this.#rect = rectFromDrag(this.#anchor, this.#pointer, modifiers, this.#lockedRatio);
-        this.#applyClamp(this.#anchor, modifiers.aspectLock ? this.#lockedRatio : null);
+    #update(modifiers: Modifiers = NO_MODIFIERS): void {
+        this.#drawn({ press: this.#anchor, behind: this.#behind }, modifiers);
+    }
+
+    /** The selection as a drag that draws or resizes it leaves it, cut to one monitor. */
+    #drawn(drag: Drag, modifiers: Modifiers, offset?: Point): void {
+        this.#rect = drawnSelection(
+            drag, this.#pointer, this.#screens(), modifiers, this.#lockedRatio, offset);
         this.#draw();
     }
 
+    /** `from` with its corner at `offset` from the pointer. */
+    #moveTo(from: Rect, offset: Point, [x, y]: Point = this.#pointer): void {
+        this.#rect = this.#keptInside({ ...from, x: x + offset[0], y: y + offset[1] });
+        this.#draw();
+    }
+
+    /** Where a drag that draws is with the pointer where it is, which a move with Space goes by too. */
+    #reached(): Point {
+        return reachedBy(this.#pointer, this.#screens());
+    }
+
     /**
-     * `spec/01` §1: a selection spanning two differently-scaled monitors is refused, so
-     * it is clamped to whichever monitor holds most of it. A move slides back inside; a
-     * drag that draws or resizes passes the point it holds still, `fixed`, and is cut
-     * instead, so that point does not move.
+     * `spec/01` §1: a selection spanning two differently-scaled monitors is refused, so one that
+     * is moved, or given another size by anything but a drag, goes back inside the monitor that
+     * holds most of it. It keeps the toolbar's ratio if it does not fit there.
      */
-    #applyClamp(fixed: Point | null = null, lockedRatio: number | null = null): void {
-        if (this.#rect === null) return;
-        const rects = this.#monitorRects();
-        const index = dominantMonitor(this.#rect, rects);
-        if (index === null) return;
-        this.#rect =
-            fixed === null
-                ? clampToMonitor(this.#rect, rects[index]!)
-                : clipToMonitor(this.#rect, rects[index]!, fixed, lockedRatio);
+    #keptInside(rect: Rect, change?: (own: Rect, unit: number) => Rect): Rect {
+        return settledSelection(rect, this.#screens(), this.#toolbarRatioLocked ? this.#lockedRatio : null, change);
+    }
+
+    #screens(): Screen[] {
+        return this.#roots.map(r => ({ rect: monitorRect(r.monitor), unit: r.monitor.unit }));
     }
 
     #monitorRects(): Rect[] {
@@ -1191,6 +1267,32 @@ export class AreaOverlay {
         // (`spec/03` §8). With no selection there is nothing to follow, so it keeps the
         // monitor it has and simply hides.
         this.#toolbar?.update(this.#rect, this.#monitorForRect(this.#rect));
+        this.#considerAhead();
+    }
+
+    /**
+     * Tells `encodeAhead.ts` what would be captured if the user confirmed now. After every
+     * change to the selection, which all end in `#draw`, and to the mode, and as a button
+     * goes down on the selection.
+     */
+    #considerAhead(): void {
+        const ahead = this.#ahead;
+        if (ahead === null) return;
+        const rect = this.#rect;
+        const monitor = this.#phase === 'adjusting' ? this.#monitorForRect(rect) : undefined;
+        if (rect === null || monitor === undefined) {
+            ahead.interrupted();
+            return;
+        }
+        ahead.changed({
+            rect,
+            // As `#confirm` resolves it, so the picture is the capture's own.
+            scale: monitor.scale,
+            cursor: this.#cursor,
+            mode: this.#mode,
+            whole: sameRect(rect, monitorRect(monitor)),
+            restored: this.#restored !== null && sameRect(rect, this.#restored),
+        });
     }
 
     /** The monitor holding most of a rect, for anything that has to sit beside it. */
@@ -1219,10 +1321,12 @@ export class AreaOverlay {
     // --- teardown ------------------------------------------------------------
 
     /**
-     * Hides the chrome and waits for a redraw before returning.
+     * Hides the chrome, from the next frame on.
      *
      * `spec/03` §3: "The overlay hides itself for one frame before grabbing so its chrome
-     * is never in the shot."
+     * is never in the shot." The caller waits for that frame when it is about to read the
+     * live screen. A capture cut from the snapshot has nothing to wait for: its pixels were
+     * taken before there was any chrome, so the fly can set off at once (D211).
      *
      * **On GNOME 50 the chrome would not end up in the shot anyway**, and this docstring
      * used to claim it would. Measured by disabling the hiding and capturing the same
@@ -1230,13 +1334,13 @@ export class AreaOverlay {
      * `Main.layoutManager.screenshotUIGroup` is excluded from `Shell.Screenshot`, which is
      * exactly what that group is for. `docs/decisions.md` D22.
      *
-     * It stays, for three reasons that outlive the measurement: the user *sees* the chrome
-     * vanish, which is the feedback that says the shot was taken; the exclusion is a
+     * The hiding stays, for three reasons that outlive the measurement: the user *sees* the
+     * chrome vanish, which is the feedback that says the shot was taken; the exclusion is a
      * property of one capture API, and the portal fallback in `spec/10` §12 has no such
-     * guarantee; and it costs one frame. Belt-and-braces, honestly labelled, rather than
-     * load-bearing.
+     * guarantee; and it costs one frame at most. Belt-and-braces, honestly labelled, rather
+     * than load-bearing.
      */
-    async hideForCapture(): Promise<void> {
+    hideForCapture(): void {
         // An opening fade still running would leave a frozen frame half there under the
         // fly (`motion.ts`).
         if (this.#host !== null) settle(this.#host);
@@ -1251,7 +1355,6 @@ export class AreaOverlay {
         // capture, and `spec/03` §7 step 5 needs it on screen to fade out of. See
         // `OverlayRoot.hideChrome`.
         for (const root of this.#roots) root.hideChrome(this.#freezeRequested);
-        await waitForRedraw();
     }
 
     /**
@@ -1276,6 +1379,8 @@ export class AreaOverlay {
         this.#settled = true;
         this.#outcome = value === null ? 'cancelled' : 'selected';
         this.#phase = 'idle';
+        // Nothing more is begun: the capture's own encode would have to wait for it.
+        this.#ahead?.interrupted();
         const resolve = this.#resolve;
         this.#resolve = null;
         resolve?.(value);
@@ -1298,6 +1403,8 @@ export class AreaOverlay {
      *   because the fade's completion handler is the only thing that owns those actors.
      */
     destroy(motion: Motion | null = null): void {
+        this.#unwatch?.();
+        this.#unwatch = null;
         // The pets were told of the grab, which an overlay stopped before it never took.
         if (open.delete(this) && this.#grab !== null) tellPets({ kind: 'overlay', open: false });
         const fade = motion ?? (this.#outcome === 'cancelled' ? OVERLAY_CANCEL : null);
@@ -1364,6 +1471,9 @@ export class AreaOverlay {
             drop();
         }
 
+        this.#ahead?.destroy();
+        this.#ahead = null;
+
         // The snapshot holds a whole screen's worth of texture. Dropping the reference
         // here rather than leaving it on a destroyed overlay is the difference between
         // a few megabytes freed on Esc and a few megabytes held until the next GC.
@@ -1375,6 +1485,10 @@ export class AreaOverlay {
 /** A monitor's bounds, as a selection. */
 function monitorRect({ x, y, width, height }: MonitorGeometry): Rect {
     return { x, y, width, height };
+}
+
+function sameRect(a: Rect, b: Rect): boolean {
+    return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
 /** Maps a key symbol to a nudge direction, or `null` for anything else. */

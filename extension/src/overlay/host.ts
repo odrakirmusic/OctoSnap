@@ -63,3 +63,34 @@ export function createOverlayHost(
     Main.layoutManager.screenshotUIGroup.add_child(host);
     return host;
 }
+
+/**
+ * Calls `changed` whenever the monitors change, until the function it returns is called.
+ *
+ * What is open over a capture that has not been taken yet holds the screens as they were
+ * when it opened: a host the size of that stage, a root at each monitor's place and scale,
+ * a frozen picture of them, the selection, the windows' frames. A monitor that is plugged
+ * in or pulled, a lid that is closed or opened beside another screen, a scale or an
+ * arrangement that is set: after any of these none of it is true. The frame would be drawn
+ * beside what is taken, and the picture cut at another scale. So the selection, the window
+ * picker and the countdown each close and take nothing, as GNOME Shell's own screenshot
+ * interface does, and the next press opens over the screens as they are (D234).
+ *
+ * A recording and a scrolling capture that are under way are not closed here, and are left
+ * to GNOME. Each reads a stream of the monitor it began on. Mutter ends that stream when the
+ * monitor goes, or its place or size on the stage changes, and the app keeps what it has by
+ * then: the frames of the recording, and what was stitched.
+ */
+export function untilMonitorsChange(changed: () => void): () => void {
+    // Its types have its signals, and not a `connect` that takes them (`dbus.ts`).
+    const layout = Main.layoutManager as unknown as {
+        connect(signal: string, run: () => void): number;
+        disconnect(id: number): void;
+    };
+    let id: number | null = layout.connect('monitors-changed', () => changed());
+    return () => {
+        if (id === null) return;
+        layout.disconnect(id);
+        id = null;
+    };
+}

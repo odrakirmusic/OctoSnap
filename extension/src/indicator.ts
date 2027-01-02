@@ -20,6 +20,7 @@
  */
 
 import Clutter from 'gi://Clutter';
+import type Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 import * as Animation from 'resource:///org/gnome/shell/ui/animation.js';
@@ -32,6 +33,7 @@ import { APP_SYMBOLIC, icon as themedIcon } from './icons.js';
 import { activateApp } from './app.js';
 import type { CaptureModeName } from './flow.js';
 import type { Settings } from './settings.js';
+import { letGo } from './settingsObjects.js';
 import { activeCountdown } from './overlay/countdown.js';
 import { error, info } from './log.js';
 
@@ -104,6 +106,8 @@ export class Indicator {
     /** Update OctoSnap, and whether the app offers it (D170), which a rebuild keeps. */
     #updateItem: PopupMenu.PopupMenuItem | null = null;
     #updateOffered = false;
+    /** The settings that GNOME's switch opens for itself and does not let go of (D233). */
+    #switchSettings: Gio.Settings | undefined;
 
     constructor(settings: Settings, handlers: IndicatorHandlers) {
         this.#settings = settings;
@@ -283,6 +287,9 @@ export class Indicator {
         // `spec/14` §11: the pets out or in, a switch on `pets-enabled`.
         const petsItem = new PopupMenu.PopupSwitchMenuItem('Desktop Pets', this.#settings.petsEnabled);
         petsItem.connect('toggled', (_item, on: boolean) => this.#settings.setPetsEnabled(on));
+        // Whether On and Off are drawn on it, by the names they have in 46 to 50.
+        const inside = petsItem as unknown as { _switch?: { _a11ySettings?: Gio.Settings } };
+        this.#switchSettings = inside._switch?._a11ySettings;
         menu.addMenuItem(petsItem);
         menu.connect('open-state-changed', (_menu, open: boolean) => {
             if (!open) return;
@@ -424,9 +431,12 @@ export class Indicator {
     #remove(): void {
         try {
             this.#button?.destroy();
+            // The switch has gone with the button, and GNOME has taken its handler off them.
+            if (this.#switchSettings !== undefined) letGo(this.#switchSettings);
         } catch (e) {
             error('could not destroy the panel indicator', e);
         }
+        this.#switchSettings = undefined;
         // Children of the button, gone with it. `#recordingLabel` is kept so a rebuild
         // (show-indicator toggled mid-recording) can restore the red state.
         this.#button = null;

@@ -156,10 +156,13 @@ pub fn present(tab: &str) {
         // No parent: `AdwDialog` presented against nothing becomes its own window, which
         // is what a background service with no other windows needs.
         dialog.present(None::<&gtk::Widget>);
+        // A page shown for the first time, and no window of the app's to hear of it.
+        crate::icons::hold(&dialog);
         return;
     }
 
     let dialog = build();
+    close_on_ctrl_w(&dialog);
     select_page(&dialog, tab);
     dialog.connect_closed(|_| {
         OPEN.with(|open| *open.borrow_mut() = None);
@@ -168,6 +171,28 @@ pub fn present(tab: &str) {
     });
     OPEN.with(|open| *open.borrow_mut() = Some(dialog.clone()));
     dialog.present(None::<&gtk::Widget>);
+    crate::icons::hold_dialog(&dialog);
+}
+
+/// Has Ctrl+W close `dialog`, as it closes every other window (D224).
+///
+/// Libadwaita gives a dialog Escape and nothing else, even one that stands as a window of
+/// its own. In the bubble phase, so that a shortcut being recorded in Settings has the key
+/// first.
+pub(crate) fn close_on_ctrl_w(dialog: &(impl IsA<adw::Dialog> + IsA<gtk::Widget>)) {
+    let close = gtk::CallbackAction::new(|widget, _| {
+        let Some(dialog) = widget.downcast_ref::<adw::Dialog>() else {
+            return glib::Propagation::Proceed;
+        };
+        dialog.close();
+        glib::Propagation::Stop
+    });
+    let keys = gtk::ShortcutController::new();
+    keys.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("<Control>w"),
+        Some(close),
+    ));
+    dialog.add_controller(keys);
 }
 
 fn select_page(dialog: &adw::PreferencesDialog, tab: &str) {
@@ -860,7 +885,7 @@ fn screenshots_page(
             format.set_subtitle(match chosen {
                 ImageFormat::Png => "Lossless, and keeps transparency",
                 ImageFormat::Jpg => "Smallest files. Transparent parts become white",
-                ImageFormat::Webp => "Lossless and keeps transparency, smaller than PNG",
+                ImageFormat::Webp => "Lossless and keeps transparency, usually smaller than PNG",
             });
         }
     };
@@ -2549,6 +2574,7 @@ fn own_pets_group(
                 shown.problems.push(row);
             }
             group.set_visible(true);
+            crate::icons::hold(&group);
         });
     };
     refresh();

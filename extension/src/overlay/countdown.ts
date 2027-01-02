@@ -34,7 +34,7 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import { createOverlayHost } from './host.js';
+import { createOverlayHost, untilMonitorsChange } from './host.js';
 import { type Rect, dimPieces, keepOnMonitor } from './selection.js';
 import { COUNTDOWN_FROM_SCALE, COUNTDOWN_TICK, easing } from './motion.js';
 import { currentMonitor } from '../capture.js';
@@ -43,6 +43,7 @@ import { tellPets } from '../pets/events.js';
 import { playTick } from '../sound.js';
 import { accentColour as shellAccent } from '../shellCompat.js';
 import type { ShutterSound } from '../soundCues.js';
+import { interfaceScale } from '../units.js';
 
 /** `spec/09` §2.1: the ring's diameter and stroke. */
 const RING = 160;
@@ -114,10 +115,17 @@ export class Countdown {
     /** Esc's accelerator while it is held, and the handler that hears it. */
     #escape: number = Meta.KeyBindingAction.NONE;
     #escapeHandler = 0;
+    /** Ends the watch on the monitors, which cancels a countdown they change under (`host.ts`). */
+    #unwatch: (() => void) | null = null;
     #resolve: ((completed: boolean) => void) | null = null;
     #settled = false;
     /** `capture-sound`, which says whether each number ticks (`sound.ts`). */
     readonly #shutter: ShutterSound;
+
+    /** What a length set here is multiplied by, to keep up with the styles (D226). */
+    readonly #interface = interfaceScale();
+    readonly #ringSize = RING * this.#interface;
+    readonly #columnSize = COLUMN * this.#interface;
 
     constructor(seconds: number, shutter: ShutterSound) {
         // A zero or negative timer is a capture with no countdown, not an error, and
@@ -147,15 +155,15 @@ export class Countdown {
             // Not reactive, any of it: the whole point is that the user can keep using
             // the screen underneath while the timer runs.
             const group = new St.Widget({
-                width: RING,
-                height: RING,
+                width: this.#ringSize,
+                height: this.#ringSize,
                 reactive: false,
                 x_align: Clutter.ActorAlign.CENTER,
                 layout_manager: new Clutter.BinLayout(),
             });
-            group.add_child(new St.Widget({ style: DISC_STYLE, width: RING, height: RING }));
+            group.add_child(new St.Widget({ style: DISC_STYLE, width: this.#ringSize, height: this.#ringSize }));
 
-            const ring = new St.DrawingArea({ width: RING, height: RING });
+            const ring = new St.DrawingArea({ width: this.#ringSize, height: this.#ringSize });
             ring.connect('repaint', () => this.#paintRing());
             group.add_child(ring);
 
@@ -172,7 +180,7 @@ export class Countdown {
             const column = new St.BoxLayout({
                 vertical: true,
                 style: `spacing: ${HINT_GAP}px;`,
-                width: COLUMN,
+                width: this.#columnSize,
                 reactive: false,
             });
             column.add_child(group);
@@ -197,6 +205,11 @@ export class Countdown {
             this.#takeEscape();
             if (!this.cancelsOnEscape) hint.text = HINT_TEXT_NO_ESCAPE;
             active = this;
+            // What is counted down to was chosen on the monitors as they were (`host.ts`).
+            this.#unwatch = untilMonitorsChange(() => {
+                info('the monitors changed under the countdown, which is cancelled');
+                this.cancel();
+            });
 
             // The sweep is one timeline for the whole countdown, so the ring moves on the
             // frame clock and a late timer tick does not show as a jump.
@@ -273,6 +286,7 @@ export class Countdown {
         const cr = ring.get_context();
         if (!this.#shown) this.#reportShown();
         try {
+            cr.scale(this.#interface, this.#interface);
             cr.setLineWidth(STROKE);
             cr.setSourceRGBA(...TRACK);
             cr.arc(CENTRE, CENTRE, RADIUS, 0, 2 * Math.PI);
@@ -351,9 +365,9 @@ export class Countdown {
         // Slid back onto the centre's monitor whole: over a strip at a screen's edge the
         // centred ring was cut off and the hint below it fell off the screen, and in a
         // corner the ring spilled onto the neighbouring monitor.
-        const [, height] = this.#column.get_preferred_height(COLUMN);
+        const [, height] = this.#column.get_preferred_height(this.#columnSize);
         const box = keepOnMonitor(
-            { x: centre.x - COLUMN / 2, y: centre.y - RING / 2, width: COLUMN, height },
+            { x: centre.x - this.#columnSize / 2, y: centre.y - this.#ringSize / 2, width: this.#columnSize, height },
             [centre.x, centre.y],
             Main.layoutManager.monitors.map(m => ({ x: m.x, y: m.y, width: m.width, height: m.height })),
         );
@@ -425,6 +439,8 @@ export class Countdown {
         if (active === this) active = null;
         // First: Esc belongs to the windows again the moment the numbers stop.
         this.#giveEscapeBack();
+        this.#unwatch?.();
+        this.#unwatch = null;
         if (this.#timer !== 0) {
             GLib.source_remove(this.#timer);
             this.#timer = 0;

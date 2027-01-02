@@ -80,6 +80,50 @@ fn log_row(tool: Tool, settings: &ToolSettings, selection: bool) {
     );
 }
 
+/// What the widest options row's width depends on (D199): the interface font and the size
+/// it is drawn at, the theme, and what every tool's remembered settings put on a button's
+/// face ([`as_wide`]).
+#[derive(PartialEq)]
+struct Sizes {
+    font: Option<String>,
+    dpi: i32,
+    theme: Option<String>,
+    high_contrast: bool,
+    memory: Vec<ToolSettings>,
+}
+
+thread_local! {
+    /// The widest row last measured, and what it was measured under. Measuring builds
+    /// every tool's row and drops it again, on the main loop, in front of the editor's
+    /// first frame, and the answer is the same for the next editor. Dropping widgets and
+    /// building the same icons again at once is also what a crash in GTK's icon cache
+    /// needs (`docs/progress/RELEASE-0.1.17.md`), so it is done for the first editor, and
+    /// again only for a change that can move the answer.
+    static WIDEST: RefCell<Option<(Sizes, i32)>> = const { RefCell::new(None) };
+}
+
+/// The remembered settings as far as they can change how wide a control is: the ones
+/// with a name or a number on a button's face. A colour, a stroke width, a slider or a
+/// switch changes how a control looks and not its width, and a key that held them had the
+/// row built and dropped again for the next editor after every colour picked.
+///
+/// Named by what is left out, so a setting added later counts until it is known not to.
+fn as_wide(settings: ToolSettings) -> ToolSettings {
+    let any = ToolSettings::default();
+    ToolSettings {
+        style: any.style,
+        text_background: any.text_background,
+        spotlight_opacity: any.spotlight_opacity,
+        redact_intensity: any.redact_intensity,
+        counter: any.counter,
+        counter_radius: any.counter_radius,
+        smoothing: any.smoothing,
+        rounded_corners: any.rounded_corners,
+        smart_highlighter: any.smart_highlighter,
+        ..settings
+    }
+}
+
 /// Where the row's state lives, beside the tool strip's.
 #[derive(Default)]
 pub struct OptionsRow {
@@ -159,8 +203,17 @@ impl Editor {
     /// Measured on the row itself, in the title bar, so the controls have the bar's
     /// styling; the row is left empty, for `refresh_options` to fill. A hint is left out:
     /// it shrinks rather than needing room.
+    ///
+    /// Measured by the first editor, and again only when [`Sizes`] has changed.
     pub(super) fn widest_options(self: &Rc<Self>) -> i32 {
         let Some(row) = self.options.row.borrow().clone() else { return 0 };
+        let sizes = self.row_sizes();
+        let known = WIDEST.with_borrow(|known| {
+            known.as_ref().filter(|(under, _)| *under == sizes).map(|(_, widest)| *widest)
+        });
+        if let Some(widest) = known {
+            return widest;
+        }
         let mut widest = 0;
         for tool in Tool::ALL {
             while let Some(child) = row.first_child() {
@@ -177,7 +230,23 @@ impl Editor {
         }
         self.pickers.borrow_mut().clear();
         self.options.refreshers.borrow_mut().clear();
+        WIDEST.set(Some((sizes, widest)));
         widest
+    }
+
+    fn row_sizes(&self) -> Sizes {
+        let settings = gtk::Settings::default();
+        Sizes {
+            font: settings.as_ref().and_then(|s| s.gtk_font_name()).map(Into::into),
+            dpi: settings.as_ref().map_or(0, gtk::Settings::gtk_xft_dpi),
+            theme: settings.as_ref().and_then(|s| s.gtk_theme_name()).map(Into::into),
+            high_contrast: adw::StyleManager::default().is_high_contrast(),
+            memory: Tool::ALL
+                .into_iter()
+                .filter(|tool| !tool.controls().is_empty())
+                .map(|tool| as_wide(self.memory_of(tool)))
+                .collect(),
+        }
     }
 
     /// `tool`'s controls on `row`, showing `settings`.
@@ -347,6 +416,8 @@ impl Editor {
         if tool == octosnap_scene::Tool::Pixelate {
             row.append(&self.auto_redact_button());
         }
+        // Rows are built to be measured and dropped at once, never shown.
+        crate::icons::hold(row);
     }
 
     /// Shows fresh values in the controls already on the row.
@@ -616,7 +687,7 @@ impl Editor {
                 }
             });
         }
-        button.set_popover(Some(picker.popover()));
+        self.hang_popover(&button, picker.popover());
         {
             let swatch = swatch.clone();
             self.register(Box::new(move |s| swatch.set_kind(Kind::Color(s.style.color))));
@@ -695,7 +766,7 @@ impl Editor {
                 }
             });
         }
-        button.set_popover(Some(picker.popover()));
+        self.hang_popover(&button, picker.popover());
         {
             let face = face.clone();
             self.register(Box::new(move |s| face.set_kind(plate_kind(s))));
@@ -737,7 +808,7 @@ impl Editor {
             column.append(&row);
             samples.push(sample);
         }
-        button.set_popover(Some(&gtk::Popover::builder().child(&column).build()));
+        self.hang_popover(&button, &gtk::Popover::builder().child(&column).build());
         self.register(Box::new(move |s| {
             face.set_kind(Kind::Stroke(s.style.size));
             for (index, sample) in samples.iter().enumerate() {
@@ -801,7 +872,7 @@ impl Editor {
                 }
             });
         }
-        button.set_popover(Some(&gtk::Popover::builder().child(&list).build()));
+        self.hang_popover(&button, &gtk::Popover::builder().child(&list).build());
         {
             let list = list.clone();
             self.register(Box::new(move |s| {
@@ -870,7 +941,7 @@ impl Editor {
                 }
             });
         }
-        button.set_popover(Some(&gtk::Popover::builder().child(&list).build()));
+        self.hang_popover(&button, &gtk::Popover::builder().child(&list).build());
         {
             let button = button.clone();
             let list = list.clone();
@@ -1124,7 +1195,7 @@ impl Editor {
             }));
         }
 
-        button.set_popover(Some(&gtk::Popover::builder().child(&column).build()));
+        self.hang_popover(&button, &gtk::Popover::builder().child(&column).build());
         button.upcast()
     }
 }
@@ -1173,4 +1244,38 @@ fn plate_colour(settings: &ToolSettings) -> Rgba {
         let boxed = ToolSettings { text: settings.text.boxed(), ..*settings };
         label_behind(&boxed).1.unwrap_or(Rgba::new(1.0, 1.0, 1.0, 1.0))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_colour_or_a_switch_does_not_have_the_row_measured_again() {
+        let was = ToolSettings::default();
+        let mut now = was;
+        now.style.color = Rgba::new(0.0, 0.5, 1.0, 0.5);
+        now.style.size = 6;
+        now.style.shadow = !was.style.shadow;
+        now.text_background = Some(Rgba::new(0.0, 0.0, 0.0, 1.0));
+        now.spotlight_opacity = 0.9;
+        now.redact_intensity = 0.1;
+        now.rounded_corners = !was.rounded_corners;
+        now.smoothing = !was.smoothing;
+        assert!(as_wide(now) == as_wide(was));
+    }
+
+    #[test]
+    fn a_name_or_a_number_on_a_button_does() {
+        let was = ToolSettings::default();
+        let changed = [
+            ToolSettings { arrow: ArrowStyle::Curved, ..was },
+            ToolSettings { text: was.text.boxed(), ..was },
+            ToolSettings { font_size: 144.0, ..was },
+            ToolSettings { magnifier_zoom: was.magnifier_zoom + 1.0, ..was },
+        ];
+        for now in changed {
+            assert!(as_wide(now) != as_wide(was), "{now:?}");
+        }
+    }
 }

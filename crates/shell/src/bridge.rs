@@ -86,8 +86,15 @@ impl Cue {
 /// x, which the D-Bus dictionary would happily accept and silently resolve one way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
-    /// An explicit top-left in logical stage coordinates.
-    At { x: i32, y: i32 },
+    /// An explicit top-left in the app's own pixels.
+    At {
+        x: i32,
+        y: i32,
+        /// The size the window is changing to, if it is, which the compositor is told of only
+        /// with the next frame. Which monitor the window is on can depend on it, and how large it
+        /// is there (D231).
+        size: Option<Size>,
+    },
     /// A slot in the edge-anchored stack (`spec/04` §2).
     Stacked {
         edge: Edge,
@@ -335,6 +342,12 @@ pub trait ShellBridge {
     /// `spec/07` §1.3's `GrabFrame(handle) -> path`: one PNG of the selection, written
     /// where the app can read it. The app deletes the frames when it ends the session.
     async fn grab_frame(&self, handle: &str) -> Result<std::path::PathBuf, BridgeError>;
+
+    /// `TouchScrollAssist(handle)`: the scroll session is still wanted, and nothing more.
+    /// The extension ends a session left alone for thirty seconds, and a capture from a live
+    /// view grabs nothing. An extension from before this call answers
+    /// [`BridgeError::Unsupported`], and is kept alive by a grab thrown away instead.
+    async fn touch_scroll_assist(&self, handle: &str) -> Result<(), BridgeError>;
 
     /// `spec/07` §1.3's `EndScrollAssist(handle)`: drop the device, put the pointer back,
     /// take the frames with it. Safe to call twice, and the app does -- from the end of
